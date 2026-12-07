@@ -13,6 +13,20 @@ GPU resource without an order are caught when the graph is built, not as corrupt
 time. The hardware backend is [wgpu](https://wgpu.rs) (Vulkan, D3D12), kept behind the crate's own
 types; a null backend runs everything except pixels without a GPU.
 
+## The pragma ecosystem
+
+pragma.component-rhi is a component of the **pragma** ecosystem and works with
+[pragma.core](https://github.com/razedproduction/pragma.core) (`pragma_core` 1.x), the center of
+the ecosystem. Every pragma component is built on top of the core and owns no threads of its own:
+components run their work as tasks of the core's pool and frame graph, so one engine has one
+scheduler, and conflicting access between components is caught when the graph is built.
+
+| Component | Crate | What it is |
+|---|---|---|
+| [pragma.core](https://github.com/razedproduction/pragma.core) | [`pragma_core`](https://crates.io/crates/pragma_core) | Threads, jobs, the frame graph, async tasks |
+| [pragma.component-ecs](https://github.com/razedproduction/pragma.component-ecs) | [`pragma_ecs`](https://crates.io/crates/pragma_ecs) | Entity Component System: systems run as frame-graph tasks |
+| **pragma.component-rhi** (this repository) | [`pragma_rhi`](https://crates.io/crates/pragma_rhi) | Render Hardware Interface (Vulkan, D3D12 via wgpu): command buffers recorded as frame-graph tasks |
+
 ## Status
 
 **1.0.0 — stable** ([crates.io](https://crates.io/crates/pragma_rhi),
