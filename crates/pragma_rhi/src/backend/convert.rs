@@ -11,9 +11,9 @@ use crate::pipeline::{
     PrimitiveTopology, StencilFaceState, StencilOperation, VertexFormat, VertexStepMode,
 };
 use crate::{
-    AddressMode, AstcBlock, AstcChannel, BufferUsages, Color, CompareFunction, FilterMode, LoadOp,
-    Operations, Origin3d, ShaderStages, StoreOp, TexelCopyBufferLayout, TextureAspect,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
+    AddressMode, BufferUsages, Color, CompareFunction, FilterMode, LoadOp, Operations, Origin3d,
+    ShaderStages, StoreOp, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDimension,
 };
 
 fn map_flags<O: bitflags::Flags + Copy, T: bitflags::Flags + Copy>(ours: O, pairs: &[(O, T)]) -> T {
@@ -158,32 +158,118 @@ pub(super) const fn texture_format(format: TextureFormat) -> wgpu::TextureFormat
         TextureFormat::Bc6hRgbFloat => wgpu::TextureFormat::Bc6hRgbFloat,
         TextureFormat::Bc7RgbaUnorm => wgpu::TextureFormat::Bc7RgbaUnorm,
         TextureFormat::Bc7RgbaUnormSrgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
-        TextureFormat::Astc { block, channel } => wgpu::TextureFormat::Astc {
-            block: astc_block(block),
-            channel: match channel {
-                AstcChannel::Unorm => wgpu::AstcChannel::Unorm,
-                AstcChannel::UnormSrgb => wgpu::AstcChannel::UnormSrgb,
-            },
+        TextureFormat::Astc4x4Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
         },
-    }
-}
-
-const fn astc_block(block: AstcBlock) -> wgpu::AstcBlock {
-    match block {
-        AstcBlock::B4x4 => wgpu::AstcBlock::B4x4,
-        AstcBlock::B5x4 => wgpu::AstcBlock::B5x4,
-        AstcBlock::B5x5 => wgpu::AstcBlock::B5x5,
-        AstcBlock::B6x5 => wgpu::AstcBlock::B6x5,
-        AstcBlock::B6x6 => wgpu::AstcBlock::B6x6,
-        AstcBlock::B8x5 => wgpu::AstcBlock::B8x5,
-        AstcBlock::B8x6 => wgpu::AstcBlock::B8x6,
-        AstcBlock::B8x8 => wgpu::AstcBlock::B8x8,
-        AstcBlock::B10x5 => wgpu::AstcBlock::B10x5,
-        AstcBlock::B10x6 => wgpu::AstcBlock::B10x6,
-        AstcBlock::B10x8 => wgpu::AstcBlock::B10x8,
-        AstcBlock::B10x10 => wgpu::AstcBlock::B10x10,
-        AstcBlock::B12x10 => wgpu::AstcBlock::B12x10,
-        AstcBlock::B12x12 => wgpu::AstcBlock::B12x12,
+        TextureFormat::Astc4x4UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc5x4Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc5x4UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc5x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc5x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc6x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc6x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc6x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc6x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x8Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x8,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x8UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x8,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x8Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x8,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x8UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x8,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x10Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x10,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x10UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x10,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc12x10Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x10,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc12x10UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x10,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc12x12Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x12,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc12x12UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x12,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
     }
 }
 

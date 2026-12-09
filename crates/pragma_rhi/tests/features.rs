@@ -178,10 +178,12 @@ fn compressed_formats_need_their_feature() {
             ..
         })
     ));
-    let astc = TextureFormat::Astc {
-        block: AstcBlock::B6x6,
-        channel: AstcChannel::Unorm,
-    };
+    let astc = TextureFormat::astc(AstcBlock::B6x6, AstcChannel::Unorm);
+    assert_eq!(astc, TextureFormat::Astc6x6Unorm);
+    assert_eq!(
+        astc.astc_parts(),
+        Some((AstcBlock::B6x6, AstcChannel::Unorm))
+    );
     let mut bc_only = null_device(Features::TEXTURE_COMPRESSION_BC);
     assert!(
         bc_only

@@ -17,8 +17,9 @@ pragma.component-audio, pragma.component-physics); the plan for the rest is in
   `TIMESTAMP_QUERY_INSIDE_PASSES`, `INDIRECT_FIRST_INSTANCE`), `Adapter::features`,
   `Adapter::request_device_with_features`, `Device::features` and
   `RhiError::MissingFeatures`. The null adapter reports every feature.
-- Compressed texture formats (DECISIONS #32): BC1–BC7 and `TextureFormat::Astc { block, channel }`
-  with `AstcBlock` and `AstcChannel`; `TextureFormat::block_dimensions`, `is_compressed` and
+- Compressed texture formats (DECISIONS #32): BC1–BC7 and the ASTC LDR formats
+  (`Astc4x4Unorm` … `Astc12x12UnormSrgb`), with `AstcBlock`, `AstcChannel`,
+  `TextureFormat::astc` and `astc_parts`; `TextureFormat::block_dimensions`, `is_compressed` and
   `required_features`. Copies, uploads and readback of compressed textures work in whole blocks;
   the null backend stores them as rows of blocks.
 - `RenderPass::set_stencil_reference` and `RenderPass::set_blend_constant` (DECISIONS #33).

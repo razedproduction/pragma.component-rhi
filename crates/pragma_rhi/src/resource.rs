@@ -208,7 +208,9 @@ pub enum TextureDimension {
 /// assert_eq!(TextureFormat::Rgba8UnormSrgb.block_size(), 4);
 /// assert_eq!(TextureFormat::Bc1RgbaUnorm.block_dimensions(), (4, 4));
 /// assert_eq!(TextureFormat::Bc1RgbaUnorm.block_size(), 8);
-/// let astc = TextureFormat::Astc { block: AstcBlock::B8x6, channel: AstcChannel::UnormSrgb };
+/// let astc = TextureFormat::astc(AstcBlock::B8x6, AstcChannel::UnormSrgb);
+/// assert_eq!(astc, TextureFormat::Astc8x6UnormSrgb);
+/// assert!(astc.is_srgb());
 /// assert_eq!(astc.block_dimensions(), (8, 6));
 /// assert_eq!(astc.required_features(), Features::TEXTURE_COMPRESSION_ASTC);
 /// assert!(TextureFormat::Rgba8UnormSrgb.is_srgb());
@@ -277,13 +279,62 @@ pub enum TextureFormat {
     Bc7RgbaUnorm,
     /// BC7 with sRGB-encoded color.
     Bc7RgbaUnormSrgb,
-    /// ASTC LDR: blocks of 16 bytes covering `block` texels.
-    Astc {
-        /// The texels a block covers.
-        block: AstcBlock,
-        /// How the channels are decoded.
-        channel: AstcChannel,
-    },
+    /// ASTC LDR: 4×4 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc4x4Unorm,
+    /// ASTC LDR: 4×4 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc4x4UnormSrgb,
+    /// ASTC LDR: 5×4 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc5x4Unorm,
+    /// ASTC LDR: 5×4 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc5x4UnormSrgb,
+    /// ASTC LDR: 5×5 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc5x5Unorm,
+    /// ASTC LDR: 5×5 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc5x5UnormSrgb,
+    /// ASTC LDR: 6×5 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc6x5Unorm,
+    /// ASTC LDR: 6×5 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc6x5UnormSrgb,
+    /// ASTC LDR: 6×6 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc6x6Unorm,
+    /// ASTC LDR: 6×6 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc6x6UnormSrgb,
+    /// ASTC LDR: 8×5 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc8x5Unorm,
+    /// ASTC LDR: 8×5 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc8x5UnormSrgb,
+    /// ASTC LDR: 8×6 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc8x6Unorm,
+    /// ASTC LDR: 8×6 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc8x6UnormSrgb,
+    /// ASTC LDR: 8×8 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc8x8Unorm,
+    /// ASTC LDR: 8×8 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc8x8UnormSrgb,
+    /// ASTC LDR: 10×5 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc10x5Unorm,
+    /// ASTC LDR: 10×5 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc10x5UnormSrgb,
+    /// ASTC LDR: 10×6 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc10x6Unorm,
+    /// ASTC LDR: 10×6 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc10x6UnormSrgb,
+    /// ASTC LDR: 10×8 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc10x8Unorm,
+    /// ASTC LDR: 10×8 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc10x8UnormSrgb,
+    /// ASTC LDR: 10×10 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc10x10Unorm,
+    /// ASTC LDR: 10×10 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc10x10UnormSrgb,
+    /// ASTC LDR: 12×10 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc12x10Unorm,
+    /// ASTC LDR: 12×10 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc12x10UnormSrgb,
+    /// ASTC LDR: 12×12 blocks of 16 bytes, unsigned normalized ([`TextureFormat::astc`]).
+    Astc12x12Unorm,
+    /// ASTC LDR: 12×12 blocks of 16 bytes, unsigned normalized, sRGB-encoded color ([`TextureFormat::astc`]).
+    Astc12x12UnormSrgb,
 }
 
 /// The texels an ASTC block covers, width × height.
@@ -340,6 +391,84 @@ pub enum AstcChannel {
 }
 
 impl TextureFormat {
+    /// The ASTC format with the given block size and channel decoding.
+    ///
+    /// ```
+    /// use pragma_rhi::{AstcBlock, AstcChannel, TextureFormat};
+    /// let format = TextureFormat::astc(AstcBlock::B6x6, AstcChannel::Unorm);
+    /// assert_eq!(format, TextureFormat::Astc6x6Unorm);
+    /// assert_eq!(format.block_dimensions(), (6, 6));
+    /// ```
+    #[must_use]
+    pub const fn astc(block: AstcBlock, channel: AstcChannel) -> Self {
+        match (block, channel) {
+            (AstcBlock::B4x4, AstcChannel::Unorm) => Self::Astc4x4Unorm,
+            (AstcBlock::B4x4, AstcChannel::UnormSrgb) => Self::Astc4x4UnormSrgb,
+            (AstcBlock::B5x4, AstcChannel::Unorm) => Self::Astc5x4Unorm,
+            (AstcBlock::B5x4, AstcChannel::UnormSrgb) => Self::Astc5x4UnormSrgb,
+            (AstcBlock::B5x5, AstcChannel::Unorm) => Self::Astc5x5Unorm,
+            (AstcBlock::B5x5, AstcChannel::UnormSrgb) => Self::Astc5x5UnormSrgb,
+            (AstcBlock::B6x5, AstcChannel::Unorm) => Self::Astc6x5Unorm,
+            (AstcBlock::B6x5, AstcChannel::UnormSrgb) => Self::Astc6x5UnormSrgb,
+            (AstcBlock::B6x6, AstcChannel::Unorm) => Self::Astc6x6Unorm,
+            (AstcBlock::B6x6, AstcChannel::UnormSrgb) => Self::Astc6x6UnormSrgb,
+            (AstcBlock::B8x5, AstcChannel::Unorm) => Self::Astc8x5Unorm,
+            (AstcBlock::B8x5, AstcChannel::UnormSrgb) => Self::Astc8x5UnormSrgb,
+            (AstcBlock::B8x6, AstcChannel::Unorm) => Self::Astc8x6Unorm,
+            (AstcBlock::B8x6, AstcChannel::UnormSrgb) => Self::Astc8x6UnormSrgb,
+            (AstcBlock::B8x8, AstcChannel::Unorm) => Self::Astc8x8Unorm,
+            (AstcBlock::B8x8, AstcChannel::UnormSrgb) => Self::Astc8x8UnormSrgb,
+            (AstcBlock::B10x5, AstcChannel::Unorm) => Self::Astc10x5Unorm,
+            (AstcBlock::B10x5, AstcChannel::UnormSrgb) => Self::Astc10x5UnormSrgb,
+            (AstcBlock::B10x6, AstcChannel::Unorm) => Self::Astc10x6Unorm,
+            (AstcBlock::B10x6, AstcChannel::UnormSrgb) => Self::Astc10x6UnormSrgb,
+            (AstcBlock::B10x8, AstcChannel::Unorm) => Self::Astc10x8Unorm,
+            (AstcBlock::B10x8, AstcChannel::UnormSrgb) => Self::Astc10x8UnormSrgb,
+            (AstcBlock::B10x10, AstcChannel::Unorm) => Self::Astc10x10Unorm,
+            (AstcBlock::B10x10, AstcChannel::UnormSrgb) => Self::Astc10x10UnormSrgb,
+            (AstcBlock::B12x10, AstcChannel::Unorm) => Self::Astc12x10Unorm,
+            (AstcBlock::B12x10, AstcChannel::UnormSrgb) => Self::Astc12x10UnormSrgb,
+            (AstcBlock::B12x12, AstcChannel::Unorm) => Self::Astc12x12Unorm,
+            (AstcBlock::B12x12, AstcChannel::UnormSrgb) => Self::Astc12x12UnormSrgb,
+        }
+    }
+
+    /// The block size and channel decoding of an ASTC format, or `None` for other formats.
+    #[must_use]
+    pub const fn astc_parts(self) -> Option<(AstcBlock, AstcChannel)> {
+        match self {
+            Self::Astc4x4Unorm => Some((AstcBlock::B4x4, AstcChannel::Unorm)),
+            Self::Astc4x4UnormSrgb => Some((AstcBlock::B4x4, AstcChannel::UnormSrgb)),
+            Self::Astc5x4Unorm => Some((AstcBlock::B5x4, AstcChannel::Unorm)),
+            Self::Astc5x4UnormSrgb => Some((AstcBlock::B5x4, AstcChannel::UnormSrgb)),
+            Self::Astc5x5Unorm => Some((AstcBlock::B5x5, AstcChannel::Unorm)),
+            Self::Astc5x5UnormSrgb => Some((AstcBlock::B5x5, AstcChannel::UnormSrgb)),
+            Self::Astc6x5Unorm => Some((AstcBlock::B6x5, AstcChannel::Unorm)),
+            Self::Astc6x5UnormSrgb => Some((AstcBlock::B6x5, AstcChannel::UnormSrgb)),
+            Self::Astc6x6Unorm => Some((AstcBlock::B6x6, AstcChannel::Unorm)),
+            Self::Astc6x6UnormSrgb => Some((AstcBlock::B6x6, AstcChannel::UnormSrgb)),
+            Self::Astc8x5Unorm => Some((AstcBlock::B8x5, AstcChannel::Unorm)),
+            Self::Astc8x5UnormSrgb => Some((AstcBlock::B8x5, AstcChannel::UnormSrgb)),
+            Self::Astc8x6Unorm => Some((AstcBlock::B8x6, AstcChannel::Unorm)),
+            Self::Astc8x6UnormSrgb => Some((AstcBlock::B8x6, AstcChannel::UnormSrgb)),
+            Self::Astc8x8Unorm => Some((AstcBlock::B8x8, AstcChannel::Unorm)),
+            Self::Astc8x8UnormSrgb => Some((AstcBlock::B8x8, AstcChannel::UnormSrgb)),
+            Self::Astc10x5Unorm => Some((AstcBlock::B10x5, AstcChannel::Unorm)),
+            Self::Astc10x5UnormSrgb => Some((AstcBlock::B10x5, AstcChannel::UnormSrgb)),
+            Self::Astc10x6Unorm => Some((AstcBlock::B10x6, AstcChannel::Unorm)),
+            Self::Astc10x6UnormSrgb => Some((AstcBlock::B10x6, AstcChannel::UnormSrgb)),
+            Self::Astc10x8Unorm => Some((AstcBlock::B10x8, AstcChannel::Unorm)),
+            Self::Astc10x8UnormSrgb => Some((AstcBlock::B10x8, AstcChannel::UnormSrgb)),
+            Self::Astc10x10Unorm => Some((AstcBlock::B10x10, AstcChannel::Unorm)),
+            Self::Astc10x10UnormSrgb => Some((AstcBlock::B10x10, AstcChannel::UnormSrgb)),
+            Self::Astc12x10Unorm => Some((AstcBlock::B12x10, AstcChannel::Unorm)),
+            Self::Astc12x10UnormSrgb => Some((AstcBlock::B12x10, AstcChannel::UnormSrgb)),
+            Self::Astc12x12Unorm => Some((AstcBlock::B12x12, AstcChannel::Unorm)),
+            Self::Astc12x12UnormSrgb => Some((AstcBlock::B12x12, AstcChannel::UnormSrgb)),
+            _ => None,
+        }
+    }
+
     /// Bytes per texel, or per block of a compressed format. For the depth formats whose
     /// layout the backend picks this is an upper estimate, used only for memory accounting.
     #[must_use]
@@ -373,17 +502,44 @@ impl TextureFormat {
             | Self::Bc6hRgbFloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaUnormSrgb
-            | Self::Astc { .. } => 16,
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb
+            | Self::Astc5x4Unorm
+            | Self::Astc5x4UnormSrgb
+            | Self::Astc5x5Unorm
+            | Self::Astc5x5UnormSrgb
+            | Self::Astc6x5Unorm
+            | Self::Astc6x5UnormSrgb
+            | Self::Astc6x6Unorm
+            | Self::Astc6x6UnormSrgb
+            | Self::Astc8x5Unorm
+            | Self::Astc8x5UnormSrgb
+            | Self::Astc8x6Unorm
+            | Self::Astc8x6UnormSrgb
+            | Self::Astc8x8Unorm
+            | Self::Astc8x8UnormSrgb
+            | Self::Astc10x5Unorm
+            | Self::Astc10x5UnormSrgb
+            | Self::Astc10x6Unorm
+            | Self::Astc10x6UnormSrgb
+            | Self::Astc10x8Unorm
+            | Self::Astc10x8UnormSrgb
+            | Self::Astc10x10Unorm
+            | Self::Astc10x10UnormSrgb
+            | Self::Astc12x10Unorm
+            | Self::Astc12x10UnormSrgb
+            | Self::Astc12x12Unorm
+            | Self::Astc12x12UnormSrgb => 16,
         }
     }
 
     /// The texels one block covers, width × height: (1, 1) for uncompressed formats.
     #[must_use]
     pub const fn block_dimensions(self) -> (u32, u32) {
-        match self {
-            Self::Astc { block, .. } => block.dimensions(),
-            _ if self.is_compressed() => (4, 4),
-            _ => (1, 1),
+        match self.astc_parts() {
+            Some((block, _)) => block.dimensions(),
+            None if self.is_compressed() => (4, 4),
+            None => (1, 1),
         }
     }
 
@@ -411,7 +567,7 @@ impl TextureFormat {
             | Self::Bc6hRgbFloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaUnormSrgb => Features::TEXTURE_COMPRESSION_BC,
-            Self::Astc { .. } => Features::TEXTURE_COMPRESSION_ASTC,
+            _ if self.astc_parts().is_some() => Features::TEXTURE_COMPRESSION_ASTC,
             _ => Features::empty(),
         }
     }
@@ -442,11 +598,7 @@ impl TextureFormat {
                 | Self::Bc2RgbaUnormSrgb
                 | Self::Bc3RgbaUnormSrgb
                 | Self::Bc7RgbaUnormSrgb
-                | Self::Astc {
-                    channel: AstcChannel::UnormSrgb,
-                    ..
-                }
-        )
+        ) || matches!(self.astc_parts(), Some((_, AstcChannel::UnormSrgb)))
     }
 
     /// Whether the format may be used with [`TextureUsages::STORAGE_BINDING`] without optional
