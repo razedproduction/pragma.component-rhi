@@ -4,6 +4,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed
+
+- DECISIONS #36: async compute gets a queue hint (1.2.0) and compute-only devices measured on
+  the benchmarks (1.3.0) instead of a second queue, which wgpu does not expose.
+
 ## [1.1.0] - 2026-12-09
 
 The first additions requested by the components built on `pragma_rhi` (pragma.component-renderer,

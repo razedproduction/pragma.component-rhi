@@ -16,8 +16,8 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M5 | 0.5.0 | Hardening: golden images, fuzz, benches, semver | ✅ |
 | M6 | 1.0.0 | Stable API, publication | ✅ |
 | M7 | 1.1.0 | Optional features, compressed formats, stencil/blend state, indirect commands, timestamps | ✅ |
-| M8 | 1.2.0 | Compute and readback for simulation: completion per submission, readback ring, overridable constants, subgroups, render bundles | 📋 |
-| M9 | 1.3.0 | Sharing a device between components; fault injection in the null backend | 📋 |
+| M8 | 1.2.0 | Compute and readback for simulation: completion per submission, readback ring, overridable constants, subgroups, render bundles, queue hint | 📋 |
+| M9 | 1.3.0 | Sharing a device between components; compute-only devices for async compute; fault injection in the null backend | 📋 |
 | — | 1.x | Later additions, each when its consumer needs it (ray queries, multi-draw-indirect, binding arrays, pipeline cache) | 📋 |
 
 ---
@@ -150,7 +150,9 @@ answers it. Every item is additive (DECISIONS #27), so each release is a 1.x min
 | Multi-draw-indirect (count), texture binding arrays | renderer §13 (after its 1.0) | later 1.x | — |
 | Persistent pipeline cache across runs | renderer §13 (if first-run compilation shows) | later 1.x | — |
 | Parallel wgpu encoding of a submission | renderer §13 (if its benchmarks show it) | later 1.x, no API change | — |
-| A second (async compute) queue | physics §3.4, renderer §13 | not offered while wgpu has one queue | #36 |
+| Async compute: a queue hint on compute passes (no effect until wgpu has several queues) | physics §3.4, renderer §13 | 1.2.0 | #36 |
+| Async compute: overlap through a compute-only device, measured on the benchmarks | physics §3.4 | 1.3.0 | #36 |
+| A real second (async compute) queue | physics §3.4, renderer §13 | when wgpu exposes several queues | #36 |
 | Executing compute shaders on the null backend | physics §3.4 | not taken | #37 |
 | Variable-rate shading, mesh shaders | renderer §13 | when wgpu exposes them | — |
 
@@ -192,6 +194,9 @@ acceleration), and the renderer's M8 (render bundles).
 - [ ] Tests that integer atomics (`atomicAdd`, `atomicMin`/`atomicMax`, compare-exchange) pass
       the front end and give the same results on WARP and lavapipe; buffer sub-allocation
       guidance (bindings with offsets, `max_storage_buffer_binding_size`)
+- [ ] `QueueHint` (`Main` by default, `AsyncCompute`) set on a compute pass by a new method and
+      kept in the resolved pass; documented as having no effect while wgpu has one queue; tests
+      that it changes neither validation nor results (DECISIONS #36)
 
 ## M9 — Shared devices and fault injection (1.3.0)
 
@@ -200,6 +205,10 @@ acceleration), and the renderer's M8 (render bundles).
       readback
 - [ ] Several compute-only devices per adapter, each with its own loss reporting, documented and
       tested (audio A6)
+- [ ] Async compute through a compute-only device (DECISIONS #36): a benchmark that runs a
+      physics-sized compute load on its own device beside a render load and measures the overlap
+      with timestamps on Vulkan and D3D12; the result goes into #36 and decides whether the docs
+      recommend it
 - [ ] Null-backend fault injection: out of memory at the n-th allocation, readback timeouts,
       pipeline compilation failures (physics fault-tolerance §3.6)
 
