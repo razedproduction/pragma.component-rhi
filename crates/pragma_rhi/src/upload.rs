@@ -28,7 +28,7 @@ use crate::resource::validate_buffer;
 use crate::{
     Buffer, BufferDescriptor, BufferUsages, CommandBuffer, CommandEncoder, Device, Extent3d,
     ResourceKind, RhiError, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo,
+    TexelCopyTextureInfo, TextureFormat,
 };
 
 const LABEL: &str = "pragma_rhi uploads";
@@ -374,6 +374,36 @@ impl Drop for PendingReadback {
     }
 }
 
+/// The bytes of one row of blocks and the number of block rows of a copy of `size` texels of
+/// `format` (texels and texel rows for uncompressed formats). A compressed copy must cover
+/// whole blocks.
+fn block_rows(
+    command: &'static str,
+    format: TextureFormat,
+    size: Extent3d,
+) -> Result<(u64, u64), RhiError> {
+    let (block_width, block_height) = format.block_dimensions();
+    if !size.width.is_multiple_of(block_width) || !size.height.is_multiple_of(block_height) {
+        return Err(site_error(
+            command,
+            "the size is not a multiple of the format's block dimensions",
+        ));
+    }
+    let row = u64::from(size.width.checked_div(block_width).unwrap_or(0))
+        .saturating_mul(u64::from(format.block_size()));
+    Ok((
+        row,
+        u64::from(size.height.checked_div(block_height).unwrap_or(0)),
+    ))
+}
+
+/// The `rows_per_image` of a tightly packed copy: block rows (validated by [`block_rows`]).
+fn block_rows_per_image(format: TextureFormat, size: Extent3d) -> u32 {
+    size.height
+        .checked_div(format.block_dimensions().1)
+        .unwrap_or(0)
+}
+
 fn site_error(command: &'static str, reason: &str) -> RhiError {
     RhiError::InvalidCommand {
         label: None,
@@ -520,11 +550,8 @@ impl Device {
         const COMMAND: &str = "upload_texture";
         self.alive()?;
         let format = self.textures.get(dst.texture)?.info.format;
-        let row = u64::from(size.width).saturating_mul(u64::from(format.block_size()));
-        let (height, images) = (
-            u64::from(size.height),
-            u64::from(size.depth_or_array_layers),
-        );
+        let (row, height) = block_rows(COMMAND, format, size)?;
+        let images = u64::from(size.depth_or_array_layers);
         if row == 0 || height == 0 || images == 0 {
             return Ok(());
         }
@@ -565,7 +592,7 @@ impl Device {
             layout: TexelCopyBufferLayout {
                 offset: at,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(size.height),
+                rows_per_image: Some(block_rows_per_image(format, size)),
             },
         };
         let mut copy = CommandEncoder::new(Some(LABEL));
@@ -958,11 +985,8 @@ impl Device {
     ) -> Result<PendingReadback, RhiError> {
         self.alive()?;
         let format = self.textures.get(src.texture)?.info.format;
-        let row = u64::from(size.width).saturating_mul(u64::from(format.block_size()));
-        let (height, images) = (
-            u64::from(size.height),
-            u64::from(size.depth_or_array_layers),
-        );
+        let (row, height) = block_rows("copy_texture_to_buffer", format, size)?;
+        let images = u64::from(size.depth_or_array_layers);
         if row == 0 || height == 0 || images == 0 {
             return Err(site_error("copy_texture_to_buffer", "the region is empty"));
         }
@@ -986,7 +1010,7 @@ impl Device {
                     layout: TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(bytes_per_row),
-                        rows_per_image: Some(size.height),
+                        rows_per_image: Some(block_rows_per_image(format, size)),
                     },
                 },
                 size,

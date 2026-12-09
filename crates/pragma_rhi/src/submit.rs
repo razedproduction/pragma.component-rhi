@@ -9,25 +9,27 @@
 use core::ops::Range;
 
 use crate::backend::{
-    Batch, BufRegion, ColorOp, ComputeOp, ComputePassOp, DepthOp, Op, RenderOp, RenderPassOp,
-    Subresource, TexRegion,
+    Batch, BufRegion, BufferObj, ColorOp, ComputeOp, ComputePassOp, DepthOp, Op, QuerySetObj,
+    RenderOp, RenderPassOp, Subresource, TexRegion, TimestampOp,
 };
 use crate::binding::{BindingType, BufferBindingType, StorageTextureAccess};
 use crate::commands::{
     COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT, Command, ComputeCommand, ComputePassData,
-    RenderCommand, RenderPassData,
+    DISPATCH_INDIRECT_SIZE, DRAW_INDEXED_INDIRECT_SIZE, DRAW_INDIRECT_SIZE, RenderCommand,
+    RenderPassData,
 };
 use crate::device::{
-    BufferEntry, ComputeEntry, GroupEntry, GroupLayoutEntry, PipelineLayoutEntry, RenderEntry,
-    TextureEntry, ViewEntry,
+    BufferEntry, ComputeEntry, GroupEntry, GroupLayoutEntry, PipelineLayoutEntry, QueryEntry,
+    RenderEntry, TextureEntry, ViewEntry,
 };
 use crate::frame::SubmissionIndex;
 use crate::handle::Table;
 use crate::pipeline::{PipelineMeta, VertexStepMode};
-use crate::resource::mip_extent;
+use crate::resource::{mip_extent, physical_mip_extent};
 use crate::{
     BindGroup, BindGroupLayout, BindingResource, Buffer, BufferUsages, CommandBuffer,
-    ComputePipeline, Device, Extent3d, IndexFormat, Limits, LoadOp, PipelineLayout,
+    ComputePipeline, Device, Extent3d, Features, IndexFormat, Limits, LoadOp, PassTimestampWrites,
+    PipelineLayout, QUERY_RESOLVE_BUFFER_ALIGNMENT, QUERY_SIZE, QuerySet,
     RenderPassColorAttachment, RenderPipeline, RhiError, TexelCopyBufferInfo, TexelCopyTextureInfo,
     Texture, TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureView,
     TextureViewDimension,
@@ -180,6 +182,8 @@ impl Scope {
 /// backend stays free to be borrowed mutably while validated commands borrow the tables.
 struct Ctx<'d> {
     limits: &'d Limits,
+    features: Features,
+    query_sets: &'d Table<QuerySet, QueryEntry>,
     buffers: &'d Table<Buffer, BufferEntry>,
     textures: &'d Table<Texture, TextureEntry>,
     views: &'d Table<TextureView, ViewEntry>,
@@ -347,7 +351,108 @@ impl<'d> Ctx<'d> {
             }
             Command::RenderPass(pass) => self.render_pass(site, pass).map(Op::RenderPass),
             Command::ComputePass(pass) => self.compute_pass(site, pass).map(Op::ComputePass),
+            Command::WriteTimestamp { set, index } => {
+                let set = self.timestamp(
+                    site,
+                    *set,
+                    *index,
+                    Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+                )?;
+                Ok(Op::WriteTimestamp(set, *index))
+            }
+            Command::ResolveQuerySet {
+                set,
+                queries,
+                dst,
+                dst_offset,
+            } => {
+                let entry = self.query_sets.get(*set)?;
+                site.check(!reversed(queries), || {
+                    "the query range is reversed".to_owned()
+                })?;
+                site.check(queries.end <= entry.info.count, || {
+                    format!(
+                        "queries {}..{} are out of the set's {}",
+                        queries.start, queries.end, entry.info.count
+                    )
+                })?;
+                let buffer = self.buffer(*dst)?;
+                site.check(
+                    buffer.info.usage.contains(BufferUsages::QUERY_RESOLVE),
+                    || "the destination lacks QUERY_RESOLVE usage".to_owned(),
+                )?;
+                site.check(
+                    dst_offset.is_multiple_of(QUERY_RESOLVE_BUFFER_ALIGNMENT),
+                    || {
+                        format!(
+                            "the destination offset is not a multiple of \
+                         {QUERY_RESOLVE_BUFFER_ALIGNMENT}"
+                        )
+                    },
+                )?;
+                let bytes =
+                    u64::from(queries.end.saturating_sub(queries.start)).saturating_mul(QUERY_SIZE);
+                site.check(within(*dst_offset, bytes, buffer.info.size), || {
+                    "the destination range is out of bounds".to_owned()
+                })?;
+                Ok(Op::ResolveQuerySet {
+                    set: &entry.obj,
+                    queries: queries.clone(),
+                    dst: &buffer.obj,
+                    dst_offset: *dst_offset,
+                })
+            }
         }
+    }
+
+    // -- queries --------------------------------------------------------------------------
+
+    /// A timestamp write into query `index` of `set`, allowed by `feature`.
+    fn timestamp(
+        &self,
+        site: Site<'_>,
+        set: QuerySet,
+        index: u32,
+        feature: Features,
+    ) -> Result<&'d QuerySetObj, RhiError> {
+        if !self.features.contains(feature) {
+            return Err(site.fail(format!("writing a timestamp here needs {feature:?}")));
+        }
+        let entry = self.query_sets.get(set)?;
+        site.check(index < entry.info.count, || {
+            format!("query {index} is out of the set's {}", entry.info.count)
+        })?;
+        Ok(&entry.obj)
+    }
+
+    /// The timestamps a pass writes at its beginning and end.
+    fn pass_timestamps(
+        &self,
+        site: Site<'_>,
+        writes: Option<&PassTimestampWrites>,
+    ) -> Result<Option<TimestampOp<'d>>, RhiError> {
+        let Some(writes) = writes else {
+            return Ok(None);
+        };
+        let (beginning, end) = (
+            writes.beginning_of_pass_write_index,
+            writes.end_of_pass_write_index,
+        );
+        site.check(beginning.is_some() || end.is_some(), || {
+            "pass timestamp writes name no query".to_owned()
+        })?;
+        site.check(beginning.is_none() || beginning != end, || {
+            "the beginning and end of a pass write the same query".to_owned()
+        })?;
+        let mut set = None;
+        for index in [beginning, end].into_iter().flatten() {
+            set = Some(self.timestamp(site, writes.query_set, index, Features::TIMESTAMP_QUERY)?);
+        }
+        Ok(set.map(|set| TimestampOp {
+            set,
+            beginning,
+            end,
+        }))
     }
 
     // -- copies ---------------------------------------------------------------------------
@@ -376,7 +481,22 @@ impl<'d> Ctx<'d> {
                 copy.mip_level, info.mip_level_count
             )
         })?;
-        let level = mip_extent(info, copy.mip_level);
+        // A compressed texture is copied in whole blocks, up to its physical (block-rounded)
+        // size.
+        let (block_width, block_height) = info.format.block_dimensions();
+        site.check(
+            copy.origin.x.is_multiple_of(block_width)
+                && copy.origin.y.is_multiple_of(block_height)
+                && size.width.is_multiple_of(block_width)
+                && size.height.is_multiple_of(block_height),
+            || {
+                format!(
+                    "the origin and size are not multiples of the format's \
+                     {block_width}x{block_height} blocks"
+                )
+            },
+        )?;
+        let level = physical_mip_extent(info, copy.mip_level);
         let fits = |origin: u32, extent: u32, side: u32| {
             origin.checked_add(extent).is_some_and(|end| end <= side)
         };
@@ -413,10 +533,13 @@ impl<'d> Ctx<'d> {
         })?;
         let block = u64::from(format.block_size());
         site.check(layout.offset.is_multiple_of(block), || {
-            format!("the buffer offset is not a multiple of the texel size ({block})")
+            format!("the buffer offset is not a multiple of the texel block size ({block})")
         })?;
-        let row_bytes = u64::from(size.width).saturating_mul(block);
-        let height = u64::from(size.height);
+        // Rows are rows of blocks (texels for uncompressed formats); size is whole blocks.
+        let (block_width, block_height) = format.block_dimensions();
+        let row_bytes =
+            u64::from(size.width.checked_div(block_width).unwrap_or(0)).saturating_mul(block);
+        let height = u64::from(size.height.checked_div(block_height).unwrap_or(0));
         let images = u64::from(size.depth_or_array_layers);
         let bytes_per_row = match layout.bytes_per_row {
             Some(bytes) => {
@@ -839,6 +962,7 @@ impl<'d> Ctx<'d> {
             }
             None => None,
         };
+        let timestamps = self.pass_timestamps(site, pass.timestamp_writes.as_ref())?;
         let depth_format = depth.as_ref().map(|depth| depth.target.info.format);
         let (width, height, samples) = shape.unwrap_or((0, 0, 1));
 
@@ -1003,6 +1127,48 @@ impl<'d> Ctx<'d> {
                     Self::check_vertices(site, &entry.meta, &vertex, 0, instances.end, false)?;
                     RenderOp::DrawIndexed(indices.clone(), *base_vertex, instances.clone())
                 }
+                RenderCommand::SetStencilReference(reference) => {
+                    RenderOp::SetStencilReference(*reference)
+                }
+                RenderCommand::SetBlendConstant(color) => {
+                    site.check(
+                        [color.r, color.g, color.b, color.a]
+                            .iter()
+                            .all(|channel| channel.is_finite()),
+                        || "the blend constant has a channel that is not finite".to_owned(),
+                    )?;
+                    RenderOp::SetBlendConstant(*color)
+                }
+                RenderCommand::DrawIndirect { buffer, offset } => {
+                    let entry = self.draw_state(site, pipeline, &groups)?;
+                    Self::vertex_slots_set(site, &entry.meta, &vertex)?;
+                    let args = self.indirect(site, *buffer, *offset, DRAW_INDIRECT_SIZE)?;
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    RenderOp::DrawIndirect(args, *offset)
+                }
+                RenderCommand::DrawIndexedIndirect { buffer, offset } => {
+                    let entry = self.draw_state(site, pipeline, &groups)?;
+                    let (format, _) = index.ok_or_else(|| site.fail("no index buffer is set"))?;
+                    if let Some(strip) = entry.meta.strip_index_format {
+                        site.check(strip == format, || {
+                            "the index format differs from the pipeline's strip_index_format"
+                                .to_owned()
+                        })?;
+                    }
+                    Self::vertex_slots_set(site, &entry.meta, &vertex)?;
+                    let args = self.indirect(site, *buffer, *offset, DRAW_INDEXED_INDIRECT_SIZE)?;
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    RenderOp::DrawIndexedIndirect(args, *offset)
+                }
+                RenderCommand::WriteTimestamp { set, index } => {
+                    let set = self.timestamp(
+                        site,
+                        *set,
+                        *index,
+                        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+                    )?;
+                    RenderOp::WriteTimestamp(set, *index)
+                }
             };
             ops.push(op);
         }
@@ -1010,6 +1176,7 @@ impl<'d> Ctx<'d> {
             label: pass.label.as_deref(),
             colors,
             depth,
+            timestamps,
             ops,
         })
     }
@@ -1037,6 +1204,43 @@ impl<'d> Ctx<'d> {
             "the range is out of bounds".to_owned()
         })?;
         Ok(size)
+    }
+
+    /// The buffer of an indirect command: `INDIRECT` usage, a 4-byte aligned offset and
+    /// `size` bytes of arguments within the buffer.
+    fn indirect(
+        &self,
+        site: Site<'_>,
+        buffer: Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<&'d BufferObj, RhiError> {
+        let entry = self.buffer(buffer)?;
+        site.check(entry.info.usage.contains(BufferUsages::INDIRECT), || {
+            "the buffer lacks INDIRECT usage".to_owned()
+        })?;
+        site.check(aligned(offset), || {
+            "the indirect offset must be a multiple of 4".to_owned()
+        })?;
+        site.check(within(offset, size, entry.info.size), || {
+            format!("the {size} bytes of indirect arguments are out of the buffer's bounds")
+        })?;
+        Ok(&entry.obj)
+    }
+
+    /// Every vertex buffer slot of the pipeline is set (the counts of an indirect draw are
+    /// known only on the GPU).
+    fn vertex_slots_set(
+        site: Site<'_>,
+        meta: &PipelineMeta,
+        vertex: &[Option<BufferRange>],
+    ) -> Result<(), RhiError> {
+        for slot in 0..meta.slots.len() {
+            site.check(vertex.get(slot).copied().flatten().is_some(), || {
+                format!("vertex buffer {slot} is not set")
+            })?;
+        }
+        Ok(())
     }
 
     fn draw_state(
@@ -1095,6 +1299,7 @@ impl<'d> Ctx<'d> {
         pass: &'d ComputePassData,
     ) -> Result<ComputePassOp<'d>, RhiError> {
         let limits = &self.limits;
+        let timestamps = self.pass_timestamps(site, pass.timestamp_writes.as_ref())?;
         let mut pipeline: Option<&'d ComputeEntry> = None;
         let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
         let mut ops = Vec::new();
@@ -1140,11 +1345,39 @@ impl<'d> Ctx<'d> {
                     }
                     ComputeOp::Dispatch([*x, *y, *z])
                 }
+                ComputeCommand::DispatchIndirect { buffer, offset } => {
+                    let entry = pipeline.ok_or_else(|| site.fail("no pipeline is set"))?;
+                    self.check_groups(site, entry.info.layout, &entry.meta, &groups)?;
+                    let args = self.indirect(site, *buffer, *offset, DISPATCH_INDIRECT_SIZE)?;
+                    let used = self
+                        .pipeline_layouts
+                        .get(entry.info.layout)?
+                        .info
+                        .bind_group_layouts
+                        .len();
+                    let mut scope = Scope::default();
+                    for bound in groups.iter().take(used).flatten() {
+                        self.scope_group(site, &mut scope, *bound)?;
+                    }
+                    // The arguments are read in the dispatch's own usage scope.
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    ComputeOp::DispatchIndirect(args, *offset)
+                }
+                ComputeCommand::WriteTimestamp { set, index } => {
+                    let set = self.timestamp(
+                        site,
+                        *set,
+                        *index,
+                        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+                    )?;
+                    ComputeOp::WriteTimestamp(set, *index)
+                }
             };
             ops.push(op);
         }
         Ok(ComputePassOp {
             label: pass.label.as_deref(),
+            timestamps,
             ops,
         })
     }
@@ -1165,6 +1398,8 @@ impl Device {
     pub(crate) fn check_commands(&self, buffer: &CommandBuffer) -> Result<(), RhiError> {
         let ctx = Ctx {
             limits: &self.limits,
+            features: self.features,
+            query_sets: &self.query_sets,
             buffers: &self.buffers,
             textures: &self.textures,
             views: &self.views,
@@ -1242,6 +1477,8 @@ impl Device {
         let index = self.timeline.next_submission().map_err(|err| (err, true))?;
         let ctx = Ctx {
             limits: &self.limits,
+            features: self.features,
+            query_sets: &self.query_sets,
             buffers: &self.buffers,
             textures: &self.textures,
             views: &self.views,

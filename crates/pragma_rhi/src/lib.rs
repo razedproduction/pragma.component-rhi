@@ -271,6 +271,7 @@ mod binding;
 mod commands;
 mod device;
 mod error;
+mod features;
 mod frame;
 mod graph;
 mod handle;
@@ -278,6 +279,7 @@ mod instance;
 mod limits;
 mod pending;
 mod pipeline;
+mod query;
 mod resource;
 mod shader;
 mod submit;
@@ -292,16 +294,18 @@ pub use binding::{
 };
 pub use commands::{
     COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT, Color, CommandBuffer, CommandEncoder,
-    ComputePass, ComputePassDescriptor, LoadOp, Operations, Origin3d, RenderPass,
-    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp,
-    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    ComputePass, ComputePassDescriptor, DISPATCH_INDIRECT_SIZE, DRAW_INDEXED_INDIRECT_SIZE,
+    DRAW_INDIRECT_SIZE, LoadOp, Operations, Origin3d, RenderPass, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo,
 };
 pub use device::{Device, DeviceDescriptor};
 pub use error::RhiError;
+pub use features::Features;
 pub use frame::{FrameInfo, MAX_FRAMES_IN_FLIGHT, PerFrame, SubmissionIndex};
 pub use graph::{CommandGraph, CommandGraphBuilder};
 pub use handle::{
-    BindGroup, BindGroupLayout, Buffer, ComputePipeline, PipelineLayout, RenderPipeline,
+    BindGroup, BindGroupLayout, Buffer, ComputePipeline, PipelineLayout, QuerySet, RenderPipeline,
     ResourceKind, Sampler, ShaderModule, Texture, TextureView,
 };
 pub use instance::{
@@ -317,11 +321,15 @@ pub use pipeline::{
     StencilOperation, StencilState, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
     VertexStepMode,
 };
+pub use query::{
+    PassTimestampWrites, QUERY_RESOLVE_BUFFER_ALIGNMENT, QUERY_SET_MAX_QUERIES, QUERY_SIZE,
+    QuerySetDescriptor, QuerySetInfo, QueryType,
+};
 pub use resource::{
-    AddressMode, BufferDescriptor, BufferInfo, BufferUsages, CompareFunction, Extent3d, FilterMode,
-    SamplerDescriptor, SamplerInfo, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureInfo, TextureUsages, TextureViewDescriptor, TextureViewDimension,
-    TextureViewInfo,
+    AddressMode, AstcBlock, AstcChannel, BufferDescriptor, BufferInfo, BufferUsages,
+    CompareFunction, Extent3d, FilterMode, SamplerDescriptor, SamplerInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureInfo, TextureUsages,
+    TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
 };
 pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,

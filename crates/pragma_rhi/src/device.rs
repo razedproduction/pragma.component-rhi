@@ -8,8 +8,8 @@ use pragma_core::tasks::Executor;
 
 use crate::backend::{
     BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob, ComputePipelineObj,
-    DeviceBackend, PipelineLayoutObj, RenderJob, RenderPipelineObj, SamplerObj, ShaderModuleObj,
-    TextureObj, TextureViewObj,
+    DeviceBackend, PipelineLayoutObj, QuerySetObj, RenderJob, RenderPipelineObj, SamplerObj,
+    ShaderModuleObj, TextureObj, TextureViewObj,
 };
 use crate::binding::{
     check_buffer_binding, check_sampler_binding, check_texture_binding, validate_bind_group_layout,
@@ -21,6 +21,7 @@ use crate::pending::{Finished, Pending};
 use crate::pipeline::{
     ComputeKey, PipelineMeta, RenderKey, Stage, late_sizes, validate_compute, validate_render,
 };
+use crate::query::validate_query_set;
 use crate::resource::{validate_buffer, validate_sampler, validate_texture, validate_texture_view};
 use crate::shader::{self, EntryReflection, ParsedShader};
 use crate::surface::SurfaceError;
@@ -29,12 +30,12 @@ use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutInfo, BindingResource,
     BindingType, Buffer, BufferDescriptor, BufferInfo, ComputePipeline, ComputePipelineDescriptor,
-    ComputePipelineInfo, Limits, PendingComputePipeline, PendingRenderPipeline, PipelineCacheStats,
-    PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo, RenderPipeline,
-    RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind, RhiError, Sampler,
-    SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo,
-    ShaderStage, Texture, TextureDescriptor, TextureInfo, TextureView, TextureViewDescriptor,
-    TextureViewInfo,
+    ComputePipelineInfo, Features, Limits, PendingComputePipeline, PendingRenderPipeline,
+    PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo, QuerySet,
+    QuerySetDescriptor, QuerySetInfo, QueryType, RenderPipeline, RenderPipelineDescriptor,
+    RenderPipelineInfo, ResourceKind, RhiError, Sampler, SamplerDescriptor, SamplerInfo,
+    ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo, ShaderStage, Texture,
+    TextureDescriptor, TextureInfo, TextureView, TextureViewDescriptor, TextureViewInfo,
 };
 
 /// Describes a [`Device`].
@@ -146,6 +147,12 @@ pub(crate) struct PipelineLayoutEntry {
 }
 
 #[derive(Debug)]
+pub(crate) struct QueryEntry {
+    pub(crate) info: QuerySetInfo,
+    pub(crate) obj: QuerySetObj,
+}
+
+#[derive(Debug)]
 pub(crate) struct RenderEntry {
     pub(crate) info: RenderPipelineInfo,
     pub(crate) meta: PipelineMeta,
@@ -253,6 +260,7 @@ const fn in_use(resource: ResourceKind, users: u32) -> Result<(), RhiError> {
 #[derive(Debug)]
 pub struct Device {
     pub(crate) limits: Limits,
+    pub(crate) features: Features,
     pub(crate) backend: DeviceBackend,
     next_serial: u64,
     pub(crate) buffers: Table<Buffer, BufferEntry>,
@@ -265,6 +273,7 @@ pub struct Device {
     pub(crate) pipeline_layouts: Table<PipelineLayout, PipelineLayoutEntry>,
     pub(crate) render_pipelines: Table<RenderPipeline, RenderEntry>,
     pub(crate) compute_pipelines: Table<ComputePipeline, ComputeEntry>,
+    pub(crate) query_sets: Table<QuerySet, QueryEntry>,
     cache: PipelineCache,
     /// The device's id, as its handles carry it.
     pub(crate) id: u32,
@@ -277,12 +286,14 @@ impl Device {
     pub(crate) fn new(
         backend: DeviceBackend,
         desc: &DeviceDescriptor<'_>,
+        features: Features,
     ) -> Result<Self, RhiError> {
         let timeline = Timeline::new(desc.frames_in_flight)?;
         let belt = Belt::new(desc.upload)?;
         let id = next_device_id()?;
         Ok(Self {
             limits: desc.required_limits,
+            features,
             backend,
             id,
             timeline,
@@ -299,6 +310,7 @@ impl Device {
             pipeline_layouts: Table::new(id),
             render_pipelines: Table::new(id),
             compute_pipelines: Table::new(id),
+            query_sets: Table::new(id),
             cache: PipelineCache::default(),
         })
     }
@@ -313,6 +325,22 @@ impl Device {
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// The optional features this device was created with (DECISIONS #32); empty for a device
+    /// from [`Adapter::request_device`](crate::Adapter::request_device).
+    ///
+    /// ```
+    /// use pragma_rhi::{DeviceDescriptor, Features, Instance, InstanceDescriptor};
+    ///
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// assert_eq!(device.features(), Features::empty());
+    /// # Ok::<(), pragma_rhi::RhiError>(())
+    /// ```
+    #[must_use]
+    pub const fn features(&self) -> Features {
+        self.features
     }
 
     /// Whether the device was lost.
@@ -367,6 +395,7 @@ impl Device {
             ResourceKind::PipelineLayout => self.pipeline_layouts.len(),
             ResourceKind::RenderPipeline => self.render_pipelines.len(),
             ResourceKind::ComputePipeline => self.compute_pipelines.len(),
+            ResourceKind::QuerySet => self.query_sets.len(),
         }
     }
 
@@ -487,7 +516,7 @@ impl Device {
     /// As [`Self::create_buffer`].
     pub fn create_texture(&mut self, desc: &TextureDescriptor<'_>) -> Result<Texture, RhiError> {
         self.alive()?;
-        let (info, bytes) = validate_texture(desc, &self.limits)?;
+        let (info, bytes) = validate_texture(desc, &self.limits, self.features)?;
         self.textures.reserve()?;
         let obj = self.backend.create_texture(desc.label, &info, bytes)?;
         self.textures.insert(TextureEntry {
@@ -624,6 +653,77 @@ impl Device {
         in_use(ResourceKind::Sampler, self.samplers.get(sampler)?.users)?;
         self.samplers.remove(sampler)?;
         Ok(())
+    }
+
+    // -- query sets -----------------------------------------------------------------------
+
+    /// Creates a set of `desc.count` queries (DECISIONS #35). Timestamps need
+    /// [`Features::TIMESTAMP_QUERY`]; see [`QuerySetDescriptor`] for an example.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::MissingFeatures`] without the query type's feature;
+    /// [`RhiError::InvalidDescriptor`] for a zero count;
+    /// [`RhiError::LimitExceeded`] above [`QUERY_SET_MAX_QUERIES`](crate::QUERY_SET_MAX_QUERIES);
+    /// [`RhiError::DeviceLost`], [`RhiError::OutOfMemory`].
+    pub fn create_query_set(
+        &mut self,
+        desc: &QuerySetDescriptor<'_>,
+    ) -> Result<QuerySet, RhiError> {
+        self.alive()?;
+        match desc.ty {
+            QueryType::Timestamp => {
+                RhiError::needs(
+                    "a timestamp query set",
+                    Features::TIMESTAMP_QUERY,
+                    self.features,
+                )?;
+            }
+        }
+        let info = validate_query_set(desc)?;
+        self.query_sets.reserve()?;
+        let obj = self.backend.create_query_set(desc.label, &info)?;
+        self.query_sets.insert(QueryEntry { info, obj })
+    }
+
+    /// What `set` was created with.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::StaleHandle`], [`RhiError::ForeignHandle`], [`RhiError::DeviceLost`].
+    pub fn query_set_info(&self, set: QuerySet) -> Result<QuerySetInfo, RhiError> {
+        self.alive()?;
+        Ok(self.query_sets.get(set)?.info)
+    }
+
+    /// Destroys a query set; every copy of the handle goes stale. Submissions already made keep
+    /// it alive until they finish.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::query_set_info`].
+    pub fn destroy_query_set(&mut self, set: QuerySet) -> Result<(), RhiError> {
+        self.alive()?;
+        self.query_sets.remove(set)?;
+        Ok(())
+    }
+
+    /// Nanoseconds per tick of a resolved timestamp: multiply the difference of two
+    /// timestamps by it. 1.0 on the null backend, whose timestamps are all zero.
+    ///
+    /// ```
+    /// use pragma_rhi::{DeviceDescriptor, Instance, InstanceDescriptor};
+    ///
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let (begin, end) = (1_000_u64, 251_000_u64);
+    /// let nanoseconds = (end - begin) as f64 * f64::from(device.timestamp_period());
+    /// assert_eq!(nanoseconds, 250_000.0);
+    /// # Ok::<(), pragma_rhi::RhiError>(())
+    /// ```
+    #[must_use]
+    pub fn timestamp_period(&self) -> f32 {
+        self.backend.timestamp_period()
     }
 
     // -- shader modules -------------------------------------------------------------------

@@ -16,7 +16,7 @@ use super::{
     Batch, BufRegion, ColorOp, DepthOp, NullId, Op, RenderPassOp, Subresource, TexRegion, null_of,
 };
 use crate::resource::mip_extent;
-use crate::{Extent3d, LoadOp, RhiError, StoreOp};
+use crate::{Extent3d, LoadOp, QUERY_SIZE, RhiError, StoreOp};
 
 #[derive(Debug)]
 pub(crate) struct NullDevice {
@@ -185,8 +185,22 @@ impl NullDevice {
             Op::CopyTextureToBuffer { src, dst, size } => self.texture_to_buffer(src, dst, *size),
             Op::CopyTextureToTexture { src, dst, size } => self.texture_to_texture(src, dst, *size),
             Op::RenderPass(pass) => self.render_pass(pass),
-            // Shaders do not run on the null backend.
-            Op::ComputePass(_) => Ok(()),
+            // Shaders do not run on the null backend, and it has no clock: timestamps are zero.
+            Op::ComputePass(_) | Op::WriteTimestamp(..) => Ok(()),
+            Op::ResolveQuerySet {
+                queries,
+                dst,
+                dst_offset,
+                ..
+            } => {
+                let bytes =
+                    u64::from(queries.end.saturating_sub(queries.start)).saturating_mul(QUERY_SIZE);
+                let count = usize::try_from(bytes).map_err(|_| oom(bytes))?;
+                let mut zeros = Vec::new();
+                zeros.try_reserve_exact(count).map_err(|_| oom(bytes))?;
+                zeros.resize(count, 0);
+                self.write(null_of(dst)?, *dst_offset, &zeros)
+            }
         }
     }
 
@@ -197,14 +211,19 @@ impl NullDevice {
         size: Extent3d,
         mut row: impl FnMut(u64, u64, u64) -> Result<(), RhiError>,
     ) -> Result<(), RhiError> {
+        // Origins and sizes are whole blocks (validated); rows are rows of blocks.
         let layout = Layout::new(texture.info);
-        let row_bytes = u64::from(size.width).saturating_mul(layout.block());
-        let x = u64::from(texture.origin.x).saturating_mul(layout.block());
+        let (block_width, block_height) = layout.block_dimensions();
+        let row_bytes = u64::from(size.width.checked_div(block_width).unwrap_or(0))
+            .saturating_mul(layout.block());
+        let x = u64::from(texture.origin.x.checked_div(block_width).unwrap_or(0))
+            .saturating_mul(layout.block());
+        let first_row = texture.origin.y.checked_div(block_height).unwrap_or(0);
         for z in 0..size.depth_or_array_layers {
             let image = u64::from(z)
                 .saturating_mul(buffer.rows_per_image)
                 .saturating_mul(buffer.bytes_per_row);
-            for y in 0..size.height {
+            for y in 0..size.height.checked_div(block_height).unwrap_or(0) {
                 let at = buffer
                     .layout
                     .offset
@@ -213,7 +232,7 @@ impl NullDevice {
                 let texel = layout
                     .row(
                         texture.mip,
-                        texture.origin.y.saturating_add(y),
+                        first_row.saturating_add(y),
                         texture.origin.z.saturating_add(z),
                     )
                     .saturating_add(x);
@@ -259,18 +278,24 @@ impl NullDevice {
         let (from, to) = (null_of(src.obj)?, null_of(dst.obj)?);
         let (src_layout, dst_layout) = (Layout::new(src.info), Layout::new(dst.info));
         let total = dst_layout.total();
-        let row_bytes = u64::from(size.width).saturating_mul(src_layout.block());
+        // Both textures have the same format, so the same blocks.
+        let (block_width, block_height) = src_layout.block_dimensions();
+        let row_bytes = u64::from(size.width.checked_div(block_width).unwrap_or(0))
+            .saturating_mul(src_layout.block());
         let at = |region: &TexRegion<'_>, layout: &Layout<'_>, y: u32, z: u32| {
             layout
                 .row(
                     region.mip,
-                    region.origin.y.saturating_add(y),
+                    (region.origin.y.checked_div(block_height).unwrap_or(0)).saturating_add(y),
                     region.origin.z.saturating_add(z),
                 )
-                .saturating_add(u64::from(region.origin.x).saturating_mul(layout.block()))
+                .saturating_add(
+                    u64::from(region.origin.x.checked_div(block_width).unwrap_or(0))
+                        .saturating_mul(layout.block()),
+                )
         };
         for z in 0..size.depth_or_array_layers {
-            for y in 0..size.height {
+            for y in 0..size.height.checked_div(block_height).unwrap_or(0) {
                 let data = self.load(from, at(src, &src_layout, y, z), row_bytes)?;
                 self.store(to, total, at(dst, &dst_layout, y, z), &data)?;
             }

@@ -1616,6 +1616,12 @@ fn validate_targets(
                 "a color target has a depth format",
             ));
         }
+        if target.format.is_compressed() {
+            return Err(RhiError::invalid(
+                RENDER,
+                "a color target has a compressed format",
+            ));
+        }
         if !ColorWrites::all().contains(target.write_mask) {
             return Err(RhiError::invalid(
                 RENDER,

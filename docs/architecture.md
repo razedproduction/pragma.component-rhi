@@ -1,6 +1,6 @@
 # Architecture
 
-Status: §2, §3, §3a, §4, §4a, §5 and §6 are implemented (M1–M5; the API is stable from 1.0.0, M6); the rest is the intended design. Sections marked
+Status: §2, §3, §3a, §4, §4a, §4b, §5 and §6 are implemented (M1–M5 and M7; the API is stable from 1.0.0, M6); the rest is the intended design. Sections marked
 *open* are decided in the milestone named there and recorded in `DECISIONS.md`.
 
 ## 1. Place in the stack
@@ -120,6 +120,23 @@ submitted and mapped again once their submission retires. A full belt reuses ret
 drops idle ones, then waits for the oldest chunk in flight (`UploadStats::stalls`).
 `upload_async` runs the producer of the bytes (decoding, file I/O) on pragma.core's blocking pool
 and uploads when polled, so the device keeps a single owner.
+
+## 4b. Optional features, compressed formats, indirect commands and queries (1.1.0)
+
+A device enables optional features at creation (`Adapter::request_device_with_features`) and
+validates against exactly those, whatever the adapter has (DECISIONS #32), as it does with
+limits. Compressed textures (BC, ASTC) are grids of blocks: descriptors, copies, uploads and
+readback work in whole blocks up to a level's block-rounded size, buffer rows are rows of
+blocks, and the null backend stores rows of blocks. Indirect draws and dispatches read their
+arguments on the GPU, so submission validates the argument buffer (usage, alignment, bounds,
+usage scope) and the state a draw needs, but not the counts (DECISIONS #34). Timestamp query sets
+are a resource kind of their own; passes write timestamps at their beginning and end, encoders
+and passes inside them with their features, and `resolve_query_set` turns them into `u64` ticks
+in a buffer (DECISIONS #35). The null backend validates all of it, runs no shaders and resolves
+timestamps to zero.
+
+What the components built on `pragma_rhi` still need, and in which release, is listed in
+`docs/roadmap.md` ("Additions requested by the components", DECISIONS #31).
 
 ## 5. Failure model
 

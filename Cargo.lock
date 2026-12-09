@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "pragma_rhi"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bitflags",
  "criterion",

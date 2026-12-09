@@ -12,7 +12,8 @@
 use core::ops::Range;
 
 use crate::{
-    BindGroup, Buffer, ComputePipeline, Extent3d, IndexFormat, RenderPipeline, Texture, TextureView,
+    BindGroup, Buffer, ComputePipeline, Extent3d, IndexFormat, PassTimestampWrites, QuerySet,
+    RenderPipeline, Texture, TextureView,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -440,6 +441,27 @@ pub const COPY_BUFFER_ALIGNMENT: u64 = 4;
 /// ```
 pub const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
+/// The size in bytes of the arguments of [`RenderPass::draw_indirect`].
+///
+/// ```
+/// assert_eq!(pragma_rhi::DRAW_INDIRECT_SIZE, 16);
+/// ```
+pub const DRAW_INDIRECT_SIZE: u64 = 16;
+
+/// The size in bytes of the arguments of [`RenderPass::draw_indexed_indirect`].
+///
+/// ```
+/// assert_eq!(pragma_rhi::DRAW_INDEXED_INDIRECT_SIZE, 20);
+/// ```
+pub const DRAW_INDEXED_INDIRECT_SIZE: u64 = 20;
+
+/// The size in bytes of the arguments of [`ComputePass::dispatch_workgroups_indirect`].
+///
+/// ```
+/// assert_eq!(pragma_rhi::DISPATCH_INDIRECT_SIZE, 12);
+/// ```
+pub const DISPATCH_INDIRECT_SIZE: u64 = 12;
+
 // ---------------------------------------------------------------------------------------------
 // Recorded commands (internal)
 
@@ -474,6 +496,16 @@ pub(crate) enum Command {
     },
     RenderPass(RenderPassData),
     ComputePass(ComputePassData),
+    WriteTimestamp {
+        set: QuerySet,
+        index: u32,
+    },
+    ResolveQuerySet {
+        set: QuerySet,
+        queries: Range<u32>,
+        dst: Buffer,
+        dst_offset: u64,
+    },
 }
 
 impl Command {
@@ -486,6 +518,8 @@ impl Command {
             Self::CopyTextureToTexture { .. } => "copy_texture_to_texture",
             Self::RenderPass(_) => "begin_render_pass",
             Self::ComputePass(_) => "begin_compute_pass",
+            Self::WriteTimestamp { .. } => "write_timestamp",
+            Self::ResolveQuerySet { .. } => "resolve_query_set",
         }
     }
 }
@@ -495,6 +529,7 @@ pub(crate) struct RenderPassData {
     pub(crate) label: Option<String>,
     pub(crate) colors: Vec<Option<RenderPassColorAttachment>>,
     pub(crate) depth_stencil: Option<RenderPassDepthStencilAttachment>,
+    pub(crate) timestamp_writes: Option<PassTimestampWrites>,
     pub(crate) commands: Vec<RenderCommand>,
 }
 
@@ -541,6 +576,20 @@ pub(crate) enum RenderCommand {
         base_vertex: i32,
         instances: Range<u32>,
     },
+    SetStencilReference(u32),
+    SetBlendConstant(Color),
+    DrawIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
+    DrawIndexedIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
+    WriteTimestamp {
+        set: QuerySet,
+        index: u32,
+    },
 }
 
 impl RenderCommand {
@@ -554,6 +603,11 @@ impl RenderCommand {
             Self::SetScissorRect { .. } => "set_scissor_rect",
             Self::Draw { .. } => "draw",
             Self::DrawIndexed { .. } => "draw_indexed",
+            Self::SetStencilReference(_) => "set_stencil_reference",
+            Self::SetBlendConstant(_) => "set_blend_constant",
+            Self::DrawIndirect { .. } => "draw_indirect",
+            Self::DrawIndexedIndirect { .. } => "draw_indexed_indirect",
+            Self::WriteTimestamp { .. } => "write_timestamp",
         }
     }
 }
@@ -561,6 +615,7 @@ impl RenderCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ComputePassData {
     pub(crate) label: Option<String>,
+    pub(crate) timestamp_writes: Option<PassTimestampWrites>,
     pub(crate) commands: Vec<ComputeCommand>,
 }
 
@@ -577,6 +632,14 @@ pub(crate) enum ComputeCommand {
         y: u32,
         z: u32,
     },
+    DispatchIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
+    WriteTimestamp {
+        set: QuerySet,
+        index: u32,
+    },
 }
 
 impl ComputeCommand {
@@ -585,6 +648,8 @@ impl ComputeCommand {
             Self::SetPipeline(_) => "set_pipeline",
             Self::SetBindGroup { .. } => "set_bind_group",
             Self::Dispatch { .. } => "dispatch_workgroups",
+            Self::DispatchIndirect { .. } => "dispatch_workgroups_indirect",
+            Self::WriteTimestamp { .. } => "write_timestamp",
         }
     }
 }
@@ -786,6 +851,7 @@ impl CommandEncoder {
                 label: desc.label.map(str::to_owned),
                 colors,
                 depth_stencil: desc.depth_stencil_attachment,
+                timestamp_writes: None,
                 commands: Vec::new(),
             },
             encoder: self,
@@ -797,10 +863,90 @@ impl CommandEncoder {
         ComputePass {
             data: ComputePassData {
                 label: desc.label.map(str::to_owned),
+                timestamp_writes: None,
                 commands: Vec::new(),
             },
             encoder: self,
         }
+    }
+
+    /// Begins a render pass that writes GPU timestamps when it begins and ends
+    /// (DECISIONS #35); needs [`Features::TIMESTAMP_QUERY`](crate::Features::TIMESTAMP_QUERY).
+    /// Otherwise as [`begin_render_pass`](Self::begin_render_pass).
+    ///
+    /// ```
+    /// # use pragma_rhi::{CommandEncoder, PassTimestampWrites, QuerySet, RenderPassDescriptor};
+    /// # fn record(timings: QuerySet, desc: &RenderPassDescriptor<'_>) {
+    /// let mut encoder = CommandEncoder::new(Some("opaque"));
+    /// let pass = encoder.begin_render_pass_with_timestamps(desc, PassTimestampWrites::new(timings, 0, 1));
+    /// # drop(pass);
+    /// # }
+    /// ```
+    pub fn begin_render_pass_with_timestamps(
+        &mut self,
+        desc: &RenderPassDescriptor<'_>,
+        timestamps: PassTimestampWrites,
+    ) -> RenderPass<'_> {
+        let mut pass = self.begin_render_pass(desc);
+        pass.data.timestamp_writes = Some(timestamps);
+        pass
+    }
+
+    /// Begins a compute pass that writes GPU timestamps when it begins and ends; see
+    /// [`begin_render_pass_with_timestamps`](Self::begin_render_pass_with_timestamps).
+    pub fn begin_compute_pass_with_timestamps(
+        &mut self,
+        desc: &ComputePassDescriptor<'_>,
+        timestamps: PassTimestampWrites,
+    ) -> ComputePass<'_> {
+        let mut pass = self.begin_compute_pass(desc);
+        pass.data.timestamp_writes = Some(timestamps);
+        pass
+    }
+
+    /// Writes a GPU timestamp into query `index` of `set` between passes; needs
+    /// [`Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`](crate::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS).
+    ///
+    /// ```
+    /// # use pragma_rhi::{CommandEncoder, QuerySet};
+    /// # fn record(timings: QuerySet) {
+    /// let mut encoder = CommandEncoder::new(Some("frame"));
+    /// encoder.write_timestamp(timings, 0);
+    /// // ... passes ...
+    /// encoder.write_timestamp(timings, 1);
+    /// # }
+    /// ```
+    pub fn write_timestamp(&mut self, set: QuerySet, index: u32) {
+        self.push(Command::WriteTimestamp { set, index });
+    }
+
+    /// Copies the results of `queries` of `set` into `dst` at `dst_offset`, one `u64` each
+    /// ([`QUERY_SIZE`](crate::QUERY_SIZE) bytes); queries never written resolve to zero. `dst`
+    /// needs `QUERY_RESOLVE` usage and `dst_offset` must be a multiple of
+    /// [`QUERY_RESOLVE_BUFFER_ALIGNMENT`](crate::QUERY_RESOLVE_BUFFER_ALIGNMENT).
+    ///
+    /// ```
+    /// # use pragma_rhi::{Buffer, CommandEncoder, QuerySet};
+    /// # fn record(timings: QuerySet, resolved: Buffer) {
+    /// let mut encoder = CommandEncoder::new(Some("timings"));
+    /// // `resolved` has QUERY_RESOLVE | COPY_SRC usage; after the submission,
+    /// // `Device::read_buffer_async(resolved, 0, 16 * 8)` reads the ticks without blocking.
+    /// encoder.resolve_query_set(timings, 0..16, resolved, 0);
+    /// # }
+    /// ```
+    pub fn resolve_query_set(
+        &mut self,
+        set: QuerySet,
+        queries: Range<u32>,
+        dst: Buffer,
+        dst_offset: u64,
+    ) {
+        self.push(Command::ResolveQuerySet {
+            set,
+            queries,
+            dst,
+            dst_offset,
+        });
     }
 
     /// Finishes recording.
@@ -1031,6 +1177,69 @@ impl RenderPass<'_> {
         });
     }
 
+    /// Sets the reference value of the stencil test and of `StencilOperation::Replace` for the
+    /// following draws (0 when the pass begins). Only the bits of the pipeline's stencil masks
+    /// matter.
+    ///
+    /// ```
+    /// # use pragma_rhi::{CommandEncoder, RenderPassDescriptor};
+    /// let mut encoder = CommandEncoder::new(Some("outline"));
+    /// let mut pass = encoder.begin_render_pass(&RenderPassDescriptor::default());
+    /// pass.set_stencil_reference(1);
+    /// ```
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.push(RenderCommand::SetStencilReference(reference));
+    }
+
+    /// Sets the constant of `BlendFactor::Constant` and `BlendFactor::OneMinusConstant` for the
+    /// following draws (transparent black when the pass begins). Every channel must be finite.
+    ///
+    /// ```
+    /// # use pragma_rhi::{Color, CommandEncoder, RenderPassDescriptor};
+    /// let mut encoder = CommandEncoder::new(Some("fade"));
+    /// let mut pass = encoder.begin_render_pass(&RenderPassDescriptor::default());
+    /// pass.set_blend_constant(Color::new(0.5, 0.5, 0.5, 0.5));
+    /// ```
+    pub fn set_blend_constant(&mut self, color: Color) {
+        self.push(RenderCommand::SetBlendConstant(color));
+    }
+
+    /// Draws with the arguments read by the GPU from `buffer` at `offset`: four `u32`s —
+    /// vertex count, instance count, first vertex, first instance ([`DRAW_INDIRECT_SIZE`]
+    /// bytes). The buffer needs `INDIRECT` usage and `offset` must be a multiple of 4.
+    ///
+    /// The counts are not known on the CPU, so the vertex buffers are checked only for being
+    /// set; reads beyond them return zeros or a buffer value, as WebGPU's robust access
+    /// defines. A non-zero first instance needs
+    /// [`Features::INDIRECT_FIRST_INSTANCE`](crate::Features::INDIRECT_FIRST_INSTANCE);
+    /// without it such a draw does nothing.
+    ///
+    /// ```
+    /// # use pragma_rhi::{Buffer, CommandEncoder, RenderPassDescriptor};
+    /// # fn record(args: Buffer) {
+    /// let mut encoder = CommandEncoder::new(Some("particles"));
+    /// let mut pass = encoder.begin_render_pass(&RenderPassDescriptor::default());
+    /// pass.draw_indirect(args, 0);
+    /// # }
+    /// ```
+    pub fn draw_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndirect { buffer, offset });
+    }
+
+    /// Draws indexed with the arguments read by the GPU from `buffer` at `offset`: index count,
+    /// instance count, first index (`u32`), base vertex (`i32`), first instance (`u32`) —
+    /// [`DRAW_INDEXED_INDIRECT_SIZE`] bytes. An index buffer must be set; otherwise as
+    /// [`draw_indirect`](Self::draw_indirect).
+    pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndexedIndirect { buffer, offset });
+    }
+
+    /// Writes a GPU timestamp into query `index` of `set` between the pass's commands; needs
+    /// [`Features::TIMESTAMP_QUERY_INSIDE_PASSES`](crate::Features::TIMESTAMP_QUERY_INSIDE_PASSES).
+    pub fn write_timestamp(&mut self, set: QuerySet, index: u32) {
+        self.push(RenderCommand::WriteTimestamp { set, index });
+    }
+
     /// Ends the pass (as dropping it does).
     pub fn end(self) {}
 }
@@ -1101,6 +1310,30 @@ impl ComputePass<'_> {
     /// [`Limits::max_compute_workgroups_per_dimension`](crate::Limits::max_compute_workgroups_per_dimension).
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
         self.push(ComputeCommand::Dispatch { x, y, z });
+    }
+
+    /// Dispatches with the workgroup counts read by the GPU from `buffer` at `offset`: three
+    /// `u32`s ([`DISPATCH_INDIRECT_SIZE`] bytes). The buffer needs `INDIRECT` usage and
+    /// `offset` must be a multiple of 4. A count above
+    /// [`Limits::max_compute_workgroups_per_dimension`](crate::Limits::max_compute_workgroups_per_dimension)
+    /// makes the dispatch do nothing (wgpu checks it on the GPU).
+    ///
+    /// ```
+    /// # use pragma_rhi::{Buffer, CommandEncoder, ComputePassDescriptor};
+    /// # fn record(args: Buffer) {
+    /// let mut encoder = CommandEncoder::new(Some("compact"));
+    /// let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+    /// pass.dispatch_workgroups_indirect(args, 0);
+    /// # }
+    /// ```
+    pub fn dispatch_workgroups_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(ComputeCommand::DispatchIndirect { buffer, offset });
+    }
+
+    /// Writes a GPU timestamp into query `index` of `set` between the pass's dispatches; needs
+    /// [`Features::TIMESTAMP_QUERY_INSIDE_PASSES`](crate::Features::TIMESTAMP_QUERY_INSIDE_PASSES).
+    pub fn write_timestamp(&mut self, set: QuerySet, index: u32) {
+        self.push(ComputeCommand::WriteTimestamp { set, index });
     }
 
     /// Ends the pass (as dropping it does).

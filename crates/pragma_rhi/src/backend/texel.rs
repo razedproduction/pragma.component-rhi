@@ -1,7 +1,9 @@
 //! Texel encoding and texture memory layout for the null backend.
 //!
 //! The null backend keeps texture memory linear: layer after layer, each layer its mip levels
-//! from 0, each level row after row, with no padding and one sample per texel. Clear values
+//! from 0, each level row after row, with no padding and one sample per texel. A row is a row
+//! of blocks: of texels for uncompressed formats, of compressed blocks (whole, covering the
+//! level's size rounded up) for BC and ASTC. Clear values
 //! are encoded the way WebGPU converts them: unorm channels clamp to `0..=1` and round to
 //! nearest, sRGB formats encode the color channels (not alpha) first, half floats round to
 //! nearest even.
@@ -14,29 +16,50 @@ use crate::{Color, TextureDimension, TextureFormat, TextureInfo};
 pub(crate) struct Layout<'a> {
     info: &'a TextureInfo,
     block: u64,
+    block_width: u32,
+    block_height: u32,
 }
 
 impl<'a> Layout<'a> {
     pub(crate) const fn new(info: &'a TextureInfo) -> Self {
+        let (block_width, block_height) = info.format.block_dimensions();
         Self {
             info,
             block: info.format.block_size() as u64,
+            block_width,
+            block_height,
         }
     }
 
+    /// The bytes of one block (one texel of an uncompressed format).
     pub(crate) const fn block(&self) -> u64 {
         self.block
     }
 
+    /// The texels one block covers, width × height.
+    pub(crate) const fn block_dimensions(&self) -> (u32, u32) {
+        (self.block_width, self.block_height)
+    }
+
+    /// Mip level `mip` in blocks: columns, rows, depth.
+    fn blocks(&self, mip: u32) -> (u64, u64, u32) {
+        let size = mip_extent(self.info, mip);
+        (
+            u64::from(size.width.div_ceil(self.block_width.max(1))),
+            u64::from(size.height.div_ceil(self.block_height.max(1))),
+            size.depth_or_array_layers,
+        )
+    }
+
     /// The bytes of one mip level of one layer (all slices of a 3D level).
     fn level_bytes(&self, mip: u32) -> u64 {
-        let size = mip_extent(self.info, mip);
+        let (columns, rows, slices) = self.blocks(mip);
         let depth = match self.info.dimension {
-            TextureDimension::D3 => u64::from(size.depth_or_array_layers),
+            TextureDimension::D3 => u64::from(slices),
             TextureDimension::D1 | TextureDimension::D2 => 1,
         };
-        u64::from(size.width)
-            .saturating_mul(u64::from(size.height))
+        columns
+            .saturating_mul(rows)
             .saturating_mul(depth)
             .saturating_mul(self.block)
     }
@@ -60,14 +83,15 @@ impl<'a> Layout<'a> {
         self.layer_bytes().saturating_mul(u64::from(layers))
     }
 
-    /// The offset of texel `(0, y)` of layer or slice `z` of mip level `mip`.
+    /// The offset of block `(0, y)` (texel `(0, y)` of an uncompressed format) of layer or
+    /// slice `z` of mip level `mip`.
     pub(crate) fn row(&self, mip: u32, y: u32, z: u32) -> u64 {
-        let size = mip_extent(self.info, mip);
-        let row_bytes = u64::from(size.width).saturating_mul(self.block);
+        let (columns, rows, _) = self.blocks(mip);
+        let row_bytes = columns.saturating_mul(self.block);
         let level = self.level_offset(mip);
         match self.info.dimension {
             TextureDimension::D3 => {
-                let image = u64::from(size.height).saturating_mul(row_bytes);
+                let image = rows.saturating_mul(row_bytes);
                 level
                     .saturating_add(u64::from(z).saturating_mul(image))
                     .saturating_add(u64::from(y).saturating_mul(row_bytes))
@@ -183,7 +207,8 @@ pub(crate) fn f16_bits(value: f32) -> u16 {
     sign | (half + u32::from(round_up)) as u16
 }
 
-/// The bytes of a color clear value in `format`; `None` for a depth format.
+/// The bytes of a color clear value in `format`; `None` for a depth or compressed format
+/// (neither is a color attachment).
 pub(crate) fn encode_color(format: TextureFormat, color: Color) -> Option<Texel> {
     let Color { r, g, b, a } = color;
     Some(match format {
@@ -200,9 +225,7 @@ pub(crate) fn encode_color(format: TextureFormat, color: Color) -> Option<Texel>
         TextureFormat::Rgba32Float => Texel::f32s(&[r, g, b, a]),
         // An integer clear value converts by truncation, saturating at the range (as `as`).
         TextureFormat::R32Uint => Texel::of(&[&(r as u32).to_le_bytes()]),
-        TextureFormat::Depth32Float
-        | TextureFormat::Depth24Plus
-        | TextureFormat::Depth24PlusStencil8 => return None,
+        _ => return None,
     })
 }
 

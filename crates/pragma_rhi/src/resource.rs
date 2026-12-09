@@ -7,7 +7,7 @@
 
 use bitflags::bitflags;
 
-use crate::{Limits, ResourceKind, RhiError, Texture};
+use crate::{Features, Limits, ResourceKind, RhiError, Texture};
 
 // ---------------------------------------------------------------------------------------------
 // Buffers
@@ -42,6 +42,8 @@ bitflags! {
         const STORAGE = 1 << 7;
         /// The arguments of an indirect draw or dispatch.
         const INDIRECT = 1 << 8;
+        /// The destination of [`CommandEncoder::resolve_query_set`](crate::CommandEncoder::resolve_query_set).
+        const QUERY_RESOLVE = 1 << 9;
     }
 }
 
@@ -193,12 +195,22 @@ pub enum TextureDimension {
     D3,
 }
 
-/// A texel format. Compressed formats come later.
+/// A texel format.
+///
+/// Compressed formats (BC, ASTC) store blocks of texels: [`block_dimensions`](Self::block_dimensions)
+/// texels in [`block_size`](Self::block_size) bytes. They need an optional feature
+/// ([`required_features`](Self::required_features)), are 2D, sampled and copied only — never
+/// attachments or storage textures —, and their copies are whole blocks (DECISIONS #32).
 ///
 /// ```
-/// use pragma_rhi::TextureFormat;
+/// use pragma_rhi::{AstcBlock, AstcChannel, Features, TextureFormat};
 ///
 /// assert_eq!(TextureFormat::Rgba8UnormSrgb.block_size(), 4);
+/// assert_eq!(TextureFormat::Bc1RgbaUnorm.block_dimensions(), (4, 4));
+/// assert_eq!(TextureFormat::Bc1RgbaUnorm.block_size(), 8);
+/// let astc = TextureFormat::Astc { block: AstcBlock::B8x6, channel: AstcChannel::UnormSrgb };
+/// assert_eq!(astc.block_dimensions(), (8, 6));
+/// assert_eq!(astc.required_features(), Features::TEXTURE_COMPRESSION_ASTC);
 /// assert!(TextureFormat::Rgba8UnormSrgb.is_srgb());
 /// assert!(TextureFormat::Depth24PlusStencil8.has_stencil());
 /// assert!(TextureFormat::R32Float.supports_storage());
@@ -237,11 +249,99 @@ pub enum TextureFormat {
     Depth24Plus,
     /// Depth with at least 24 bits of precision and 8-bit stencil.
     Depth24PlusStencil8,
+    /// BC1 (DXT1): 4×4 blocks of 8 bytes, RGB with 1-bit alpha.
+    Bc1RgbaUnorm,
+    /// BC1 with sRGB-encoded color.
+    Bc1RgbaUnormSrgb,
+    /// BC2 (DXT3): 4×4 blocks of 16 bytes, RGB with explicit 4-bit alpha.
+    Bc2RgbaUnorm,
+    /// BC2 with sRGB-encoded color.
+    Bc2RgbaUnormSrgb,
+    /// BC3 (DXT5): 4×4 blocks of 16 bytes, RGB with interpolated alpha.
+    Bc3RgbaUnorm,
+    /// BC3 with sRGB-encoded color.
+    Bc3RgbaUnormSrgb,
+    /// BC4: 4×4 blocks of 8 bytes, one unsigned normalized channel.
+    Bc4RUnorm,
+    /// BC4: one signed normalized channel.
+    Bc4RSnorm,
+    /// BC5: 4×4 blocks of 16 bytes, two unsigned normalized channels (normal maps).
+    Bc5RgUnorm,
+    /// BC5: two signed normalized channels.
+    Bc5RgSnorm,
+    /// BC6H: 4×4 blocks of 16 bytes, unsigned HDR float RGB.
+    Bc6hRgbUfloat,
+    /// BC6H: signed HDR float RGB.
+    Bc6hRgbFloat,
+    /// BC7: 4×4 blocks of 16 bytes, high-quality RGBA.
+    Bc7RgbaUnorm,
+    /// BC7 with sRGB-encoded color.
+    Bc7RgbaUnormSrgb,
+    /// ASTC LDR: blocks of 16 bytes covering `block` texels.
+    Astc {
+        /// The texels a block covers.
+        block: AstcBlock,
+        /// How the channels are decoded.
+        channel: AstcChannel,
+    },
+}
+
+/// The texels an ASTC block covers, width × height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[allow(missing_docs, reason = "each variant is its block size")]
+pub enum AstcBlock {
+    B4x4,
+    B5x4,
+    B5x5,
+    B6x5,
+    B6x6,
+    B8x5,
+    B8x6,
+    B8x8,
+    B10x5,
+    B10x6,
+    B10x8,
+    B10x10,
+    B12x10,
+    B12x12,
+}
+
+impl AstcBlock {
+    const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::B4x4 => (4, 4),
+            Self::B5x4 => (5, 4),
+            Self::B5x5 => (5, 5),
+            Self::B6x5 => (6, 5),
+            Self::B6x6 => (6, 6),
+            Self::B8x5 => (8, 5),
+            Self::B8x6 => (8, 6),
+            Self::B8x8 => (8, 8),
+            Self::B10x5 => (10, 5),
+            Self::B10x6 => (10, 6),
+            Self::B10x8 => (10, 8),
+            Self::B10x10 => (10, 10),
+            Self::B12x10 => (12, 10),
+            Self::B12x12 => (12, 12),
+        }
+    }
+}
+
+/// How the channels of an ASTC format are decoded. HDR (a separate feature in wgpu) may be
+/// added in a later minor release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AstcChannel {
+    /// Unsigned normalized channels.
+    Unorm,
+    /// Unsigned normalized channels, sRGB-encoded color.
+    UnormSrgb,
 }
 
 impl TextureFormat {
-    /// Bytes per texel. For the depth formats whose layout the backend picks this is an upper
-    /// estimate, used only for memory accounting.
+    /// Bytes per texel, or per block of a compressed format. For the depth formats whose
+    /// layout the backend picks this is an upper estimate, used only for memory accounting.
     #[must_use]
     pub const fn block_size(self) -> u32 {
         match self {
@@ -256,8 +356,63 @@ impl TextureFormat {
             | Self::Depth32Float
             | Self::Depth24Plus
             | Self::Depth24PlusStencil8 => 4,
-            Self::Rgba16Float | Self::Rg32Float => 8,
-            Self::Rgba32Float => 16,
+            Self::Rgba16Float
+            | Self::Rg32Float
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc4RSnorm => 8,
+            Self::Rgba32Float
+            | Self::Bc2RgbaUnorm
+            | Self::Bc2RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc5RgUnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc6hRgbFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc { .. } => 16,
+        }
+    }
+
+    /// The texels one block covers, width × height: (1, 1) for uncompressed formats.
+    #[must_use]
+    pub const fn block_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Astc { block, .. } => block.dimensions(),
+            _ if self.is_compressed() => (4, 4),
+            _ => (1, 1),
+        }
+    }
+
+    /// Whether the format is block-compressed (BC or ASTC).
+    #[must_use]
+    pub const fn is_compressed(self) -> bool {
+        !self.required_features().is_empty()
+    }
+
+    /// The optional features a texture of this format needs: empty for the core formats.
+    #[must_use]
+    pub const fn required_features(self) -> Features {
+        match self {
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc2RgbaUnorm
+            | Self::Bc2RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc4RSnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc6hRgbFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => Features::TEXTURE_COMPRESSION_BC,
+            Self::Astc { .. } => Features::TEXTURE_COMPRESSION_ASTC,
+            _ => Features::empty(),
         }
     }
 
@@ -279,7 +434,19 @@ impl TextureFormat {
     /// Whether the color is sRGB-encoded.
     #[must_use]
     pub const fn is_srgb(self) -> bool {
-        matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
+        matches!(
+            self,
+            Self::Rgba8UnormSrgb
+                | Self::Bgra8UnormSrgb
+                | Self::Bc1RgbaUnormSrgb
+                | Self::Bc2RgbaUnormSrgb
+                | Self::Bc3RgbaUnormSrgb
+                | Self::Bc7RgbaUnormSrgb
+                | Self::Astc {
+                    channel: AstcChannel::UnormSrgb,
+                    ..
+                }
+        )
     }
 
     /// Whether the format may be used with [`TextureUsages::STORAGE_BINDING`] without optional
@@ -300,7 +467,7 @@ impl TextureFormat {
     /// Whether the format may be multisampled without optional features.
     #[must_use]
     pub const fn supports_multisampling(self) -> bool {
-        !matches!(self, Self::Rg32Float | Self::Rgba32Float)
+        !matches!(self, Self::Rg32Float | Self::Rgba32Float) && !self.is_compressed()
     }
 }
 
@@ -439,6 +606,7 @@ const fn full_mip_chain(side: u32) -> u32 {
 pub(crate) fn validate_texture(
     desc: &TextureDescriptor<'_>,
     limits: &Limits,
+    features: Features,
 ) -> Result<(TextureInfo, u64), RhiError> {
     const KIND: ResourceKind = ResourceKind::Texture;
     let Extent3d {
@@ -504,6 +672,35 @@ pub(crate) fn validate_texture(
             KIND,
             "mip_level_count is longer than the full mip chain of the size",
         ));
+    }
+    if desc.format.is_compressed() {
+        RhiError::needs(
+            "a compressed texture format",
+            desc.format.required_features(),
+            features,
+        )?;
+        if desc.dimension != TextureDimension::D2 {
+            return Err(RhiError::invalid(
+                KIND,
+                "a compressed format needs a 2D texture",
+            ));
+        }
+        let (block_width, block_height) = desc.format.block_dimensions();
+        if !width.is_multiple_of(block_width) || !height.is_multiple_of(block_height) {
+            return Err(RhiError::invalid(
+                KIND,
+                "a compressed texture's size is not a multiple of its block dimensions",
+            ));
+        }
+        if desc
+            .usage
+            .intersects(TextureUsages::RENDER_ATTACHMENT | TextureUsages::STORAGE_BINDING)
+        {
+            return Err(RhiError::invalid(
+                KIND,
+                "a compressed texture cannot be a render attachment or a storage texture",
+            ));
+        }
     }
     if desc.format.has_depth() && desc.dimension != TextureDimension::D2 {
         return Err(RhiError::invalid(KIND, "a depth format needs a 2D texture"));
@@ -596,14 +793,32 @@ pub(crate) fn mip_extent(info: &TextureInfo, mip: u32) -> Extent3d {
 }
 
 /// The memory a texture needs: every mip level of every layer of every sample. `None` on overflow.
+/// The size of mip level `mip` rounded up to whole blocks of the format: what a copy may
+/// cover (WebGPU's physical size). Equal to [`mip_extent`] for uncompressed formats.
+pub(crate) fn physical_mip_extent(info: &TextureInfo, mip: u32) -> Extent3d {
+    let size = mip_extent(info, mip);
+    let (block_width, block_height) = info.format.block_dimensions();
+    Extent3d {
+        width: size.width.div_ceil(block_width).saturating_mul(block_width),
+        height: size
+            .height
+            .div_ceil(block_height)
+            .saturating_mul(block_height),
+        depth_or_array_layers: size.depth_or_array_layers,
+    }
+}
+
 fn texture_bytes(info: &TextureInfo) -> Option<u64> {
+    let (block_width, block_height) = info.format.block_dimensions();
     let mut per_layer: u64 = 0;
     for level in 0..info.mip_level_count {
         let shrink = |side: u32| u64::from(side.checked_shr(level).unwrap_or(0).max(1));
-        let width = shrink(info.size.width);
+        let width = shrink(info.size.width).div_ceil(u64::from(block_width));
         let height = match info.dimension {
             TextureDimension::D1 => 1,
-            TextureDimension::D2 | TextureDimension::D3 => shrink(info.size.height),
+            TextureDimension::D2 | TextureDimension::D3 => {
+                shrink(info.size.height).div_ceil(u64::from(block_height))
+            }
         };
         let depth = match info.dimension {
             TextureDimension::D3 => shrink(info.size.depth_or_array_layers),
@@ -1153,9 +1368,19 @@ mod tests {
             ..tex((4, 4, 2), TextureDimension::D2)
         };
         // (16 + 4 + 1) texels * 4 bytes * 2 layers.
-        assert_eq!(validate_texture(&desc, &limits).unwrap().1, 168);
+        assert_eq!(
+            validate_texture(&desc, &limits, Features::empty())
+                .unwrap()
+                .1,
+            168
+        );
         let volume = tex((4, 4, 4), TextureDimension::D3);
-        assert_eq!(validate_texture(&volume, &limits).unwrap().1, 256);
+        assert_eq!(
+            validate_texture(&volume, &limits, Features::empty())
+                .unwrap()
+                .1,
+            256
+        );
     }
 
     #[test]
@@ -1165,10 +1390,21 @@ mod tests {
             mip_level_count: 4,
             ..tex((4, 4, 1), TextureDimension::D2)
         };
-        assert!(validate_texture(&too_many_mips, &limits).is_err());
-        assert!(validate_texture(&tex((4, 2, 1), TextureDimension::D1), &limits).is_err());
+        assert!(validate_texture(&too_many_mips, &limits, Features::empty()).is_err());
+        assert!(
+            validate_texture(
+                &tex((4, 2, 1), TextureDimension::D1),
+                &limits,
+                Features::empty()
+            )
+            .is_err()
+        );
         assert!(matches!(
-            validate_texture(&tex((8193, 1, 1), TextureDimension::D2), &limits),
+            validate_texture(
+                &tex((8193, 1, 1), TextureDimension::D2),
+                &limits,
+                Features::empty()
+            ),
             Err(RhiError::LimitExceeded {
                 limit: "max_texture_dimension_2d",
                 ..
@@ -1178,29 +1414,34 @@ mod tests {
             format: TextureFormat::Depth32Float,
             ..tex((4, 4, 4), TextureDimension::D3)
         };
-        assert!(validate_texture(&depth_3d, &limits).is_err());
+        assert!(validate_texture(&depth_3d, &limits, Features::empty()).is_err());
         let srgb_storage = TextureDescriptor {
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::STORAGE_BINDING,
             ..tex((4, 4, 1), TextureDimension::D2)
         };
-        assert!(validate_texture(&srgb_storage, &limits).is_err());
+        assert!(validate_texture(&srgb_storage, &limits, Features::empty()).is_err());
         let msaa = TextureDescriptor {
             sample_count: 4,
             usage: TextureUsages::RENDER_ATTACHMENT,
             ..tex((64, 64, 1), TextureDimension::D2)
         };
-        assert_eq!(validate_texture(&msaa, &limits).unwrap().1, 64 * 64 * 4 * 4);
+        assert_eq!(
+            validate_texture(&msaa, &limits, Features::empty())
+                .unwrap()
+                .1,
+            64 * 64 * 4 * 4
+        );
         let msaa_sampled_only = TextureDescriptor {
             usage: TextureUsages::TEXTURE_BINDING,
             ..msaa.clone()
         };
-        assert!(validate_texture(&msaa_sampled_only, &limits).is_err());
+        assert!(validate_texture(&msaa_sampled_only, &limits, Features::empty()).is_err());
         let three_samples = TextureDescriptor {
             sample_count: 3,
             ..msaa
         };
-        assert!(validate_texture(&three_samples, &limits).is_err());
+        assert!(validate_texture(&three_samples, &limits, Features::empty()).is_err());
     }
 
     #[test]
@@ -1218,6 +1459,7 @@ mod tests {
                 ..tex((8, 8, 6), TextureDimension::D2)
             },
             &limits,
+            Features::empty(),
         )
         .unwrap();
         let all =

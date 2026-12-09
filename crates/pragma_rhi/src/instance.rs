@@ -3,7 +3,7 @@
 use bitflags::bitflags;
 
 use crate::backend::{DeviceBackend, GpuDevice, NullDevice, map_backend};
-use crate::{Device, DeviceDescriptor, Limits, RhiError};
+use crate::{Device, DeviceDescriptor, Features, Limits, RhiError};
 
 bitflags! {
     /// The backends an [`Instance`] enumerates adapters of.
@@ -281,6 +281,7 @@ pub(crate) enum AdapterInner {
 pub struct Adapter {
     info: AdapterInfo,
     limits: Limits,
+    features: Features,
     pub(crate) inner: AdapterInner,
 }
 
@@ -297,6 +298,7 @@ impl Adapter {
         };
         Some(Self {
             limits: Limits::from_wgpu(&adapter.limits()),
+            features: Features::from_wgpu(adapter.features()),
             info: AdapterInfo {
                 name: info.name,
                 vendor: info.vendor,
@@ -318,6 +320,7 @@ impl Adapter {
                 backend: Backend::Null,
             },
             limits: config.limits,
+            features: Features::all(),
             inner: AdapterInner::Null(config),
         }
     }
@@ -353,6 +356,58 @@ impl Adapter {
     /// # Ok::<(), RhiError>(())
     /// ```
     pub fn request_device(&self, desc: &DeviceDescriptor<'_>) -> Result<Device, RhiError> {
+        self.request_device_with_features(desc, Features::empty())
+    }
+
+    /// The optional features this adapter supports (DECISIONS #32); every one of them on the
+    /// null adapter.
+    ///
+    /// ```
+    /// use pragma_rhi::{Features, Instance, InstanceDescriptor};
+    ///
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// assert_eq!(adapter.features(), Features::all());
+    /// ```
+    #[must_use]
+    pub const fn features(&self) -> Features {
+        self.features
+    }
+
+    /// Creates a device as [`request_device`](Self::request_device) does, with the optional
+    /// `features` enabled (DECISIONS #32). The device validates against exactly these features,
+    /// whatever else the adapter supports.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::MissingFeatures`] when the adapter lacks one of `features`; otherwise the
+    /// errors of [`request_device`](Self::request_device).
+    ///
+    /// ```
+    /// use pragma_rhi::{DeviceDescriptor, Features, Instance, InstanceDescriptor};
+    ///
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let device = adapter.request_device_with_features(
+    ///     &DeviceDescriptor::default(),
+    ///     Features::TEXTURE_COMPRESSION_BC,
+    /// )?;
+    /// assert_eq!(device.features(), Features::TEXTURE_COMPRESSION_BC);
+    /// # Ok::<(), pragma_rhi::RhiError>(())
+    /// ```
+    pub fn request_device_with_features(
+        &self,
+        desc: &DeviceDescriptor<'_>,
+        features: Features,
+    ) -> Result<Device, RhiError> {
+        RhiError::needs("the device", features, self.features)?;
+        let timestamps =
+            Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        if features.intersects(timestamps) {
+            RhiError::needs(
+                "timestamps inside encoders or passes",
+                Features::TIMESTAMP_QUERY,
+                features,
+            )?;
+        }
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
             AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
@@ -360,11 +415,12 @@ impl Adapter {
                 self.info.backend,
                 desc.label,
                 &desc.required_limits,
+                features,
             )?),
             AdapterInner::Null(config) => {
                 DeviceBackend::Null(NullDevice::new(config.memory_budget, config.latency))
             }
         };
-        Device::new(backend, desc)
+        Device::new(backend, desc, features)
     }
 }

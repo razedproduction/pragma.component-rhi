@@ -29,7 +29,7 @@ scheduler, and conflicting access between components is caught when the graph is
 
 ## Status
 
-**1.0.0 — stable** ([crates.io](https://crates.io/crates/pragma_rhi),
+**1.1.0 — stable** ([crates.io](https://crates.io/crates/pragma_rhi),
 [docs.rs](https://docs.rs/pragma_rhi)). Adapters of Vulkan, D3D12 and the null backend; devices;
 buffers, textures, views and samplers; shader modules validated by naga on every backend; bind
 groups, pipeline layouts, render and compute pipelines with a pipeline cache and compilation on
@@ -43,7 +43,9 @@ GPU and has a headless surface. `cargo run --example rhi_sim` runs the whole sli
 adapter. Hardening (M5): a golden-image suite on WARP and lavapipe, fuzzing against oracles,
 device-loss recovery tests, benchmarks with a bench gate and semver checks. M6: the API review
 (`#[non_exhaustive]` where the API will grow), rustdoc examples on every public type and an
-"Integrating into an engine" section in the crate docs. See the [roadmap](docs/roadmap.md) and
+"Integrating into an engine" section in the crate docs. 1.1.0 (M7) adds optional features, BC
+and ASTC textures, stencil reference and blend constant, indirect draws and dispatches, and
+timestamp queries; the rest of what the components need is planned for 1.2 and 1.3. See the [roadmap](docs/roadmap.md) and
 the [architecture](docs/architecture.md).
 
 ## Building

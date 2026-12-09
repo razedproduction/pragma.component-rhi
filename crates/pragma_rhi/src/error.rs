@@ -3,6 +3,7 @@
 use pragma_core::graph::GraphError;
 use pragma_core::tasks::AsyncError;
 
+use crate::Features;
 use crate::handle::ResourceKind;
 use crate::shader::{ShaderStage, SourceLocation};
 use crate::surface::SurfaceError;
@@ -128,6 +129,16 @@ pub enum RhiError {
         /// The rule that was broken.
         reason: String,
     },
+    /// A descriptor, format or command needs optional features the device did not enable, or
+    /// a device was requested with features its adapter lacks (DECISIONS #32).
+    #[error("{what} needs the features {missing:?}, which the device does not have")]
+    #[non_exhaustive]
+    MissingFeatures {
+        /// What needed them: a format, a resource kind or a command.
+        what: &'static str,
+        /// The features that are missing.
+        missing: Features,
+    },
     /// A surface operation failed — the swapchain is outdated or lost, the window is occluded —
     /// or the surface is not in the state the call needs.
     #[error("surface: {0}")]
@@ -184,6 +195,20 @@ impl RhiError {
             limit,
             requested: requested.into(),
             max: max.into(),
+        }
+    }
+
+    /// `Ok` when `available` contains `needed`, else [`RhiError::MissingFeatures`].
+    pub(crate) fn needs(
+        what: &'static str,
+        needed: Features,
+        available: Features,
+    ) -> Result<(), Self> {
+        let missing = needed.difference(available);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Self::MissingFeatures { what, missing })
         }
     }
 

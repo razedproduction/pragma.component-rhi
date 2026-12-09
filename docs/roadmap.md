@@ -15,6 +15,10 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M4 | 0.4.0 | Surfaces, frames in flight, uploads, deferred destruction | ✅ |
 | M5 | 0.5.0 | Hardening: golden images, fuzz, benches, semver | ✅ |
 | M6 | 1.0.0 | Stable API, publication | ✅ |
+| M7 | 1.1.0 | Optional features, compressed formats, stencil/blend state, indirect commands, timestamps | ✅ |
+| M8 | 1.2.0 | Compute and readback for simulation: completion per submission, readback ring, overridable constants, subgroups, render bundles | 📋 |
+| M9 | 1.3.0 | Sharing a device between components; fault injection in the null backend | 📋 |
+| — | 1.x | Later additions, each when its consumer needs it (ray queries, multi-draw-indirect, binding arrays, pipeline cache) | 📋 |
 
 ---
 
@@ -115,6 +119,89 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 - [x] crates.io metadata: version 1.0.0, `publish` enabled, the crate's own README and LICENSE,
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
+
+---
+
+## Additions requested by the components (DECISIONS #31)
+
+The components built on `pragma_rhi` record what they need from it in their own design
+documents. This is the consolidated list: each row says who asked, where, and which release
+answers it. Every item is additive (DECISIONS #27), so each release is a 1.x minor release.
+
+| Addition | Requested by | Release | Decision |
+|---|---|---|---|
+| Optional device features (`Features`, `request_device_with_features`) | renderer §13 (M2) | 1.1.0 ✅ | #32 |
+| BC and ASTC compressed texture formats | renderer §13 (M2) | 1.1.0 ✅ | #32 |
+| `set_stencil_reference`, `set_blend_constant` | renderer §13 (M5) | 1.1.0 ✅ | #33 |
+| `draw_indirect`, `draw_indexed_indirect`, `dispatch_workgroups_indirect` | renderer #28 (M6), audio A3, physics §3.4 | 1.1.0 ✅ | #34 |
+| Timestamp queries: per pass, inside encoders and passes, non-blocking readback | renderer §13 (M8), audio A2, physics §3.4 | 1.1.0 ✅ | #35 |
+| Completion per submission (`is_complete(SubmissionIndex)`), readback polling that never blocks | audio A5 | 1.2.0 | — |
+| A bounded readback ring with a latency bound and timeouts | physics §3.4, fault-tolerance §3.6 | 1.2.0 | — |
+| Pipeline-overridable constants (WGSL `override`) for quality tiers | physics §3.4 | 1.2.0 | — |
+| Subgroup operations as an optional feature | audio A4, physics §3.4 | 1.2.0 | — |
+| Render bundles | renderer #51 (M8) | 1.2.0 | — |
+| Integer atomics on storage buffers (core WGSL; tests that the front end accepts them) | physics §3.4 | 1.2.0 | — |
+| Large storage buffers and sub-allocation of one buffer by several users | physics §3.4 | 1.2.0 | — |
+| Several compute-only devices per adapter, each with its own loss reporting (already possible; documented and tested) | audio A6 | 1.3.0 | — |
+| Recording into another component's frame on a shared device; buffers shared with the renderer without readback | audio A7, physics §3.2 and §3.4 | 1.3.0 | — |
+| Fault injection in the null backend (out of memory, readback timeout, pipeline failure; device loss exists) | physics fault-tolerance §3.6 | 1.3.0 | — |
+| The null backend validates the new commands without running them | audio A8 | with each release ✅ | #37 |
+| Acceleration structures and ray queries | audio A1, renderer §13 | after wgpu stabilizes them | #38 |
+| Multi-draw-indirect (count), texture binding arrays | renderer §13 (after its 1.0) | later 1.x | — |
+| Persistent pipeline cache across runs | renderer §13 (if first-run compilation shows) | later 1.x | — |
+| Parallel wgpu encoding of a submission | renderer §13 (if its benchmarks show it) | later 1.x, no API change | — |
+| A second (async compute) queue | physics §3.4, renderer §13 | not offered while wgpu has one queue | #36 |
+| Executing compute shaders on the null backend | physics §3.4 | not taken | #37 |
+| Variable-rate shading, mesh shaders | renderer §13 | when wgpu exposes them | — |
+
+Sources: pragma.component-renderer `docs/architecture.md` §13 and DECISIONS #18, #28, #51;
+pragma.component-audio `docs/gpu.md` §8 and DECISIONS #59; pragma.component-physics
+`docs/solvers.md` §3.4 and `docs/fault-tolerance.md` §3.6.
+
+## M7 — Features, state, indirect commands, timestamps (1.1.0) ✅
+
+- [x] **Decisions:** the consolidated plan (DECISIONS #31), optional features and compressed
+      formats (#32), stencil reference and blend constant (#33), indirect commands (#34),
+      timestamp queries (#35); no second queue (#36), no shader execution on the null backend
+      (#37), ray tracing after wgpu stabilizes it (#38)
+- [x] `Features`, `Adapter::features`, `Adapter::request_device_with_features`,
+      `Device::features`, `RhiError::MissingFeatures`; the null adapter reports every feature
+- [x] BC1–BC7 and ASTC (LDR) formats: block-wise validation, copies, uploads, readback and null
+      memory; `TextureFormat::block_dimensions`, `is_compressed`, `required_features`
+- [x] `RenderPass::set_stencil_reference`, `set_blend_constant`
+- [x] `draw_indirect`, `draw_indexed_indirect`, `dispatch_workgroups_indirect` with validation
+      and usage scopes
+- [x] `QuerySet`, pass timestamp writes, `write_timestamp` in encoders and passes,
+      `resolve_query_set`, `BufferUsages::QUERY_RESOLVE`, `Device::timestamp_period`
+- [x] Tests on the null backend and on lavapipe (`tests/features.rs`, `tests/indirect.rs`,
+      `tests/queries.rs`); version 1.1.0
+
+## M8 — Compute and readback for simulation (1.2.0)
+
+For pragma.component-physics M9 (GPU foundation) and pragma.component-audio M9 (GPU
+acceleration), and the renderer's M8 (render bundles).
+
+- [ ] `Device::is_complete(SubmissionIndex)` and completion reported per submission without
+      blocking (audio A5)
+- [ ] A readback ring: a fixed number of slots per stream, one-tick-late results, and a
+      timeout (in polls) after which a slot reports a typed error instead of waiting
+      (physics §3.4, fault-tolerance §3.6)
+- [ ] Pipeline-overridable constants on compute and render pipelines, part of the cache key
+- [ ] `Features::SUBGROUP` and naga's subgroup operations in the shader front end
+- [ ] Render bundles: recorded and validated once, executed in a pass each frame
+- [ ] Tests that integer atomics (`atomicAdd`, `atomicMin`/`atomicMax`, compare-exchange) pass
+      the front end and give the same results on WARP and lavapipe; buffer sub-allocation
+      guidance (bindings with offsets, `max_storage_buffer_binding_size`)
+
+## M9 — Shared devices and fault injection (1.3.0)
+
+- [ ] **Decision:** how a component records into another component's frame on the same device
+      (audio A7, physics "no own device") and how buffers are shared with the renderer without
+      readback
+- [ ] Several compute-only devices per adapter, each with its own loss reporting, documented and
+      tested (audio A6)
+- [ ] Null-backend fault injection: out of memory at the n-th allocation, readback timeouts,
+      pipeline compilation failures (physics fault-tolerance §3.6)
 
 ---
 

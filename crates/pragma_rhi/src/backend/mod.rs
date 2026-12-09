@@ -22,8 +22,8 @@ use gpu::{GpuBinding, GpuContext};
 use crate::binding::BindGroupLayoutEntry;
 use crate::pipeline::{ComputeKey, RenderKey};
 use crate::{
-    Backend, BufferInfo, Color, Extent3d, IndexFormat, Operations, Origin3d, RhiError, SamplerInfo,
-    TexelCopyBufferLayout, TextureInfo, TextureViewInfo,
+    Backend, BufferInfo, Color, Extent3d, IndexFormat, Operations, Origin3d, QuerySetInfo,
+    RhiError, SamplerInfo, TexelCopyBufferLayout, TextureInfo, TextureViewInfo,
 };
 
 /// A device of one of the backends.
@@ -55,6 +55,7 @@ pub(crate) type BindGroupObj = Obj<wgpu::BindGroup>;
 pub(crate) type PipelineLayoutObj = Obj<wgpu::PipelineLayout>;
 pub(crate) type RenderPipelineObj = Obj<wgpu::RenderPipeline>;
 pub(crate) type ComputePipelineObj = Obj<wgpu::ComputePipeline>;
+pub(crate) type QuerySetObj = Obj<wgpu::QuerySet>;
 
 /// How a buffer is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +174,14 @@ pub(crate) struct DepthOp<'a> {
     pub(crate) stencil: Option<Operations<u32>>,
 }
 
+/// The timestamps a pass writes when it begins and ends.
+#[derive(Clone, Copy)]
+pub(crate) struct TimestampOp<'a> {
+    pub(crate) set: &'a QuerySetObj,
+    pub(crate) beginning: Option<u32>,
+    pub(crate) end: Option<u32>,
+}
+
 pub(crate) enum RenderOp<'a> {
     SetPipeline(&'a RenderPipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
@@ -186,23 +195,32 @@ pub(crate) enum RenderOp<'a> {
     SetScissorRect([u32; 4]),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
+    SetStencilReference(u32),
+    SetBlendConstant(Color),
+    DrawIndirect(&'a BufferObj, u64),
+    DrawIndexedIndirect(&'a BufferObj, u64),
+    WriteTimestamp(&'a QuerySetObj, u32),
 }
 
 pub(crate) enum ComputeOp<'a> {
     SetPipeline(&'a ComputePipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
     Dispatch([u32; 3]),
+    DispatchIndirect(&'a BufferObj, u64),
+    WriteTimestamp(&'a QuerySetObj, u32),
 }
 
 pub(crate) struct RenderPassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) colors: Vec<Option<ColorOp<'a>>>,
     pub(crate) depth: Option<DepthOp<'a>>,
+    pub(crate) timestamps: Option<TimestampOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
 }
 
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) label: Option<&'a str>,
+    pub(crate) timestamps: Option<TimestampOp<'a>>,
     pub(crate) ops: Vec<ComputeOp<'a>>,
 }
 
@@ -237,6 +255,13 @@ pub(crate) enum Op<'a> {
     },
     RenderPass(RenderPassOp<'a>),
     ComputePass(ComputePassOp<'a>),
+    WriteTimestamp(&'a QuerySetObj, u32),
+    ResolveQuerySet {
+        set: &'a QuerySetObj,
+        queries: Range<u32>,
+        dst: &'a BufferObj,
+        dst_offset: u64,
+    },
 }
 
 /// One validated command buffer.
@@ -479,6 +504,25 @@ impl DeviceBackend {
                 device.create_pipeline_layout(label, &groups).map(Obj::Wgpu)
             }
             Self::Null(_) => Ok(Obj::Null(())),
+        }
+    }
+
+    pub(crate) fn create_query_set(
+        &mut self,
+        label: Option<&str>,
+        info: &QuerySetInfo,
+    ) -> Result<QuerySetObj, RhiError> {
+        match self {
+            Self::Wgpu(device) => device.create_query_set(label, info).map(Obj::Wgpu),
+            Self::Null(_) => Ok(Obj::Null(())),
+        }
+    }
+
+    /// Nanoseconds per timestamp tick: the queue's on wgpu, 1 on the null backend.
+    pub(crate) fn timestamp_period(&self) -> f32 {
+        match self {
+            Self::Wgpu(device) => device.timestamp_period(),
+            Self::Null(_) => 1.0,
         }
     }
 

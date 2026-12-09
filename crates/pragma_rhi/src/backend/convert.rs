@@ -11,9 +11,9 @@ use crate::pipeline::{
     PrimitiveTopology, StencilFaceState, StencilOperation, VertexFormat, VertexStepMode,
 };
 use crate::{
-    AddressMode, BufferUsages, Color, CompareFunction, FilterMode, LoadOp, Operations, Origin3d,
-    ShaderStages, StoreOp, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat,
-    TextureUsages, TextureViewDimension,
+    AddressMode, AstcBlock, AstcChannel, BufferUsages, Color, CompareFunction, FilterMode, LoadOp,
+    Operations, Origin3d, ShaderStages, StoreOp, TexelCopyBufferLayout, TextureAspect,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
 };
 
 fn map_flags<O: bitflags::Flags + Copy, T: bitflags::Flags + Copy>(ours: O, pairs: &[(O, T)]) -> T {
@@ -36,6 +36,10 @@ pub(super) fn buffer_usages(usage: BufferUsages) -> wgpu::BufferUsages {
             (BufferUsages::UNIFORM, wgpu::BufferUsages::UNIFORM),
             (BufferUsages::STORAGE, wgpu::BufferUsages::STORAGE),
             (BufferUsages::INDIRECT, wgpu::BufferUsages::INDIRECT),
+            (
+                BufferUsages::QUERY_RESOLVE,
+                wgpu::BufferUsages::QUERY_RESOLVE,
+            ),
         ],
     )
 }
@@ -140,6 +144,46 @@ pub(super) const fn texture_format(format: TextureFormat) -> wgpu::TextureFormat
         TextureFormat::Depth32Float => wgpu::TextureFormat::Depth32Float,
         TextureFormat::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
         TextureFormat::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Bc1RgbaUnorm => wgpu::TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Bc1RgbaUnormSrgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        TextureFormat::Bc2RgbaUnorm => wgpu::TextureFormat::Bc2RgbaUnorm,
+        TextureFormat::Bc2RgbaUnormSrgb => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+        TextureFormat::Bc3RgbaUnorm => wgpu::TextureFormat::Bc3RgbaUnorm,
+        TextureFormat::Bc3RgbaUnormSrgb => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        TextureFormat::Bc4RUnorm => wgpu::TextureFormat::Bc4RUnorm,
+        TextureFormat::Bc4RSnorm => wgpu::TextureFormat::Bc4RSnorm,
+        TextureFormat::Bc5RgUnorm => wgpu::TextureFormat::Bc5RgUnorm,
+        TextureFormat::Bc5RgSnorm => wgpu::TextureFormat::Bc5RgSnorm,
+        TextureFormat::Bc6hRgbUfloat => wgpu::TextureFormat::Bc6hRgbUfloat,
+        TextureFormat::Bc6hRgbFloat => wgpu::TextureFormat::Bc6hRgbFloat,
+        TextureFormat::Bc7RgbaUnorm => wgpu::TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Bc7RgbaUnormSrgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        TextureFormat::Astc { block, channel } => wgpu::TextureFormat::Astc {
+            block: astc_block(block),
+            channel: match channel {
+                AstcChannel::Unorm => wgpu::AstcChannel::Unorm,
+                AstcChannel::UnormSrgb => wgpu::AstcChannel::UnormSrgb,
+            },
+        },
+    }
+}
+
+const fn astc_block(block: AstcBlock) -> wgpu::AstcBlock {
+    match block {
+        AstcBlock::B4x4 => wgpu::AstcBlock::B4x4,
+        AstcBlock::B5x4 => wgpu::AstcBlock::B5x4,
+        AstcBlock::B5x5 => wgpu::AstcBlock::B5x5,
+        AstcBlock::B6x5 => wgpu::AstcBlock::B6x5,
+        AstcBlock::B6x6 => wgpu::AstcBlock::B6x6,
+        AstcBlock::B8x5 => wgpu::AstcBlock::B8x5,
+        AstcBlock::B8x6 => wgpu::AstcBlock::B8x6,
+        AstcBlock::B8x8 => wgpu::AstcBlock::B8x8,
+        AstcBlock::B10x5 => wgpu::AstcBlock::B10x5,
+        AstcBlock::B10x6 => wgpu::AstcBlock::B10x6,
+        AstcBlock::B10x8 => wgpu::AstcBlock::B10x8,
+        AstcBlock::B10x10 => wgpu::AstcBlock::B10x10,
+        AstcBlock::B12x10 => wgpu::AstcBlock::B12x10,
+        AstcBlock::B12x12 => wgpu::AstcBlock::B12x12,
     }
 }
 

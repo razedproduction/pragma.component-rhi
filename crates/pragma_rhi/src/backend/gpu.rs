@@ -19,7 +19,10 @@ use crate::pipeline::{ComputeKey, RenderKey};
 use crate::surface::{
     CompositeAlphaMode, PresentMode, SurfaceCapabilities, SurfaceConfiguration, SurfaceError,
 };
-use crate::{Backend, BufferInfo, Limits, RhiError, SamplerInfo, TextureInfo, TextureViewInfo};
+use crate::{
+    Backend, BufferInfo, Limits, QUERY_SIZE, QuerySetInfo, QueryType, RhiError, SamplerInfo,
+    TextureInfo, TextureViewInfo,
+};
 
 /// What a creation on any thread needs: the device and its loss flag. Cheap to clone (wgpu's
 /// device is reference-counted), `Send` and `Sync`.
@@ -202,6 +205,7 @@ impl GpuDevice {
         backend: Backend,
         label: Option<&str>,
         limits: &Limits,
+        features: crate::Features,
     ) -> Result<Self, RhiError> {
         // The adapter's own limits are always requestable; ours narrow the ones we validate.
         let mut required_limits = adapter.limits();
@@ -209,6 +213,7 @@ impl GpuDevice {
         let desc = wgpu::DeviceDescriptor {
             label,
             required_limits,
+            required_features: features.to_wgpu(),
             ..wgpu::DeviceDescriptor::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc))
@@ -395,6 +400,28 @@ impl GpuDevice {
         };
         self.context
             .scoped(0, |device| device.create_bind_group(&desc))
+    }
+
+    pub(crate) fn create_query_set(
+        &self,
+        label: Option<&str>,
+        info: &QuerySetInfo,
+    ) -> Result<wgpu::QuerySet, RhiError> {
+        let desc = wgpu::QuerySetDescriptor {
+            label,
+            ty: match info.ty {
+                QueryType::Timestamp => wgpu::QueryType::Timestamp,
+            },
+            count: info.count,
+        };
+        self.context
+            .scoped(u64::from(info.count).saturating_mul(QUERY_SIZE), |device| {
+                device.create_query_set(&desc)
+            })
+    }
+
+    pub(crate) fn timestamp_period(&self) -> f32 {
+        self.queue.get_timestamp_period()
     }
 
     pub(crate) fn create_pipeline_layout(
@@ -782,11 +809,21 @@ fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiErro
                     })
                 })
                 .transpose()?;
+            let timestamp_writes = pass
+                .timestamps
+                .map(|t| {
+                    Ok::<_, RhiError>(wgpu::RenderPassTimestampWrites {
+                        query_set: wgpu_of(t.set)?,
+                        beginning_of_pass_write_index: t.beginning,
+                        end_of_pass_write_index: t.end,
+                    })
+                })
+                .transpose()?;
             let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: pass.label,
                 color_attachments: &colors,
                 depth_stencil_attachment,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -818,13 +855,45 @@ fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiErro
                     RenderOp::DrawIndexed(indices, base_vertex, instances) => {
                         render.draw_indexed(indices.clone(), *base_vertex, instances.clone());
                     }
+                    RenderOp::SetStencilReference(reference) => {
+                        render.set_stencil_reference(*reference);
+                    }
+                    RenderOp::SetBlendConstant(color) => {
+                        render.set_blend_constant(convert::color(*color));
+                    }
+                    RenderOp::DrawIndirect(buffer, offset) => {
+                        render.draw_indirect(wgpu_of(buffer)?, *offset);
+                    }
+                    RenderOp::DrawIndexedIndirect(buffer, offset) => {
+                        render.draw_indexed_indirect(wgpu_of(buffer)?, *offset);
+                    }
+                    RenderOp::WriteTimestamp(set, index) => {
+                        render.write_timestamp(wgpu_of(set)?, *index);
+                    }
                 }
             }
         }
+        Op::WriteTimestamp(set, index) => encoder.write_timestamp(wgpu_of(set)?, *index),
+        Op::ResolveQuerySet {
+            set,
+            queries,
+            dst,
+            dst_offset,
+        } => encoder.resolve_query_set(wgpu_of(set)?, queries.clone(), wgpu_of(dst)?, *dst_offset),
         Op::ComputePass(pass) => {
+            let timestamp_writes = pass
+                .timestamps
+                .map(|t| {
+                    Ok::<_, RhiError>(wgpu::ComputePassTimestampWrites {
+                        query_set: wgpu_of(t.set)?,
+                        beginning_of_pass_write_index: t.beginning,
+                        end_of_pass_write_index: t.end,
+                    })
+                })
+                .transpose()?;
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: pass.label,
-                timestamp_writes: None,
+                timestamp_writes,
             });
             for op in &pass.ops {
                 match op {
@@ -833,6 +902,12 @@ fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiErro
                         compute.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
                     ComputeOp::Dispatch([x, y, z]) => compute.dispatch_workgroups(*x, *y, *z),
+                    ComputeOp::DispatchIndirect(buffer, offset) => {
+                        compute.dispatch_workgroups_indirect(wgpu_of(buffer)?, *offset);
+                    }
+                    ComputeOp::WriteTimestamp(set, index) => {
+                        compute.write_timestamp(wgpu_of(set)?, *index);
+                    }
                 }
             }
         }

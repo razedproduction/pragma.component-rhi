@@ -41,6 +41,8 @@ pub enum ResourceKind {
     RenderPipeline,
     /// A [`ComputePipeline`].
     ComputePipeline,
+    /// A [`QuerySet`].
+    QuerySet,
 }
 
 impl fmt::Display for ResourceKind {
@@ -56,6 +58,7 @@ impl fmt::Display for ResourceKind {
             Self::PipelineLayout => "pipeline layout",
             Self::RenderPipeline => "render pipeline",
             Self::ComputePipeline => "compute pipeline",
+            Self::QuerySet => "query set",
         })
     }
 }
@@ -165,6 +168,10 @@ handle!(
 handle!(
     /// A compute pipeline; its [`PipelineLayout`] cannot be destroyed while it lives.
     ComputePipeline
+);
+handle!(
+    /// A set of GPU queries (timestamps), written by commands and resolved into a buffer.
+    QuerySet
 );
 
 #[derive(Debug)]

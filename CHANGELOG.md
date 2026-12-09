@@ -4,6 +4,45 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-09
+
+The first additions requested by the components built on `pragma_rhi` (pragma.component-renderer,
+pragma.component-audio, pragma.component-physics); the plan for the rest is in
+`docs/roadmap.md` (DECISIONS #31). Every change is additive.
+
+### Added
+
+- Optional device features (DECISIONS #32): `Features` (`TEXTURE_COMPRESSION_BC`,
+  `TEXTURE_COMPRESSION_ASTC`, `TIMESTAMP_QUERY`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`,
+  `TIMESTAMP_QUERY_INSIDE_PASSES`, `INDIRECT_FIRST_INSTANCE`), `Adapter::features`,
+  `Adapter::request_device_with_features`, `Device::features` and
+  `RhiError::MissingFeatures`. The null adapter reports every feature.
+- Compressed texture formats (DECISIONS #32): BC1–BC7 and `TextureFormat::Astc { block, channel }`
+  with `AstcBlock` and `AstcChannel`; `TextureFormat::block_dimensions`, `is_compressed` and
+  `required_features`. Copies, uploads and readback of compressed textures work in whole blocks;
+  the null backend stores them as rows of blocks.
+- `RenderPass::set_stencil_reference` and `RenderPass::set_blend_constant` (DECISIONS #33).
+- Indirect commands (DECISIONS #34): `RenderPass::draw_indirect`,
+  `RenderPass::draw_indexed_indirect`, `ComputePass::dispatch_workgroups_indirect` and the
+  argument sizes `DRAW_INDIRECT_SIZE`, `DRAW_INDEXED_INDIRECT_SIZE`, `DISPATCH_INDIRECT_SIZE`.
+- Timestamp queries (DECISIONS #35): the `QuerySet` handle (`ResourceKind::QuerySet`),
+  `QuerySetDescriptor`, `QuerySetInfo`, `QueryType`, `Device::create_query_set`,
+  `query_set_info`, `destroy_query_set` and `timestamp_period`;
+  `CommandEncoder::begin_render_pass_with_timestamps`, `begin_compute_pass_with_timestamps`
+  with `PassTimestampWrites`; `write_timestamp` on encoders and passes;
+  `CommandEncoder::resolve_query_set` and `BufferUsages::QUERY_RESOLVE`; the constants
+  `QUERY_SET_MAX_QUERIES`, `QUERY_SIZE`, `QUERY_RESOLVE_BUFFER_ALIGNMENT`. The null backend
+  resolves timestamps to zero.
+- Tests `tests/features.rs`, `tests/indirect.rs` and `tests/queries.rs`, each on the null
+  backend and on every GPU adapter present.
+- Decisions #31–#38: the consolidated plan of additions, the four above, no second queue
+  (#36), no shader execution on the null backend (#37), ray tracing after wgpu stabilizes it
+  (#38). The roadmap gains M7–M9.
+
+### Changed
+
+- The version is 1.1.0.
+
 ## [1.0.0] - 2026-11-10
 
 The first crates.io release (M6, DECISIONS #30): the API of 0.5.0, reviewed and documented
