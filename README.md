@@ -29,10 +29,12 @@ scheduler, and conflicting access between components is caught when the graph is
 
 ## Status
 
-**1.1.0 — local release candidate.** The new `CommandGraph::record_into` and
+**[1.1.0 on crates.io](https://crates.io/crates/pragma_rhi/1.1.0)**
+
+The new `CommandGraph::record_into` and
 `Device::submit_ref` APIs let callers reuse command buffers across frames.
 
-**1.0.0 — published stable** ([crates.io](https://crates.io/crates/pragma_rhi),
+**1.0.0 — first stable release** ([crates.io](https://crates.io/crates/pragma_rhi),
 [docs.rs](https://docs.rs/pragma_rhi)). Adapters of Vulkan, D3D12 and the null backend; devices;
 buffers, textures, views and samplers; shader modules validated by naga on every backend; bind
 groups, pipeline layouts, render and compute pipelines with a pipeline cache and compilation on

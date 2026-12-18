@@ -116,6 +116,15 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
+### 1.1.0 publication (2026-12-19)
+
+- Published [pragma_rhi 1.1.0](https://crates.io/crates/pragma_rhi/1.1.0)
+  from `fe5510f` with owner approval after a locked dry run.
+- Downloaded the package through Cargo and verified its SHA-256 against the
+  registry index, `8b7107f61f1bed9b72cfc78c81e9757ec2779f0f4e7b1bc6498d93065c40504a`.
+  Compared all 48 files with the candidate below. Only the commit identifier
+  in `.cargo_vcs_info.json` changed. No Git tag or push accompanied publication.
+
 ### Local 1.1.0 release candidate (2026-12-19)
 
 - Branch `codex/rhi-renderer-m1`, range `e88c387..63fd409`. Decision #32.
