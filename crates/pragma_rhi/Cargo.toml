@@ -18,6 +18,7 @@ categories.workspace = true
 bench = false
 
 [dependencies]
+smallvec = { workspace = true }
 pragma_core = { workspace = true, features = ["jobs", "graph", "async"] }
 thiserror = { workspace = true }
 wgpu = { workspace = true }

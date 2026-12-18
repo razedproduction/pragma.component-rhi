@@ -26,6 +26,7 @@ pub(crate) struct NullDevice {
     next_id: NullId,
     /// The bytes of every resource written so far, by id.
     memory: HashMap<NullId, Vec<u8>>,
+    clear_row: Vec<u8>,
     /// How many submissions the null "GPU" keeps in flight when polled without waiting.
     latency: u32,
     submitted: u64,
@@ -51,6 +52,7 @@ impl NullDevice {
             lost: false,
             next_id: 0,
             memory: HashMap::new(),
+            clear_row: Vec::new(),
             latency,
             submitted: 0,
             completed: 0,
@@ -288,7 +290,8 @@ impl NullDevice {
             .ok()
             .and_then(|width| width.checked_mul(texel.len()))
             .ok_or(oom(u64::MAX))?;
-        let mut row = Vec::new();
+        let mut row = std::mem::take(&mut self.clear_row);
+        row.clear();
         row.try_reserve_exact(row_len)
             .map_err(|_| oom(row_len as u64))?;
         for _ in 0..size.width {
@@ -297,6 +300,7 @@ impl NullDevice {
         for y in 0..size.height {
             self.store(id, total, layout.row(target.mip, y, target.layer), &row)?;
         }
+        self.clear_row = row;
         Ok(())
     }
 

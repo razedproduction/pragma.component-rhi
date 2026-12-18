@@ -114,10 +114,12 @@ const fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+type TextureUse = (Texture, Range<u32>, Range<u32>, Use);
+
 #[derive(Debug, Default)]
 struct Scope {
     buffers: Vec<(Buffer, Use)>,
-    textures: Vec<(Texture, Range<u32>, Range<u32>, Use)>,
+    textures: smallvec::SmallVec<[TextureUse; 1]>,
 }
 
 impl Scope {
@@ -212,7 +214,7 @@ impl<'d> Ctx<'d> {
             return Err(RhiError::OutOfMemory { bytes: 0 });
         }
         let label = buffer.label.as_deref();
-        let mut ops = Vec::new();
+        let mut ops = smallvec::SmallVec::<[Op; 1]>::new();
         ops.try_reserve_exact(buffer.commands.len())
             .map_err(|_| RhiError::OutOfMemory {
                 bytes: buffer.commands.len() as u64,
@@ -789,8 +791,8 @@ impl<'d> Ctx<'d> {
         )?;
         let mut scope = Scope::default();
         let mut shape = None;
-        let mut colors = Vec::new();
-        let mut formats = Vec::new();
+        let mut colors = smallvec::SmallVec::new();
+        let mut formats = smallvec::SmallVec::<[_; 1]>::new();
         for attachment in &pass.colors {
             match attachment {
                 Some(attachment) => {
@@ -843,8 +845,16 @@ impl<'d> Ctx<'d> {
         let (width, height, samples) = shape.unwrap_or((0, 0, 1));
 
         let mut pipeline: Option<&'d RenderEntry> = None;
-        let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
-        let mut vertex: Vec<Option<BufferRange>> = vec![None; limits.max_vertex_buffers as usize];
+        let mut groups: Vec<Option<Bound<'d>>> = if pass.commands.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; limits.max_bind_groups as usize]
+        };
+        let mut vertex: Vec<Option<BufferRange>> = if pass.commands.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; limits.max_vertex_buffers as usize]
+        };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
         for command in &pass.commands {
@@ -856,7 +866,7 @@ impl<'d> Ctx<'d> {
                     while wanted.last() == Some(&None) {
                         wanted.pop();
                     }
-                    site.check(wanted == formats, || {
+                    site.check(wanted.as_slice() == formats.as_slice(), || {
                         "the pipeline's color formats differ from the pass's attachments".to_owned()
                     })?;
                     site.check(entry.info.depth_stencil_format == depth_format, || {
@@ -1218,8 +1228,23 @@ impl Device {
     ) -> Result<SubmissionIndex, RhiError> {
         self.alive()?;
         let buffers: Vec<CommandBuffer> = command_buffers.into_iter().collect();
+        self.submit_buffers(&buffers)
+    }
+
+    /// Submits borrowed command buffers with the validation and ordering of [`Self::submit`].
+    /// The caller can reuse their storage via [`crate::CommandGraph::record_into`].
+    /// Repeated submissions revalidate all handles against the current device state.
+    ///
+    /// # Errors
+    /// The same submission, validation and device errors as [`Self::submit`].
+    pub fn submit_ref(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
+        self.alive()?;
+        self.submit_buffers(buffers)
+    }
+
+    fn submit_buffers(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
         let uploads = self.belt.take_pending();
-        match self.submit_with(uploads.as_ref(), &buffers) {
+        match self.submit_with(uploads.as_ref(), buffers) {
             Ok(index) => Ok(index),
             Err((err, keep_uploads)) => {
                 match uploads {
@@ -1251,9 +1276,9 @@ impl Device {
             render_pipelines: &self.render_pipelines,
             compute_pipelines: &self.compute_pipelines,
         };
-        let mut batches = Vec::new();
+        let mut batches = smallvec::SmallVec::<[Batch; 1]>::new();
         batches
-            .try_reserve_exact(buffers.len().saturating_add(1))
+            .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
                 (RhiError::OutOfMemory { bytes }, true)

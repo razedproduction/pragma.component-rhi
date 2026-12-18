@@ -640,6 +640,7 @@ fn try_copy<T: Clone>(items: &[T], out_of_memory: &mut bool) -> Vec<T> {
 /// ```
 #[derive(Debug, Default)]
 pub struct CommandEncoder {
+    spare_render: Option<RenderPassData>,
     label: Option<String>,
     commands: Vec<Command>,
     out_of_memory: bool,
@@ -650,6 +651,7 @@ impl CommandEncoder {
     #[must_use]
     pub fn new(label: Option<&str>) -> Self {
         Self {
+            spare_render: None,
             label: label.map(str::to_owned),
             commands: Vec::new(),
             out_of_memory: false,
@@ -780,16 +782,40 @@ impl CommandEncoder {
 
     /// Begins a render pass; it ends when the returned [`RenderPass`] is dropped.
     pub fn begin_render_pass(&mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'_> {
-        let colors = try_copy(desc.color_attachments, &mut self.out_of_memory);
+        let mut data = self.spare_render.take().unwrap_or_default();
+        if data.label.as_deref() != desc.label {
+            data.label = desc.label.map(str::to_owned);
+        }
+        data.colors.clear();
+        if data
+            .colors
+            .try_reserve_exact(desc.color_attachments.len())
+            .is_ok()
+        {
+            data.colors.extend_from_slice(desc.color_attachments);
+        } else {
+            self.out_of_memory = true;
+        }
+        data.depth_stencil = desc.depth_stencil_attachment;
+        data.commands.clear();
         RenderPass {
-            data: RenderPassData {
-                label: desc.label.map(str::to_owned),
-                colors,
-                depth_stencil: desc.depth_stencil_attachment,
-                commands: Vec::new(),
-            },
+            data,
             encoder: self,
         }
+    }
+
+    /// Reclaims a recording task's storage without retaining any commands.
+    pub(crate) fn recycle(buffer: CommandBuffer) -> Self {
+        let mut encoder = Self::from_buffer(buffer);
+        encoder.out_of_memory = false;
+        encoder.spare_render = encoder
+            .commands
+            .drain(..)
+            .find_map(|command| match command {
+                Command::RenderPass(pass) => Some(pass),
+                _ => None,
+            });
+        encoder
     }
 
     /// Begins a compute pass; it ends when the returned [`ComputePass`] is dropped.
@@ -825,6 +851,7 @@ impl CommandEncoder {
     /// submission).
     pub(crate) fn from_buffer(buffer: CommandBuffer) -> Self {
         Self {
+            spare_render: None,
             label: buffer.label,
             commands: buffer.commands,
             out_of_memory: buffer.out_of_memory,

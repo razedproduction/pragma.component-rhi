@@ -196,7 +196,7 @@ pub(crate) enum ComputeOp<'a> {
 
 pub(crate) struct RenderPassOp<'a> {
     pub(crate) label: Option<&'a str>,
-    pub(crate) colors: Vec<Option<ColorOp<'a>>>,
+    pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
     pub(crate) depth: Option<DepthOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
 }
@@ -242,7 +242,7 @@ pub(crate) enum Op<'a> {
 /// One validated command buffer.
 pub(crate) struct Batch<'a> {
     pub(crate) label: Option<&'a str>,
-    pub(crate) ops: Vec<Op<'a>>,
+    pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
 }
 
 // ---------------------------------------------------------------------------------------------

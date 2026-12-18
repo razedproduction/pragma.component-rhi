@@ -81,25 +81,42 @@ fn recording(c: &mut Criterion) {
         });
     });
 
-    group.bench_with_input(BenchmarkId::new("graph_8_tasks", N), &N, |b, &n| {
-        let pool = ThreadPool::new(PoolConfig::default().with_workers(4)).expect("a pool");
-        let mut builder = CommandGraph::builder();
-        for task in 0..TASKS {
-            builder.record(
-                format!("draws_{task}"),
-                |t| t.reads::<DrawScene>(),
-                move |ctx, encoder| {
-                    let scene = ctx.read::<DrawScene>()?;
-                    record_draws(&scene, encoder, n / TASKS);
-                    Ok(())
-                },
-            );
-        }
-        let mut graph = builder.build().expect("a graph");
-        let mut resources = Resources::new();
-        resources.insert(scene);
-        b.iter(|| black_box(graph.record(&pool, &mut resources).expect("recorded")));
-    });
+    for reuse in [false, true] {
+        let name = if reuse {
+            "graph_8_tasks_reuse"
+        } else {
+            "graph_8_tasks"
+        };
+        group.bench_with_input(BenchmarkId::new(name, N), &N, |b, &n| {
+            let pool = ThreadPool::new(PoolConfig::default().with_workers(4)).expect("a pool");
+            let mut builder = CommandGraph::builder();
+            for task in 0..TASKS {
+                builder.record(
+                    format!("draws_{task}"),
+                    |t| t.reads::<DrawScene>(),
+                    move |ctx, encoder| {
+                        let scene = ctx.read::<DrawScene>()?;
+                        record_draws(&scene, encoder, n / TASKS);
+                        Ok(())
+                    },
+                );
+            }
+            let mut graph = builder.build().expect("a graph");
+            let mut resources = Resources::new();
+            resources.insert(scene);
+            if reuse {
+                let mut buffers = Vec::new();
+                b.iter(|| {
+                    graph
+                        .record_into(&pool, &mut resources, &mut buffers)
+                        .expect("recorded");
+                    black_box(&buffers);
+                });
+            } else {
+                b.iter(|| black_box(graph.record(&pool, &mut resources).expect("recorded")));
+            }
+        });
+    }
     group.finish();
 }
 

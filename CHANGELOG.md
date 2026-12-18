@@ -4,6 +4,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- `CommandGraph::record_into` reuses recording storage in submission order.
+  `Device::submit_ref` validates and submits borrowed buffers without consuming them.
+  The null backend reuses scratch storage for attachment clears.
+
 ## [1.0.0] - 2026-11-10
 
 The first crates.io release (M6, DECISIONS #30): the API of 0.5.0, reviewed and documented
