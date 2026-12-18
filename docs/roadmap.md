@@ -116,6 +116,25 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
+### Local 1.1.0 release candidate (2026-12-19)
+
+- Branch `codex/rhi-renderer-m1`, range `e88c387..63fd409`. Decision #32.
+  Version and workspace pin updated, including both lockfiles. The first
+  package check exposed yanked serde, serde_core and serde_derive 1.0.229.
+  Both lockfiles now resolve 1.0.230. No additional public API changes.
+- `cargo package --locked -p pragma_rhi` verified 48 packaged files from
+  `63fd409`. SHA-256 of the local archive:
+  `068dbe72488f6d25557d6601064de0db2acead7e7df483139d7b8c46ea891463`.
+- Windows checks passed fmt, workspace Clippy, 108 tests and 156 doctests,
+  rustdoc, Rust 1.88 all targets and doctests, deny and audit. Null rhi_sim
+  matched on 1 and 8 workers. Semver against tag v1.0.0 passed all 202
+  applicable checks, with 58 skipped. No new GPU or Linux baseline run.
+- Renderer launcher `dead725` selected local 1.1.0 and ran fixed_shape_clear
+  against both checkout and unpacked package. One passed, zero ignored per
+  run. Zero process allocations or reallocations on 1 and 4 workers over
+  16 warm null clears. No renderer minimum change. Publication and tagging
+  remain with the owner.
+
 ### Post-1.0 review — reusable recording for renderer M1 (2026-12-19)
 
 - Branch `codex/rhi-renderer-m1`, range `1f0ef4e..a812ed3`. Additive API in
