@@ -116,6 +116,39 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
+### Post-1.0 review — reusable recording for renderer M1 (2026-12-19)
+
+- Branch `codex/rhi-renderer-m1`, range `1f0ef4e..a812ed3`. Additive API in
+  decision #31. No release, tag, or change to the published version.
+- `CommandGraph::record_into` drains previous buffers into topologically
+  ordered task slots. A task clears old commands, resets the error flag,
+  refreshes a changed label and reuses the first render pass storage.
+  Failed recordings leave the output empty. `Device::submit_ref` accepts a
+  borrowed slice and shares the original submission validation and upload
+  recovery logic. No GPU handle is kept alive by recording storage.
+- The validation path keeps one attachment, operation and batch inline.
+  The null backend retains one row of clear texels. Larger workloads can
+  still allocate. The recording benchmark includes the reusable eight-task
+  variant. No throughput claim.
+- Tests exercise repeated submissions, changing task labels, empty output on
+  failure and recovery. Renderer `4d3ebef` with this checkout measured zero
+  allocations and reallocations over 16 warm null clears with either 1 or 4
+  workers, counting all threads. The published 1.0.0 path allocated 208 times
+  over the same 16 frames. Reproduce in the renderer with
+  `python tools/check_m1_alloc.py ../pragma.component-rhi`.
+- Windows checks passed fmt, Clippy on all targets and features, tests,
+  rustdoc, Rust 1.88 all targets and doctests, deny, workspace audit and
+  semver-checks against 1f0ef4e (229 checks passed). Null rhi_sim matched
+  on 1 and 8 workers. The new benchmark ran in test mode. No timed bench
+  gate, Linux, lavapipe or fuzz runs locally.
+- WARP rhi_golden exited with a mismatch for textured only. Local hash
+  3bd4194f04d5e1fe versus CI c444e5d6d946a6f1. An archived build of
+  1f0ef4e produced exactly the same seven scene hashes as a812ed3 on
+  this host. Kept the CI baseline unchanged (#26).
+- Open: choose the minor release for this API, then let the renderer raise
+  its minimum version. Broader allocation guarantees need independent
+  measurements of upload, draw, compute and driver paths.
+
 ---
 
 ## Out of scope
