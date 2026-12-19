@@ -199,14 +199,15 @@ impl NullDevice {
         size: Extent3d,
         mut row: impl FnMut(u64, u64, u64) -> Result<(), RhiError>,
     ) -> Result<(), RhiError> {
+        let side = texture.info.format.block_side();
         let layout = Layout::new(texture.info);
-        let row_bytes = u64::from(size.width).saturating_mul(layout.block());
-        let x = u64::from(texture.origin.x).saturating_mul(layout.block());
+        let row_bytes = u64::from(size.width.div_ceil(side)).saturating_mul(layout.block());
+        let x = u64::from(texture.origin.x.div_ceil(side)).saturating_mul(layout.block());
         for z in 0..size.depth_or_array_layers {
             let image = u64::from(z)
                 .saturating_mul(buffer.rows_per_image)
                 .saturating_mul(buffer.bytes_per_row);
-            for y in 0..size.height {
+            for y in 0..size.height.div_ceil(side) {
                 let at = buffer
                     .layout
                     .offset
@@ -215,7 +216,7 @@ impl NullDevice {
                 let texel = layout
                     .row(
                         texture.mip,
-                        texture.origin.y.saturating_add(y),
+                        texture.origin.y.div_ceil(side).saturating_add(y),
                         texture.origin.z.saturating_add(z),
                     )
                     .saturating_add(x);
@@ -260,19 +261,22 @@ impl NullDevice {
     ) -> Result<(), RhiError> {
         let (from, to) = (null_of(src.obj)?, null_of(dst.obj)?);
         let (src_layout, dst_layout) = (Layout::new(src.info), Layout::new(dst.info));
+        let side = src.info.format.block_side();
         let total = dst_layout.total();
-        let row_bytes = u64::from(size.width).saturating_mul(src_layout.block());
+        let row_bytes = u64::from(size.width.div_ceil(side)).saturating_mul(src_layout.block());
         let at = |region: &TexRegion<'_>, layout: &Layout<'_>, y: u32, z: u32| {
             layout
                 .row(
                     region.mip,
-                    region.origin.y.saturating_add(y),
+                    region.origin.y.div_ceil(side).saturating_add(y),
                     region.origin.z.saturating_add(z),
                 )
-                .saturating_add(u64::from(region.origin.x).saturating_mul(layout.block()))
+                .saturating_add(
+                    u64::from(region.origin.x.div_ceil(side)).saturating_mul(layout.block()),
+                )
         };
         for z in 0..size.depth_or_array_layers {
-            for y in 0..size.height {
+            for y in 0..size.height.div_ceil(side) {
                 let data = self.load(from, at(src, &src_layout, y, z), row_bytes)?;
                 self.store(to, total, at(dst, &dst_layout, y, z), &data)?;
             }

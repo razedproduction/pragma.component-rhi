@@ -202,6 +202,7 @@ impl GpuDevice {
         backend: Backend,
         label: Option<&str>,
         limits: &Limits,
+        features: crate::DeviceFeatures,
     ) -> Result<Self, RhiError> {
         // The adapter's own limits are always requestable; ours narrow the ones we validate.
         let mut required_limits = adapter.limits();
@@ -209,6 +210,7 @@ impl GpuDevice {
         let desc = wgpu::DeviceDescriptor {
             label,
             required_limits,
+            required_features: features.to_wgpu(),
             ..wgpu::DeviceDescriptor::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc))

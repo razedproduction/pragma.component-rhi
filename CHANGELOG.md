@@ -4,6 +4,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to BC and ASTC 4×4 LDR textures with `Adapter::request_device_with_features`.
+  Query support with `Adapter::features` and enabled flags with `Device::features`.
+  Texture copies specify physical texel extents and pitches in block rows.
+  Existing device requests enable no optional features.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

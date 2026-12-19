@@ -35,8 +35,10 @@ impl<'a> Layout<'a> {
             TextureDimension::D3 => u64::from(size.depth_or_array_layers),
             TextureDimension::D1 | TextureDimension::D2 => 1,
         };
-        u64::from(size.width)
-            .saturating_mul(u64::from(size.height))
+        u64::from(size.width.div_ceil(self.info.format.block_side()))
+            .saturating_mul(u64::from(
+                size.height.div_ceil(self.info.format.block_side()),
+            ))
             .saturating_mul(depth)
             .saturating_mul(self.block)
     }
@@ -63,11 +65,13 @@ impl<'a> Layout<'a> {
     /// The offset of texel `(0, y)` of layer or slice `z` of mip level `mip`.
     pub(crate) fn row(&self, mip: u32, y: u32, z: u32) -> u64 {
         let size = mip_extent(self.info, mip);
-        let row_bytes = u64::from(size.width).saturating_mul(self.block);
+        let row_bytes = u64::from(size.width.div_ceil(self.info.format.block_side()))
+            .saturating_mul(self.block);
         let level = self.level_offset(mip);
         match self.info.dimension {
             TextureDimension::D3 => {
-                let image = u64::from(size.height).saturating_mul(row_bytes);
+                let image = u64::from(size.height.div_ceil(self.info.format.block_side()))
+                    .saturating_mul(row_bytes);
                 level
                     .saturating_add(u64::from(z).saturating_mul(image))
                     .saturating_add(u64::from(y).saturating_mul(row_bytes))
@@ -200,7 +204,23 @@ pub(crate) fn encode_color(format: TextureFormat, color: Color) -> Option<Texel>
         TextureFormat::Rgba32Float => Texel::f32s(&[r, g, b, a]),
         // An integer clear value converts by truncation, saturating at the range (as `as`).
         TextureFormat::R32Uint => Texel::of(&[&(r as u32).to_le_bytes()]),
-        TextureFormat::Depth32Float
+        TextureFormat::Bc1RgbaUnorm
+        | TextureFormat::Bc1RgbaUnormSrgb
+        | TextureFormat::Bc2RgbaUnorm
+        | TextureFormat::Bc2RgbaUnormSrgb
+        | TextureFormat::Bc3RgbaUnorm
+        | TextureFormat::Bc3RgbaUnormSrgb
+        | TextureFormat::Bc4RUnorm
+        | TextureFormat::Bc4RSnorm
+        | TextureFormat::Bc5RgUnorm
+        | TextureFormat::Bc5RgSnorm
+        | TextureFormat::Bc6hRgbUfloat
+        | TextureFormat::Bc6hRgbFloat
+        | TextureFormat::Bc7RgbaUnorm
+        | TextureFormat::Bc7RgbaUnormSrgb
+        | TextureFormat::Astc4x4Unorm
+        | TextureFormat::Astc4x4UnormSrgb
+        | TextureFormat::Depth32Float
         | TextureFormat::Depth24Plus
         | TextureFormat::Depth24PlusStencil8 => return None,
     })

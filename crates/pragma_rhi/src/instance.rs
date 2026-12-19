@@ -284,7 +284,63 @@ pub struct Adapter {
     pub(crate) inner: AdapterInner,
 }
 
+bitflags::bitflags! {
+    /// Optional capabilities enabled explicitly at device creation.
+    /// ```
+    /// use pragma_rhi::*;
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let requested = adapter.features() & DeviceFeatures::TEXTURE_COMPRESSION_BC;
+    /// let device = adapter.request_device_with_features(&DeviceDescriptor::default(), requested)?;
+    /// assert_eq!(device.features(), requested);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct DeviceFeatures: u32 {
+        /// BC block compression.
+        const TEXTURE_COMPRESSION_BC = 1;
+        /// ASTC low dynamic range block compression.
+        const TEXTURE_COMPRESSION_ASTC = 2;
+    }
+}
+
+impl DeviceFeatures {
+    fn flags() -> [(Self, wgpu::Features); 2] {
+        [
+            (
+                Self::TEXTURE_COMPRESSION_BC,
+                wgpu::Features::TEXTURE_COMPRESSION_BC,
+            ),
+            (
+                Self::TEXTURE_COMPRESSION_ASTC,
+                wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+            ),
+        ]
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::Features {
+        Self::flags()
+            .into_iter()
+            .filter_map(|(flag, raw)| self.contains(flag).then_some(raw))
+            .fold(wgpu::Features::empty(), |set, flag| set | flag)
+    }
+}
+
 impl Adapter {
+    /// Optional capabilities this adapter can enable. Null stores opaque blocks for both families.
+    #[must_use]
+    pub fn features(&self) -> DeviceFeatures {
+        match &self.inner {
+            AdapterInner::Null(_) => DeviceFeatures::all(),
+            AdapterInner::Wgpu(adapter) => {
+                let supported = adapter.features();
+                DeviceFeatures::flags()
+                    .into_iter()
+                    .filter_map(|(flag, raw)| supported.contains(raw).then_some(flag))
+                    .collect()
+            }
+        }
+    }
+
     fn from_wgpu(adapter: wgpu::Adapter) -> Option<Self> {
         let info = adapter.get_info();
         let backend = map_backend(info.backend)?;
@@ -353,6 +409,23 @@ impl Adapter {
     /// # Ok::<(), RhiError>(())
     /// ```
     pub fn request_device(&self, desc: &DeviceDescriptor<'_>) -> Result<Device, RhiError> {
+        self.request_device_with_features(desc, DeviceFeatures::empty())
+    }
+
+    /// Requests exactly the given optional features. See [`DeviceFeatures`].
+    ///
+    /// # Errors
+    /// Like [`Self::request_device`], also rejects unsupported or unknown flags.
+    pub fn request_device_with_features(
+        &self,
+        desc: &DeviceDescriptor<'_>,
+        features: DeviceFeatures,
+    ) -> Result<Device, RhiError> {
+        if !self.features().contains(features) {
+            return Err(RhiError::UnsupportedFeatures(
+                features.difference(self.features()),
+            ));
+        }
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
             AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
@@ -360,11 +433,12 @@ impl Adapter {
                 self.info.backend,
                 desc.label,
                 &desc.required_limits,
+                features,
             )?),
             AdapterInner::Null(config) => {
                 DeviceBackend::Null(NullDevice::new(config.memory_budget, config.latency))
             }
         };
-        Device::new(backend, desc)
+        Device::new(backend, desc, features)
     }
 }

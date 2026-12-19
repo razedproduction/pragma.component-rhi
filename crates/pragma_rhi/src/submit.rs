@@ -378,7 +378,16 @@ impl<'d> Ctx<'d> {
                 copy.mip_level, info.mip_level_count
             )
         })?;
-        let level = mip_extent(info, copy.mip_level);
+        let mut level = mip_extent(info, copy.mip_level);
+        let side = info.format.block_side();
+        site.check(
+            [copy.origin.x, copy.origin.y, size.width, size.height]
+                .into_iter()
+                .all(|v| v.is_multiple_of(side)),
+            || "copy is not block aligned".to_owned(),
+        )?;
+        level.width = level.width.div_ceil(side).saturating_mul(side);
+        level.height = level.height.div_ceil(side).saturating_mul(side);
         let fits = |origin: u32, extent: u32, side: u32| {
             origin.checked_add(extent).is_some_and(|end| end <= side)
         };
@@ -417,8 +426,8 @@ impl<'d> Ctx<'d> {
         site.check(layout.offset.is_multiple_of(block), || {
             format!("the buffer offset is not a multiple of the texel size ({block})")
         })?;
-        let row_bytes = u64::from(size.width).saturating_mul(block);
-        let height = u64::from(size.height);
+        let row_bytes = u64::from(size.width.div_ceil(format.block_side())).saturating_mul(block);
+        let height = u64::from(size.height.div_ceil(format.block_side()));
         let images = u64::from(size.depth_or_array_layers);
         let bytes_per_row = match layout.bytes_per_row {
             Some(bytes) => {

@@ -326,14 +326,14 @@ pub struct Origin3d {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TexelCopyBufferLayout {
-    /// The first byte of the first texel; a multiple of the format's texel size.
+    /// The first byte of the first block, a multiple of the format's block size.
     pub offset: u64,
-    /// The bytes from the start of one row to the next; a multiple of
+    /// The bytes from the start of one block row to the next; a multiple of
     /// [`COPY_BYTES_PER_ROW_ALIGNMENT`] and at least a row's bytes. Required when the copy has
     /// more than one row.
     pub bytes_per_row: Option<u32>,
-    /// The rows from the start of one image (layer or slice) to the next; at least the copy's
-    /// height. Required when the copy has more than one image.
+    /// The block rows from the start of one image to the next, at least the copy's
+    /// height in blocks. Required when the copy has more than one image.
     pub rows_per_image: Option<u32>,
 }
 

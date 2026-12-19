@@ -26,6 +26,9 @@ use crate::surface::SurfaceError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RhiError {
+    /// Requested capabilities missing on this adapter.
+    #[error("unsupported device features: {0:?}")]
+    UnsupportedFeatures(crate::DeviceFeatures),
     /// An allocation failed, in host memory (`try_reserve`) or in device memory.
     #[error("out of memory while allocating {bytes} bytes")]
     #[non_exhaustive]

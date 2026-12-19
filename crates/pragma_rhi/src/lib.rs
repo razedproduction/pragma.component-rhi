@@ -305,7 +305,8 @@ pub use handle::{
     ResourceKind, Sampler, ShaderModule, Texture, TextureView,
 };
 pub use instance::{
-    Adapter, AdapterInfo, Backend, Backends, DeviceType, Instance, InstanceDescriptor, NullConfig,
+    Adapter, AdapterInfo, Backend, Backends, DeviceFeatures, DeviceType, Instance,
+    InstanceDescriptor, NullConfig,
 };
 pub use limits::Limits;
 pub use pending::{PendingComputePipeline, PendingRenderPipeline};

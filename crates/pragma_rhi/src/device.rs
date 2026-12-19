@@ -252,6 +252,7 @@ const fn in_use(resource: ResourceKind, users: u32) -> Result<(), RhiError> {
 /// ```
 #[derive(Debug)]
 pub struct Device {
+    features: crate::DeviceFeatures,
     pub(crate) limits: Limits,
     pub(crate) backend: DeviceBackend,
     next_serial: u64,
@@ -274,14 +275,22 @@ pub struct Device {
 }
 
 impl Device {
+    /// Optional capabilities enabled for this device.
+    #[must_use]
+    pub const fn features(&self) -> crate::DeviceFeatures {
+        self.features
+    }
+
     pub(crate) fn new(
         backend: DeviceBackend,
         desc: &DeviceDescriptor<'_>,
+        features: crate::DeviceFeatures,
     ) -> Result<Self, RhiError> {
         let timeline = Timeline::new(desc.frames_in_flight)?;
         let belt = Belt::new(desc.upload)?;
         let id = next_device_id()?;
         Ok(Self {
+            features,
             limits: desc.required_limits,
             backend,
             id,
@@ -487,6 +496,11 @@ impl Device {
     /// As [`Self::create_buffer`].
     pub fn create_texture(&mut self, desc: &TextureDescriptor<'_>) -> Result<Texture, RhiError> {
         self.alive()?;
+        if !self.features.contains(desc.format.required_features()) {
+            return Err(RhiError::UnsupportedFeatures(
+                desc.format.required_features().difference(self.features),
+            ));
+        }
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
         let obj = self.backend.create_texture(desc.label, &info, bytes)?;
