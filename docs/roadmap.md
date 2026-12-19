@@ -116,6 +116,25 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
+### Renderer M2 upstream review — local 1.2.0 candidate (2026-12-20)
+
+- Range `a8954d3..91372e2` on `codex/rhi-renderer-m2`. Decision #33 adds
+  `DeviceFeatures`, adapter queries and opt-in requests, enabled feature queries,
+  `UnsupportedFeatures`, BC1–7 and ASTC 4×4 LDR. Existing device descriptors and
+  requests keep their behavior. No dependencies or unsafe code added.
+- Creation checks feature flags, dimensions and usage. Copies and null storage
+  account for physical blocks at each mip. The device test exercises BC1, BC7
+  sRGB and ASTC 4×4 UNORM on null and whichever local adapters expose them,
+  including two layers and sub-block mips. Hardware coverage is conditional.
+- Windows fmt, strict Clippy, workspace all-feature tests and docs, null rhi_sim,
+  Rust 1.88 all targets and doctests, workspace audit (warnings), deny and
+  semver-checks against a8954d3 passed (202 checks). Local WARP matched 6/7.
+  Both a8954d3 and 91372e2 returned `3bd4194f04d5e1fe` for textured vs CI
+  `c444e5d6d946a6f1`. No baseline edits.
+- Linux, lavapipe, fuzz and the PR benchmark gate remain unverified. Review
+  the ASTC block subset and physical copy convention before release. No tag,
+  push or publication. Renderer adoption needs an owner-approved release.
+
 ### 1.1.0 publication (2026-12-19)
 
 - Published [pragma_rhi 1.1.0](https://crates.io/crates/pragma_rhi/1.1.0)
