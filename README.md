@@ -29,6 +29,12 @@ scheduler, and conflicting access between components is caught when the graph is
 
 ## Status
 
+**[1.2.0 on crates.io](https://crates.io/crates/pragma_rhi/1.2.0)**
+
+Query `Adapter::features` and opt in to BC1–7 or ASTC 4×4 LDR textures with
+`Adapter::request_device_with_features`. The default request still enables
+no optional features.
+
 **[1.1.0 on crates.io](https://crates.io/crates/pragma_rhi/1.1.0)**
 
 The new `CommandGraph::record_into` and

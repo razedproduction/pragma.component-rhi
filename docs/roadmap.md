@@ -116,6 +116,16 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
+### 1.2.0 publication (2026-12-20)
+
+- Published [pragma_rhi 1.2.0](https://crates.io/crates/pragma_rhi/1.2.0)
+  from `ef35181` with owner approval after a locked dry run. The release
+  supports BC1–7 and ASTC 4×4 LDR through explicit device feature requests.
+- Downloaded the package through Cargo. Its SHA-256 matched the registry index,
+  `d1c51c668f7082c3419f03ce102a778902160fe4f9ae21df544780100b597542`.
+  All 22 Rust files under `src` matched the reviewed checkout. No Git tag
+  or push accompanied publication.
+
 ### Renderer M2 upstream review — local 1.2.0 candidate (2026-12-20)
 
 - Range `a8954d3..91372e2` on `codex/rhi-renderer-m2`. Decision #33 adds
