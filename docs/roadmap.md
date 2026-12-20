@@ -406,6 +406,47 @@ Use a standalone consumer before integrating any solver.
   separate work. Whether overlap helps under graphics load stays open
   until after V3. No solver performance or real-time guarantee.
 
+### Coordinator review follow-up — 2026-12-21
+
+- Corrections `4af65d8..5985908` on `codex/rhi-v2a`, full code range
+  `907aa7a..5985908`. Decision #44 supersedes the embedded execution
+  and first-submit construction described by the original implementation.
+  Call Device::prepare_scan before simulation. Callers matching Submission
+  must handle the new Unprepared case separately from Busy. Null requires
+  no compiler, cache or pipeline. No new dependency or release.
+- The V2 loader now accepts a closed variant specification internally.
+  The public leaf returns opaque checked scan words. Reproduced both
+  binaries with the pinned Windows package and shared argument files,
+  verified reflection, import closure and local Vulkan 1.2 spirv-val.
+  Tested cross-variant substitution, changed instructions and bad reflection.
+- Windows x86-64, Native, GTX 650 and lavapipe with the drivers above.
+  The portable cold miss started slangc once and created no subgroup entry.
+  Requesting subgroups started it once more. A truncated portable entry
+  failed without the compiler. Subgroup loading still succeeded without it.
+  Repair took one launch. A fresh process loaded both with the compiler
+  path missing and zero starts. CI now checks the restart and build counts.
+- Removed the cache before dispatch. Four pipeline creation attempts
+  prepared portable scan and compaction in both slots. Adding timestamps
+  kept the count at four. Adding subgroup support brought it to eight.
+  It stayed at eight through eight two-slot rounds alternating both flags,
+  reverse completion consumption, saturation and the full oracle suite.
+  Device allocation and first-pipeline failure injection verified retry.
+  Repeated cancellation, delayed completion, poll failure and loss tests.
+- All six leaf, integer and scan logs showed active synchronization
+  validation without warnings, VUIDs or hazards. The leaf reported 14
+  passes per driver including the explicit non-coherent coverage skip.
+  Portable 256-word debug samples under validation (CPU / GPU / total,
+  microseconds) were 14.4 / 44.544 / 523.7 and 17.2 / 247.9 / 745.1
+  respectively. These samples do not establish an offload threshold.
+- Passed fmt, strict workspace Clippy and rustdoc, deny, 10 host tests
+  under Miri and the all-feature audit against 4af65d8 and 907aa7a.
+  All-feature tests passed 295 including doctests. Rust 1.88 passed
+  all-target checking and the scan Null test. Semver against 907aa7a
+  passed 229 checks with 31 skips. No unsafe count
+  change (38 across four files, five in scan.rs). The two inherited
+  purity allowances remain. Linux CI, successful ASTC transfers and
+  non-coherent memory remain open. No graphics overlap testing before V3.
+
 ### Compute design review — 2026-12-20
 
 - Range `2052039..HEAD` on `codex/rhi-vulkan-design`. Documentation only.
