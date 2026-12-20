@@ -306,7 +306,7 @@ pub use handle::{
 };
 pub use instance::{
     Adapter, AdapterInfo, Backend, Backends, DeviceFeatures, DeviceType, Instance,
-    InstanceDescriptor, NullConfig,
+    InstanceDescriptor, NullConfig, Provider, ProviderError,
 };
 pub use limits::Limits;
 pub use pending::{PendingComputePipeline, PendingRenderPipeline};

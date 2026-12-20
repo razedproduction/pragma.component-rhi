@@ -991,11 +991,20 @@ dependencies = [
  "naga",
  "pollster",
  "pragma_core",
+ "pragma_rhi_vk",
  "proptest",
  "raw-window-handle",
  "smallvec",
  "thiserror",
  "wgpu",
+]
+
+[[package]]
+name = "pragma_rhi_vk"
+version = "1.2.0"
+dependencies = [
+ "ash",
+ "thiserror",
 ]
 
 [[package]]

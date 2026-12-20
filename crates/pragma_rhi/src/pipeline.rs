@@ -1115,6 +1115,7 @@ pub(crate) struct DepthStencilKey {
 }
 
 impl DepthStencilKey {
+    #[cfg(feature = "wgpu")]
     pub(crate) const fn bias(&self) -> DepthBiasState {
         DepthBiasState {
             constant: self.bias_constant,

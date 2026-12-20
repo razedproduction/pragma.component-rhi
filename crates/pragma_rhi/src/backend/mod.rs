@@ -4,7 +4,9 @@
 //! The front end has already validated every descriptor and every command when a call gets
 //! here; commands arrive resolved to backend objects ([`Op`]).
 
+#[cfg(feature = "wgpu")]
 mod convert;
+#[cfg(feature = "wgpu")]
 mod gpu;
 mod null;
 mod texel;
@@ -14,9 +16,11 @@ use core::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(feature = "wgpu")]
 pub(crate) use gpu::{GpuDevice, capabilities as gpu_surface_capabilities, map_backend};
 pub(crate) use null::NullDevice;
 
+#[cfg(feature = "wgpu")]
 use gpu::{GpuBinding, GpuContext};
 
 use crate::binding::BindGroupLayoutEntry;
@@ -29,6 +33,7 @@ use crate::{
 /// A device of one of the backends.
 #[derive(Debug)]
 pub(crate) enum DeviceBackend {
+    #[cfg(feature = "wgpu")]
     Wgpu(GpuDevice),
     Null(NullDevice),
 }
@@ -38,6 +43,7 @@ pub(crate) enum DeviceBackend {
 /// A null buffer or texture carries the id of its memory in the null device.
 #[derive(Debug, Clone)]
 pub(crate) enum Obj<W, N = ()> {
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     Wgpu(W),
     Null(N),
 }
@@ -45,16 +51,26 @@ pub(crate) enum Obj<W, N = ()> {
 /// The id of a null buffer's or texture's memory.
 pub(crate) type NullId = u64;
 
-pub(crate) type BufferObj = Obj<wgpu::Buffer, NullId>;
-pub(crate) type TextureObj = Obj<wgpu::Texture, NullId>;
-pub(crate) type TextureViewObj = Obj<wgpu::TextureView>;
-pub(crate) type SamplerObj = Obj<wgpu::Sampler>;
-pub(crate) type ShaderModuleObj = Obj<wgpu::ShaderModule>;
-pub(crate) type BindGroupLayoutObj = Obj<wgpu::BindGroupLayout>;
-pub(crate) type BindGroupObj = Obj<wgpu::BindGroup>;
-pub(crate) type PipelineLayoutObj = Obj<wgpu::PipelineLayout>;
-pub(crate) type RenderPipelineObj = Obj<wgpu::RenderPipeline>;
-pub(crate) type ComputePipelineObj = Obj<wgpu::ComputePipeline>;
+// Keep the same typed dispatch seam without linking wgpu in headless builds.
+macro_rules! object {
+    ($alias:ident, $raw:ident $(, $null:ty)?) => {
+        #[cfg(feature = "wgpu")]
+        pub(crate) type $alias = Obj<wgpu::$raw $(, $null)?>;
+        #[cfg(not(feature = "wgpu"))]
+        pub(crate) type $alias = Obj<core::convert::Infallible $(, $null)?>;
+    };
+}
+
+object!(BufferObj, Buffer, NullId);
+object!(TextureObj, Texture, NullId);
+object!(TextureViewObj, TextureView);
+object!(SamplerObj, Sampler);
+object!(ShaderModuleObj, ShaderModule);
+object!(BindGroupLayoutObj, BindGroupLayout);
+object!(BindGroupObj, BindGroup);
+object!(PipelineLayoutObj, PipelineLayout);
+object!(RenderPipelineObj, RenderPipeline);
+object!(ComputePipelineObj, ComputePipeline);
 
 /// How a buffer is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +119,7 @@ fn wrong_backend() -> RhiError {
 }
 
 /// The wgpu object of a resource of a wgpu device.
+#[cfg(feature = "wgpu")]
 fn wgpu_of<W, N>(obj: &Obj<W, N>) -> Result<&W, RhiError> {
     match obj {
         Obj::Wgpu(object) => Ok(object),
@@ -119,6 +136,7 @@ fn null_of<W>(obj: &Obj<W, NullId>) -> Result<NullId, RhiError> {
 }
 
 /// A resource bound to a bind group entry, already validated against its layout entry.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum BoundObj<'a> {
     Buffer {
         obj: &'a BufferObj,
@@ -153,6 +171,7 @@ pub(crate) struct BufRegion<'a> {
 
 /// One mip level of one layer of a texture, through a view: what an attachment covers.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Subresource<'a> {
     pub(crate) view: &'a TextureViewObj,
     pub(crate) texture: &'a TextureObj,
@@ -167,12 +186,14 @@ pub(crate) struct ColorOp<'a> {
     pub(crate) ops: Operations<Color>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct DepthOp<'a> {
     pub(crate) target: Subresource<'a>,
     pub(crate) depth: Option<Operations<f32>>,
     pub(crate) stencil: Option<Operations<u32>>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum RenderOp<'a> {
     SetPipeline(&'a RenderPipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
@@ -188,12 +209,14 @@ pub(crate) enum RenderOp<'a> {
     DrawIndexed(Range<u32>, i32, Range<u32>),
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum ComputeOp<'a> {
     SetPipeline(&'a ComputePipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
     Dispatch([u32; 3]),
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct RenderPassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
@@ -201,12 +224,14 @@ pub(crate) struct RenderPassOp<'a> {
     pub(crate) ops: Vec<RenderOp<'a>>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: Vec<ComputeOp<'a>>,
 }
 
 /// A validated command, resolved to backend objects.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum Op<'a> {
     CopyBufferToBuffer {
         src: &'a BufferObj,
@@ -240,6 +265,7 @@ pub(crate) enum Op<'a> {
 }
 
 /// One validated command buffer.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Batch<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
@@ -250,11 +276,15 @@ pub(crate) struct Batch<'a> {
 
 /// A pipeline compilation detached from the device: `Send + 'static`, so it can run on a
 /// blocking-pool thread or inline.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one job per compilation, moved once; the null variant is the rare one"
+#[cfg_attr(
+    feature = "wgpu",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one job per compilation, moved once; the null variant is the rare one"
+    )
 )]
 pub(crate) enum RenderJob {
+    #[cfg(feature = "wgpu")]
     Wgpu {
         context: GpuContext,
         label: Option<String>,
@@ -269,6 +299,7 @@ pub(crate) enum RenderJob {
 impl RenderJob {
     pub(crate) fn run(self) -> Result<RenderPipelineObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 context,
                 label,
@@ -286,6 +317,7 @@ impl RenderJob {
 
 /// See [`RenderJob`].
 pub(crate) enum ComputeJob {
+    #[cfg(feature = "wgpu")]
     Wgpu {
         context: GpuContext,
         label: Option<String>,
@@ -299,6 +331,7 @@ pub(crate) enum ComputeJob {
 impl ComputeJob {
     pub(crate) fn run(self) -> Result<ComputePipelineObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 context,
                 label,
@@ -316,9 +349,12 @@ impl ComputeJob {
 // ---------------------------------------------------------------------------------------------
 // Device operations
 
+// Null validates the same inputs but ignores labels and GPU-only descriptors.
+#[cfg_attr(not(feature = "wgpu"), allow(unused_variables))]
 impl DeviceBackend {
     pub(crate) const fn backend(&self) -> Backend {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.backend(),
             Self::Null(_) => Backend::Null,
         }
@@ -326,6 +362,7 @@ impl DeviceBackend {
 
     pub(crate) fn is_lost(&self) -> bool {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.is_lost(),
             Self::Null(device) => device.is_lost(),
         }
@@ -333,6 +370,7 @@ impl DeviceBackend {
 
     pub(crate) fn lose(&mut self) {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.lose(),
             Self::Null(device) => device.lose(),
         }
@@ -341,6 +379,7 @@ impl DeviceBackend {
     /// Device memory in use, as far as the backend accounts it (only the null backend does).
     pub(crate) const fn allocated(&self) -> Option<u64> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => None,
             Self::Null(device) => Some(device.allocated()),
         }
@@ -352,6 +391,7 @@ impl DeviceBackend {
         info: &BufferInfo,
     ) -> Result<BufferObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
@@ -359,8 +399,10 @@ impl DeviceBackend {
 
     pub(crate) fn destroy_buffer(&mut self, obj: BufferObj, info: &BufferInfo) {
         match (self, obj) {
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(buffer)) => buffer.destroy(),
             (Self::Null(device), Obj::Null(id)) => device.release(id, info.size),
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
         }
     }
@@ -372,6 +414,7 @@ impl DeviceBackend {
         bytes: u64,
     ) -> Result<TextureObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_texture(label, info, bytes).map(Obj::Wgpu),
             Self::Null(device) => device.allocate(bytes).map(Obj::Null),
         }
@@ -379,8 +422,10 @@ impl DeviceBackend {
 
     pub(crate) fn destroy_texture(&mut self, obj: TextureObj, bytes: u64) {
         match (self, obj) {
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(texture)) => texture.destroy(),
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
         }
     }
@@ -392,6 +437,7 @@ impl DeviceBackend {
         info: &TextureViewInfo,
     ) -> Result<TextureViewObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device
                 .create_texture_view(label, wgpu_of(texture)?, info)
                 .map(Obj::Wgpu),
@@ -405,6 +451,7 @@ impl DeviceBackend {
         info: &SamplerInfo,
     ) -> Result<SamplerObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_sampler(label, info).map(Obj::Wgpu),
             Self::Null(_) => Ok(Obj::Null(())),
         }
@@ -416,6 +463,7 @@ impl DeviceBackend {
         module: &naga::Module,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
             Self::Null(_) => Ok(Obj::Null(())),
         }
@@ -427,6 +475,7 @@ impl DeviceBackend {
         entries: &[BindGroupLayoutEntry],
     ) -> Result<BindGroupLayoutObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device
                 .create_bind_group_layout(label, entries)
                 .map(Obj::Wgpu),
@@ -441,6 +490,7 @@ impl DeviceBackend {
         entries: &[(u32, BoundObj<'_>)],
     ) -> Result<BindGroupObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => {
                 let entries = entries
                     .iter()
@@ -471,6 +521,7 @@ impl DeviceBackend {
         groups: &[&BindGroupLayoutObj],
     ) -> Result<PipelineLayoutObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => {
                 let groups = groups
                     .iter()
@@ -491,6 +542,7 @@ impl DeviceBackend {
         key: &RenderKey,
     ) -> Result<RenderJob, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => Ok(RenderJob::Wgpu {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
@@ -511,6 +563,7 @@ impl DeviceBackend {
         key: &ComputeKey,
     ) -> Result<ComputeJob, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => Ok(ComputeJob::Wgpu {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
@@ -527,6 +580,7 @@ impl DeviceBackend {
     /// Runs validated command buffers, in order, as our submission `index`.
     pub(crate) fn execute(&mut self, batches: &[Batch<'_>], index: u64) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.execute(batches, index),
             Self::Null(device) => device.execute(batches, index),
         }
@@ -536,6 +590,7 @@ impl DeviceBackend {
     /// is finished first.
     pub(crate) fn poll(&mut self, wait: Option<u64>) -> Result<u64, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.poll(wait),
             Self::Null(device) => device.poll(wait),
         }
@@ -544,6 +599,7 @@ impl DeviceBackend {
     /// Blocks until every mapping requested so far has resolved.
     pub(crate) fn wait_for_maps(&self) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.wait_for_maps(),
             Self::Null(device) => device.alive(),
         }
@@ -554,6 +610,7 @@ impl DeviceBackend {
     pub(crate) fn release_surface_texture(&mut self, obj: TextureObj, bytes: u64) {
         match (self, obj) {
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_) | Self::Null(_), _) => {}
         }
     }
@@ -567,6 +624,7 @@ impl DeviceBackend {
         info: &BufferInfo,
     ) -> Result<BufferObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_mapped_buffer(label, info).map(Obj::Wgpu),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
@@ -579,6 +637,7 @@ impl DeviceBackend {
         data: &[u8],
     ) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::write_mapped(wgpu_of(obj)?, offset, data),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
@@ -591,12 +650,14 @@ impl DeviceBackend {
         size: u64,
     ) -> Result<Vec<u8>, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::read_mapped(wgpu_of(obj)?, offset, size),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }
     }
 
     pub(crate) fn unmap(&mut self, obj: &BufferObj) {
+        #[cfg(feature = "wgpu")]
         if let (Self::Wgpu(_), Obj::Wgpu(buffer)) = (self, obj) {
             buffer.unmap();
         }
@@ -613,6 +674,7 @@ impl DeviceBackend {
     ) -> Result<(), RhiError> {
         flag.reset();
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.map_async(wgpu_of(obj)?, mode, offset, size, flag),
             Self::Null(device) => {
                 device.alive()?;
@@ -630,6 +692,7 @@ impl DeviceBackend {
         data: &[u8],
     ) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.write_buffer(wgpu_of(obj)?, offset, data),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
@@ -644,6 +707,7 @@ impl DeviceBackend {
         size: u64,
     ) -> Result<Vec<u8>, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.read_buffer(wgpu_of(obj)?, info, offset, size),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }

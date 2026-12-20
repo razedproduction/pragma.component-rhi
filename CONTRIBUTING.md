@@ -40,8 +40,8 @@ can be tested in CI.
 
 ## `unsafe`
 
-Forbidden everywhere (`#![forbid(unsafe_code)]`, DECISIONS #6): the FFI of the GPU APIs stays
-inside wgpu. Allowing it anywhere needs a decision record first; then the crate goes into
+Forbidden in the facade including Null. Only pragma_rhi_vk has a native budget (#35).
+Each increase requires a new decision relative to the PR base. The crate goes into
 `unsafe_allowed` in `layers.toml`, every file gets a budget in `[unsafe_budget]`, every block a
 `// SAFETY:` comment.
 

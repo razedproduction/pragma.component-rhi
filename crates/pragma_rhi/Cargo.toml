@@ -17,13 +17,19 @@ categories.workspace = true
 # Only the criterion targets below are benchmarks, so `cargo bench -- <criterion flags>` works.
 bench = false
 
+[features]
+default = ["wgpu"]
+wgpu = ["dep:wgpu", "dep:pollster"]
+native = ["dep:pragma_rhi_vk"]
+
 [dependencies]
+pragma_rhi_vk = { workspace = true, optional = true }
 smallvec = { workspace = true }
 pragma_core = { workspace = true, features = ["jobs", "graph", "async"] }
 thiserror = { workspace = true }
-wgpu = { workspace = true }
+wgpu = { workspace = true, optional = true }
 naga = { workspace = true }
-pollster = { workspace = true }
+pollster = { workspace = true, optional = true }
 raw-window-handle = { workspace = true }
 bitflags = { workspace = true }
 

@@ -57,6 +57,14 @@ device-loss recovery tests, benchmarks with a bench gate and semver checks. M6: 
 "Integrating into an engine" section in the crate docs. See the [roadmap](docs/roadmap.md) and
 the [architecture](docs/architecture.md).
 
+## Provider selection during migration
+
+`pragma_rhi` defaults to the `wgpu` feature. Disable defaults for Null alone.
+The optional `native` feature enables the Vulkan loader probe. Select it with
+`Instance::try_new(&descriptor, Provider::Native)`. In V0, `try_adapters()`
+reports unavailable after a successful probe. No native device is created.
+With both features, `Instance::new` keeps using wgpu for hardware.
+
 ## Building
 
 ```bash
@@ -73,7 +81,7 @@ The same rules as pragma.core, checked in CI on every PR:
 - **Pure Rust.** No C/C++ compiled into the dependency tree (`cargo deny`, `tools/audit_workspace.py`).
 - **No panics in the library.** `unwrap`/`expect`/`panic!`/unchecked indexing are denied by lints;
   failures, device loss included, are typed `#[non_exhaustive]` errors.
-- **No `unsafe`.** The FFI of the GPU APIs stays inside wgpu ([DECISIONS #6, #8](DECISIONS.md)).
+- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35](DECISIONS.md)).
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
 - **Verified.** Golden images on WARP and lavapipe, fuzzing and property tests against naive
   oracles, device-loss recovery tests, a bench gate and `cargo semver-checks` on every PR.

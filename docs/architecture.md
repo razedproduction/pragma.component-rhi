@@ -29,11 +29,42 @@ Vulkan. It must never count a Null adapter as successful GPU initialization.
 During migration, optional wgpu and pollster support the 1.x reference path.
 Keep the internal enum. Features determine which implementations are compiled.
 Select one Vulkan provider per instance, including in all-feature builds.
-A proposed fallible factory and enumeration path preserve loader diagnostics
+`Instance::try_new` and `Instance::try_adapters` preserve loader diagnostics
 without adding fields to public descriptors or changing existing 1.x calls.
 Log the provider separately from `Backend::Vulkan`. Keep the 1.x default until
 cutover. The 2.0 API removes `Backend::Dx12` and `Backends::DX12`. Reserve bit 1
 and preserve Vulkan bit 0 and Null bit 2.
+
+V0 implements provider selection and loader version checks. With defaults
+off, legacy construction enumerates only enabled Null. Native is opt-in even
+in a native-only build. A successful loader probe does not imply a device.
+The native path reports unavailable enumeration until V1.
+
+## Consumer contracts
+
+Snapshot of primary checkouts. Recheck actual integration pins, features and
+consumer milestones at each gate. Treat requested additions as upstream work.
+Record a decision, validation, negative tests and consumer evidence before a
+dependent feature ships. Do not equate every future request with a 2.0 release
+blocker. Coordinate version changes where downstream plans still assume RHI
+1.x, WGSL or WARP. Avoid introducing GPU dependencies into CPU-only crates.
+
+| Consumer and evidence | RHI contract and verification |
+|---|---|
+| Audio M9 A1–A8 (`pragma.component-audio/docs/gpu.md`) at 6e04c76 | V0/V1 allow several surface-free devices per adapter, each with a single owner, distinct handles and loss reporting (A6). Also allow tasks in a borrowed CommandGraph (A7). Test foreign handles and injected per-device loss. Physical adapter failure can affect every device. |
+| Audio compute (RHI 1.0.0 locked, optional GPU crate currently a scaffold) | V2a covers in-pass timestamps, indirect dispatch, optional subgroups, submission-specific nonblocking polling and Null validation (A2–A5, A8). Test delayed readback and CPU continuity outside the audio callback. Track BLAS/TLAS build, refit and compute ray queries separately as optional A1 before hardware ray workloads. Require a supported GPU for ray tests and preserve CPU fallback. |
+| Renderer §13 (`pragma.component-renderer/docs/architecture.md`) at 2f32c5d | Preserve reusable recording and optional BC1–7 and ASTC 4×4 LDR (1.2). V3 tests dynamic stencil reference and blend constant for M5, indirect and indexed indirect draws for M6, with V2a indirect dispatch. Validate bounds and resource lifetimes. M8 needs reusable validated render bundles and per-pass timestamps. Track counted multi-draw and texture binding arrays separately as later optional features. |
+| Profiler P3 (`pragma.plugins-profiler/docs/roadmap.md`) at ffbd6f9 | V2a/V3 resolve queries asynchronously with frame and pass identity. Test delayed delivery through renderer FrameReport. Distinguish unsupported timings from valid zero time and Null synthetic zero. No direct profiler access to Vulkan. |
+| Physis M9 (`pragma.component-physics/docs/solvers.md`) at 48fbd2e1 | V2a and V5 cover §3.4, component CPU references, bounded next-tick polling and Strict replay. Physis uses the host device. Its queue policy does not constrain audio. |
+| Math (`pragma.component-math/docs/architecture.md`) at c026e84 | V2/V3 use existing Mat4 and Vec4 GPU writers as layout fixtures. Verify matrix order, +Y up NDC, depth 0..1, top-left textures and winding with asymmetric geometry. Apply backend coordinate conversion once. |
+| Platform (`pragma.component-platform/docs/architecture.md`) at 6ce3194 and runtime (`pragma.component-runtime/docs/architecture.md`) at 1b720d1 | V0 preserve raw-window-handle 0.6. V4/V5 test handle lifetime, resize, loss, reconfiguration, frame pacing and shutdown with engine clear. Keep window ownership outside RHI. |
+| UI (`pragma.component-ui/docs/architecture.md`) at fd6eca4, editor 722b506 and engine 4b19c93 | V5/V6 migrate DX12 selection in ui_gallery_gpu and editor_mock_gpu as well as engine and renderer. Exercise atlas and mesh restoration, scissor, blending and picking after recreation. UI and engine currently lock RHI 1.0.0. Verify actual renderer bridge pins before integration. |
+| Animation (`pragma.component-animation/docs/architecture.md`) at 68abb16 and assets (`pragma.component-assets/docs/architecture.md`) at b178cd5 | V3/V5 test skinning matrices, mip uploads, compressed texture rows and replacement through the renderer. Animation supplies poses and assets supply data. Neither owns GPU execution. |
+
+Use the existing pragma_core re-export and caller-owned pools. No concrete
+direct RHI requirement was found in the initial AI, ECS, input, character or
+vehicle scan. Keep speculative workloads outside release gates. Verify actual
+consumer graphs with optional features enabled and disabled.
 
 ## Native boundary and device profile
 
@@ -46,9 +77,8 @@ even when callers bypass the front end. Share checked types through a lower
 leaf if necessary. Neither lower layer may depend on the facade.
 
 The approved unsafe budget covers native Vulkan implementation only. Retain
-`#![forbid(unsafe_code)]` in the facade and Null. Before adding FFI, amend
-decisions #6 and #8, update `layers.toml` and audit each file against the PR
-base. Require local `// SAFETY:` arguments for ownership, synchronization,
+`#![forbid(unsafe_code)]` in the facade and Null. Decisions #34 and #35 amend
+#6 and #8. Audit each file against the PR base in `layers.toml`. Require local `// SAFETY:` arguments for ownership, synchronization,
 pointer validity and lifetimes. Unwind partial construction in reverse
 dependency order. Keep the loader alive through the final native call.
 
@@ -93,7 +123,8 @@ Null executes transfers and clears. Shader execution requires a Vulkan test.
 ## Component compute
 
 Compute must work without a renderer, window, swapchain or graphics pipeline.
-The host owns the device and submissions. A component supplies its own Slang
+Each device has one owner responsible for submissions. The host can lend its
+recording graph or delegate an independent device to an audio worker. A component supplies its own Slang
 kernels, resource requirements, variants and CPU implementation. It records
 passes using public RHI handles and declared graph accesses. The host resolves
 capabilities and budgets before enabling a workload. No component needs an

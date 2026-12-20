@@ -4,8 +4,8 @@
 
 use core::num::NonZeroU64;
 
-use pragma_core::graph::{GraphError, Resources};
-use pragma_core::jobs::{PoolConfig, ThreadPool};
+use pragma_rhi::pragma_core::graph::{GraphError, Resources};
+use pragma_rhi::pragma_core::jobs::{PoolConfig, ThreadPool};
 use pragma_rhi::{
     Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType,

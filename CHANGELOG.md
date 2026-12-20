@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Select a provider with `Instance::try_new`, inspect `Instance::provider` and
+  diagnose enumeration with `Instance::try_adapters`. Keep wgpu by default,
+  allow Null alone and probe the Vulkan loader with the optional native leaf.
+  Native adapter enumeration and device creation remain unavailable.
+
 - Specify planned headless GPU compute, shared buffers and asynchronous
   readback for Physis and other components.
 

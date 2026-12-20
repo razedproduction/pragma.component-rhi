@@ -13,6 +13,8 @@ keywords = ["gamedev", "rhi", "gpu", "rendering", "pragma"]
 categories = ["game-development", "graphics", "rendering::graphics-api"]
 
 [workspace.dependencies]
+pragma_rhi_vk = { path = "crates/pragma_rhi_vk", version = "=1.2.0" }
+ash = { version = "0.38.0", default-features = false, features = ["loaded"] }
 smallvec = "1.16.5"
 # Internal crates: exact versions (lockstep), as in pragma.core (DECISIONS.md #4).
 pragma_rhi = { path = "crates/pragma_rhi", version = "=1.2.0" }

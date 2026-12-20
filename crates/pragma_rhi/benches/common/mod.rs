@@ -22,7 +22,9 @@ use pragma_rhi::{
 pub const N: usize = 1000;
 
 pub fn null_device() -> Device {
-    Instance::new(&InstanceDescriptor::null())
+    let instance = Instance::new(&InstanceDescriptor::null());
+    eprintln!("benchmark provider: {:?}", instance.provider());
+    instance
         .adapters()
         .remove(0)
         .request_device(&DeviceDescriptor::default())
