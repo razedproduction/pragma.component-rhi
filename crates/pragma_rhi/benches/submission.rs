@@ -25,6 +25,11 @@ use pragma_rhi::{
 };
 
 fn submission(c: &mut Criterion) {
+    // Opt in explicitly so the ordinary bench gate needs no GPU.
+    #[cfg(feature = "native")]
+    if std::env::var_os("PRAGMA_RHI_BENCH_NATIVE").is_some() {
+        return native_transfer(c);
+    }
     let mut group = c.benchmark_group("submission");
     reference(&mut group);
     let mut device = null_device();
@@ -99,6 +104,43 @@ fn submission(c: &mut Criterion) {
         );
     });
     group.finish();
+}
+
+#[cfg(feature = "native")]
+fn native_transfer(c: &mut Criterion) {
+    use pragma_rhi::{Instance, InstanceDescriptor, Provider};
+    let instance =
+        Instance::try_new(&InstanceDescriptor::default(), Provider::Native).expect("native loader");
+    let adapter = instance
+        .try_adapters()
+        .expect("enumerate")
+        .into_iter()
+        .next()
+        .expect("native adapter");
+    eprintln!(
+        "benchmark provider: {:?}, {:?}",
+        instance.provider(),
+        adapter.info()
+    );
+    let mut device = adapter
+        .request_device(&Default::default())
+        .expect("timeline device");
+    let desc = BufferDescriptor {
+        label: None,
+        size: 65536,
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    };
+    let src = device.create_buffer(&desc).expect("source");
+    let dst = device.create_buffer(&desc).expect("destination");
+    let mut encoder = CommandEncoder::new(None);
+    encoder.copy_buffer_to_buffer(src, 0, dst, 0, desc.size);
+    let commands = [encoder.finish()];
+    c.bench_function("native/copy_wait_64KiB", |b| {
+        b.iter(|| {
+            let index = device.submit_ref(&commands).expect("submit");
+            device.wait(index).expect("retire");
+        })
+    });
 }
 
 criterion_group!(benches, submission);

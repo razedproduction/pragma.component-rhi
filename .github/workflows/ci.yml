@@ -67,7 +67,29 @@ jobs:
       # required, so a runner without it fails instead of passing silently.
       - name: lavapipe
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+      - name: Native headless transfers with synchronization validation
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          VK_LOADER_DEBUG: layer
+        run: |
+          set -eo pipefail
+          cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture 2>&1 | tee target/native.log
+          cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee -a target/native.log
+          grep -Ei 'Insert.*layer.*VK_LAYER_KHRONOS_validation' target/native.log
+          if grep -Ei 'Validation Error|SYNC-HAZARD|VUID-' target/native.log; then exit 1; fi
+      - name: Reference headless transfers
+        if: runner.os == 'Linux'
+        run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
+      - if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-validation
+          path: target/native.log
+          if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})
         run: cargo run -p pragma_rhi --example rhi_golden -- --adapter ${{ matrix.adapter }} --dump target/golden
       # On a mismatch: every scene image (PPM) and the golden.txt the run would bless.
