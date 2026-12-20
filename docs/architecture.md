@@ -1,7 +1,163 @@
-# Architecture
+# Pragma RHI architecture
 
-Status: §2, §3, §3a, §4, §4a, §5 and §6 are implemented (M1–M5; the API is stable from 1.0.0, M6); the rest is the intended design. Sections marked
-*open* are decided in the milestone named there and recorded in `DECISIONS.md`.
+**Design for 2.0** · [Delivery gates](roadmap.md#native-vulkan-roadmap) ·
+[Implemented 1.x architecture](#implemented-1x-architecture)
+
+The published 1.2.0 implementation uses wgpu and naga. The following sections
+describe the target. Existing [decisions](../DECISIONS.md) and CI remain in
+force until their replacements land with the corresponding milestones.
+
+## System boundary
+
+```text
+pragma.engine               startup, window events, recovery, FrameInput
+    └── renderer            passes, shader sources, variant manifest, assets
+          └── pragma_rhi    safe public API, validation, device tables, CommandGraph
+                ├── Null    deterministic validation and byte operations
+                └── pragma_rhi_vk
+                      └── ash → Vulkan loader → device
+
+pragma_core                 caller-owned pools, frame graph and blocking jobs
+```
+
+Vulkan is the sole hardware API on Windows and Linux. Null remains available
+for explicit headless use. A graphical startup must report why it cannot use
+Vulkan. It must never count a Null adapter as successful GPU initialization.
+
+During migration, optional wgpu and pollster support the 1.x reference path.
+Keep the internal enum. Features determine which implementations are compiled.
+Select one Vulkan provider per instance, including in all-feature builds.
+A proposed fallible factory and enumeration path preserve loader diagnostics
+without adding fields to public descriptors or changing existing 1.x calls.
+Log the provider separately from `Backend::Vulkan`. Keep the 1.x default until
+cutover. The 2.0 API removes `Backend::Dx12` and `Backends::DX12`. Reserve bit 1
+and preserve Vulkan bit 0 and Null bit 2.
+
+## Native boundary and device profile
+
+`pragma_rhi_vk` is a lower layer than `pragma_rhi`. It owns the loader,
+instance, device, memory, queues and presentation. Translate descriptors and
+errors at the boundary. Never expose raw Vulkan objects through the RHI.
+The lower crate has a safe API of its own. Its opaque objects must enforce
+device identity, live dependencies, valid ranges and legal state transitions
+even when callers bypass the front end. Share checked types through a lower
+leaf if necessary. Neither lower layer may depend on the facade.
+
+The approved unsafe budget covers native Vulkan implementation only. Retain
+`#![forbid(unsafe_code)]` in the facade and Null. Before adding FFI, amend
+decisions #6 and #8, update `layers.toml` and audit each file against the PR
+base. Require local `// SAFETY:` arguments for ownership, synchronization,
+pointer validity and lifetimes. Unwind partial construction in reverse
+dependency order. Keep the loader alive through the final native call.
+
+Target Vulkan 1.2 with timeline semaphores, core barriers, render passes and
+framebuffers. This accommodates the development GTX 650 without requiring
+dynamic rendering. Verify features, formats and limits on each adapter.
+Enable only negotiated capabilities, including independent BC and ASTC
+requests. Headless creation needs no surface. For presentation, initially
+require one graphics, compute and transfer capable queue family that can
+also present to the selected surface. Diagnose unsupported combinations.
+
+## Submission and resource lifetime
+
+Preserve the [handle and pinning rules](#3-resources), device limits and
+single-owner device. Check memory requirements, alignment, memory type,
+allocation counts and budgets before allocation. Initialize unread regions
+before exposing them. Bound staging, descriptor and command pools. Flush host
+writes and invalidate completed reads over correctly aligned non-coherent
+ranges. Reuse storage only after its last CPU and GPU users finish.
+
+1. Record handle-based commands on the caller's core pool. Consume buffers in
+   graph order regardless of worker count. Recording does not pin resources.
+2. Resolve and validate the entire batch, including dynamic offsets and
+   pending uploads. Reserve retirement records before native submission.
+   Preserve queue-write, staged-copy and command order.
+3. On one serialized queue, derive barriers from prior and requested access,
+   stage and image layout per affected range or subresource. Track tentative
+   state across passes and command buffers. Graph order alone cannot resolve
+   Vulkan memory hazards.
+4. Commit new state and a monotonically increasing timeline value for each
+   accepted `SubmissionIndex`. Never wrap. A rejected batch leaves pending
+   uploads available and publishes no completion. Device loss ends the epoch.
+5. Poll or wait for completion. Retire frame slots, uploads, async readbacks
+   and native dependencies together. A destroyed handle becomes stale
+   immediately. Keep views, descriptors, pipelines, memory and command pools
+   alive through their last submission. Do not rely on wgpu reference counts.
+
+Keep the existing frames-in-flight bound and Null latency model. Apply
+backpressure at pool limits. Avoid device-wide idle waits in normal frames.
+Null executes transfers and clears. Shader execution requires a Vulkan test.
+
+## Slang startup and cache ownership
+
+The renderer owns Slang sources and structural variants. The game ships their
+manifest, transitive imports and a pinned platform build of `slangc` with
+runtime files and notices. Packaging verifies the import graph against the
+compiler. Resolve the tool and imports from the installation. Players need
+neither network access nor a shader SDK.
+
+After device selection the engine requests variants for the enabled feature
+profile and quality settings. Safe RHI tooling checks the shader cache before
+starting any process. Deduplicate misses on the core blocking pool. Bound
+concurrency, output, diagnostics and execution time. Cancel and reap children
+on failure or exit. Keep window events and a loading indicator independent
+of gameplay pipelines. Install results in stable order on the owner thread.
+External completion affecting simulation enters through `FrameInput`.
+
+| Cache | Identity and contents | Lifetime and invalidation |
+|---|---|---|
+| Shader artifacts | SPIR-V and reflection keyed by source and import contents, compiler build, target, flags, defines, stage, entry point, schema and code generation features | Per user on disk. Recompile only missing or rejected variants. Driver changes alone preserve valid artifacts. |
+| RHI pipeline objects | Complete pipeline descriptor and device-local module and layout serials | In memory on one device. Evict on dependency destruction and rebuild on device replacement. |
+| Vulkan pipeline data | Opaque driver output with schema, header version, vendor, device, driver version and pipeline cache UUID | Per user when provenance is established. Reset independently on incompatibility. Recreate actual pipelines every launch. |
+
+Bound entry sizes and total disk use. Validate lengths before allocation.
+Publish complete entries by atomic replacement and tolerate concurrent games,
+interrupted writes and read-only directories. Keep valid in-memory results on
+write failure. Synchronize driver cache access and extraction. If provenance
+of opaque bytes cannot be demonstrated, start with an empty in-memory driver
+cache and leave persistent driver caching open.
+
+### Shader acceptance
+
+Fresh and cached modules pass the same checked constructor before Vulkan
+use. Check structure, allowed instructions, entry point, required features,
+bounds guarantees and access rules. Verify reflection against emitted code
+and host layouts, including descriptors, array counts, offsets, matrix
+order, strides, stage I/O and workgroup size. Share interface checks with
+Null. Recheck device-specific requirements inside the native boundary.
+
+**Open at V2.** Select a runtime validator and supported Slang subset and
+show how shader memory safety is enforced. Neither a checksum nor offline
+`spirv-val` establishes that an arbitrary module is safe. Block unchecked
+input. Keep WGSL and naga on the reference path during migration. Native
+Slang output must not require a naga translation round trip.
+
+Discard invalid cache entries and compile once. On fresh failure return a
+typed error with variant, stage, entry point and source diagnostics. Begin
+gameplay only after required pipelines are ready. Prepare a new quality
+profile in a loading transition and keep the previous one on failure.
+
+## Presentation and recovery
+
+Keep window creation in the engine. Validate surface capabilities and
+suspend acquisition at zero extent. A successful acquire creates a temporary
+texture and default view. Present or discard invalidates both. Account for
+acquire synchronization even on discard. Track presentation completion
+separately from queue retirement before reusing present semaphores or
+destroying old swapchains. Handle timeout, resize, outdated and lost surfaces
+without treating every surface error as device loss.
+
+After device loss, terminate pending waits and reject late results for the
+lost device. Release native dependencies safely, rebuild from engine-owned
+descriptions and reconfigure the surface. Old handles are foreign on the
+new device. Recheck the device profile and shader compatibility before reuse.
+
+---
+
+## Implemented 1.x architecture
+
+The following sections document the wgpu implementation and its historical
+measurements. They remain the compatibility reference for the migration.
 
 ## 1. Place in the stack
 
@@ -163,7 +319,7 @@ about 60 ns per draw. A copy costs more on the null backend because it really mo
 (DECISIONS #24) compares a PR with its base on the same runner against the `HashMap` reference
 of each bench target.
 
-## 6. Reliability rules
+## 7. Reliability rules
 
 The same as pragma.core: no `unwrap`/`expect`/`panic!`/unchecked indexing in library code (lints),
 typed `#[non_exhaustive]` errors, pure-Rust dependencies, no `unsafe` (it stays inside wgpu,

@@ -1,5 +1,158 @@
 # pragma.component-rhi roadmap
 
+**Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
+**Target** — [2.0 architecture](architecture.md) with direct Vulkan through
+ash, Slang and Null. [Earlier milestones and reviews](#release-history)
+remain below. V0–V6 are planned. No native implementation is claimed here.
+
+## Native Vulkan roadmap
+
+| Gate | Deliverable | Evidence required to advance |
+|---|---|---|
+| V0 | Safe backend boundary | Provider matrix and audit |
+| V1 | Headless transfer | Exact readback and retirement |
+| V2 | Slang and compute | Checked module and integer output |
+| V3 | Graphics | Seven scenes and comparative timings |
+| V4 | Presentation and recovery | Window, loss and cache tests |
+| V5 | Renderer and engine | Offline cold and warm starts |
+| V6 | Vulkan-only 2.0 | Consumer migration and release evidence |
+
+Use one working session per milestone. Record the base and head, public API
+impact, actual provider, device, driver, features, checks, measurements,
+gaps and unresolved decisions under the corresponding gate. Keep consumer
+changes in their owning repositories. Recheck resolved versions before each
+integration run.
+
+The current CI checks the wgpu line. Maintain its required checks through
+migration. For each implementation gate run applicable fmt, clippy, tests,
+rustdoc, MSRV, dependency, layer, unsafe and semver checks. Exercise native
+work with Vulkan validation and synchronization checks on a configured
+runner. Record absent coverage explicitly. A smoke run without layers cannot
+close a validation gate.
+
+## V0 — Contracts and safety
+
+- [ ] Amend [decisions](../DECISIONS.md) for backend scope, dependencies,
+      packaging, layers and the approved native unsafe budget. Keep the
+      facade and Null safe. Audit exact file counts against the PR base.
+- [ ] Introduce the lower native crate and additive fallible selection path.
+      Preserve 1.x defaults and descriptor literals. Test missing loader,
+      unsupported provider and explicit selection without silent fallback.
+- [ ] Build Null alone, each provider with Null, and both together. Verify
+      all-feature selection and absence of wgpu in the native-only tree.
+      Test safe lower-crate misuse and run Miri on applicable host logic.
+
+### Design review — 2026-12-20
+
+- Scope: `c9720cd..HEAD` on `codex/rhi-vulkan-design`. Documentation only.
+  No API, dependency, unsafe allowance, CI or release change in this range.
+- Compared existing architecture, roadmap, decisions, layers, CI, instance
+  selection and renderer shader composition with the proposed design.
+  Verified Markdown links, retained history, milestone coverage and whitespace.
+- No native runtime checks or performance results yet. Open reviews cover
+  shader validation (V2), persistent driver data (V4) and legacy input API
+  compatibility (V6). DX12 removal is settled.
+
+## V1 — Headless transfer
+
+- [ ] Negotiate the Vulkan 1.2 profile and one queue. Through the public API,
+      upload a known pattern, copy and compare every byte with independent
+      Null and wgpu Vulkan runs. Include unwritten ranges and non-coherent
+      memory. Test allocation limits and partial initialization cleanup.
+- [ ] Implement transactional submission and timeline retirement. Reject a
+      late invalid command without partial writes or lost uploads. Exercise
+      stale and foreign handles, bounded pool reuse, delayed destruction,
+      failed submission and loss. Report unsupported operations explicitly.
+- [ ] Verify deterministic command order with one and multiple workers.
+      Capture validation output and identify the actual native provider.
+
+## V2 — Slang, shader caching and compute
+
+- [ ] Use a standalone harness to compile packaged Slang on demand. Pin
+      compiler distributions, check redistribution and runtime dependencies,
+      and verify per-variant import closures. Run `spirv-val` in CI.
+- [ ] Close the [shader acceptance review](architecture.md#shader-acceptance)
+      before exposing native modules. Test malformed modules, mismatched
+      reflection, unsupported capabilities and binding errors on Null and
+      Vulkan. Verify the safe API cannot bypass checks.
+- [ ] Run integer compute on the GTX 650 and lavapipe against CPU results.
+      Cover descriptors, image transitions, storage hazards, views, padded
+      rows, BC and ASTC negotiation and unsupported texture formats.
+
+## V3 — Graphics parity
+
+- [ ] Use traditional render passes and framebuffers. Port the seven golden
+      scenes to Slang alongside the WGSL references. Exercise matrix layout,
+      winding, depth, blending, MSAA, sampling, coordinate conventions and sRGB.
+- [ ] Compare both Vulkan providers on the same lavapipe runner. Repeat on
+      fresh resources. Investigate every difference before changing hashes.
+      Use reviewed CI artifacts per decision #26. Keep WARP results separate.
+- [ ] Compare CPU submission, GPU time where available, allocations and peak
+      memory on matched hardware and workloads. Retain the Null benchmark
+      gate and report driver costs separately.
+
+## V4 — Presentation, device loss and driver cache
+
+- [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
+      minimized windows, resize, timeout, discard, outdated and lost surfaces.
+      Verify safe semaphore reuse and old swapchain retirement.
+- [ ] Lose a device during compilation, pending uploads, readbacks and an
+      acquired frame. Reject old handles and late results after recreation.
+      Verify resource rebuild and surface takeover.
+- [ ] Review provenance and synchronization of persistent driver data.
+      Demonstrate safe reuse, rejection and independent reset. An in-memory
+      fallback alone leaves persistence unverified.
+
+## V5 — Consumer integration
+
+- [ ] Port renderer `ShaderLibrary` imports, `ShaderDef` switches, source
+      locations and embedded mip shaders. Test cycles, missing imports and
+      variant selection. Keep view-wide values in uniforms.
+- [ ] Integrate loading progress, cancellation and deterministic installation
+      through public APIs. Verify one resolved RHI version across consumers.
+      Replace mixed backend requests. Run `views_pick`, `ui_path` and engine
+      `clear`. On Windows verify a useful failure without compatible Vulkan.
+- [ ] Run the following matrix offline on Windows and Linux without an SDK.
+      Record compiler calls, cold and warm duration, validation and pipeline
+      creation time, peak memory and disk usage.
+
+| Scenario | Expected observation |
+|---|---|
+| Empty cache then unchanged restart | Each required variant compiles once, then zero compiler launches |
+| Shared import, defines or quality change | Only affected missing variants compile |
+| Compiler or target changes | No stale reuse |
+| Driver changes with identical shader inputs | Driver cache resets, valid SPIR-V survives |
+| Truncated entry, interrupted write or concurrent launches | Independent recovery, no partial artifact accepted |
+| Read-only cache | Valid results usable in memory |
+| Missing compiler on a miss, timeout or bad output | Bounded failure with diagnostics, retry succeeds after repair |
+| Steady gameplay | No compiler launches or blocking compilation |
+
+## V6 — Vulkan-only release
+
+- [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
+      guide for Windows and Linux. Remove DX12 API names, preserve remaining
+      flag values and reserve the former bit. Reject DX12-only settings with
+      guidance and migrate mixed Vulkan/DX12 settings to Vulkan.
+- [ ] Establish Windows native Vulkan golden and presentation CI before
+      removing WARP. Keep Linux lavapipe. Archive comparison evidence and
+      retire wgpu, migration-only fixtures and unused dependencies.
+- [ ] Check consumer graphs, documentation, examples and CI for residual
+      wgpu and DX12 assumptions. Review intentional semver breaks. Verify
+      package order, clean consumer builds and release artifacts. Record
+      publication and tag evidence separately.
+
+## Scope
+
+RHI owns backend-neutral validation, native execution and reusable shader
+tooling. The renderer owns materials, scenes, variants and high-level render
+graphs. The engine owns startup, window events, input and the game loop.
+Asset loading, ECS integration and editor implementation stay outside RHI.
+There is no native DX12 milestone.
+
+---
+
+## Release history
+
 The principle, as in pragma.core and pragma.component-ecs: **a vertical slice before breadth**.
 A small headless example should run through device → resources → pipeline → commands recorded on
 the frame graph → readback as early as possible, and every later milestone is verified on it.
@@ -205,12 +358,3 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 - Open: choose the minor release for this API, then let the renderer raise
   its minimum version. Broader allocation guarantees need independent
   measurements of upload, draw, compute and driver paths.
-
----
-
-## Out of scope
-
-Windowing and input, the renderer itself (materials, meshes, scenes, lighting, a high-level
-render graph), asset loading and texture/mesh formats, shader authoring beyond WGSL / SPIR-V
-input, ECS integration, editor, the game loop (DECISIONS #1). Own native backends on `ash` /
-`windows` are out of scope before 1.0 (DECISIONS #8). These belong to engines built on top.
