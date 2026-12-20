@@ -337,19 +337,74 @@ their own decision and evidence before a consumer depends on them.
 Prerequisite for Physis M9. See [component compute](architecture.md#component-compute).
 Use a standalone consumer before integrating any solver.
 
-- [ ] Run a headless Slang scan and compaction pipeline with direct and
+- [x] Run a headless Slang scan and compaction pipeline with direct and
       indirect dispatch. Compare exact outputs with a CPU oracle for empty,
       partial-group and multi-group inputs. Test invalid argument ranges,
       excessive counts, storage limits and suballocation reuse hazards.
-- [ ] Exercise integer add, min, max and compare-exchange on storage buffers,
+- [x] Exercise integer add, min, max and compare-exchange on storage buffers,
       specialization variants, subgroup and portable paths, and asynchronous
       timestamps where available. Report missing capabilities and fallback.
-- [ ] Test a bounded readback ring with delayed completion, saturation,
+- [x] Test a bounded readback ring with delayed completion, saturation,
       timeout, cancellation, device loss and stale epochs. Prove that the
       simulation poll never waits or reuses in-flight storage.
-- [ ] Verify single-queue correctness first. Evaluate optional asynchronous
-      compute on suitable hardware after V3. Gate overlap on correct resource
+- [x] Verify single-queue correctness first.
+- [ ] After V3, evaluate optional asynchronous
+      compute on suitable hardware. Gate overlap on correct resource
       transfers, completion accounting and measured benefit under graphics load.
+
+### Local implementation review — 2026-12-21
+
+- Code and test range `907aa7a..c3bd583` on `codex/rhi-v2a`.
+  The review commit records results. No dependency, default feature,
+  consumer repository or release changes. The native feature adds scan
+  request, submission, ticket and output types, capability discovery and
+  Device submit, poll and cancel methods. Null validates without timing
+  or shader output. See [bounds review](architecture.md#v2a-scan-bounds-review).
+- Slang 2026.24.2 packaged on Windows. Recompiled both variants, compared
+  exact instruction streams, single-file dependencies and reflection.
+  Inspected SPIR-V disassembly including the four storage atomics and
+  specialization constant. Both passed the locally built CI spirv-val
+  for Vulkan 1.2. No external bytecode accepted.
+- Windows x86-64, Native, one queue. NVIDIA GeForce GTX 650 driver
+  30.0.14.7514 and Mesa lavapipe 26.3.2 (LLVM 23.1.7). Both reported
+  subgroup arithmetic and timestamp support. The V1 local layer setup
+  confirmed synchronization validation separately for leaf, V2 integer
+  and V2a scan runs on each device. No warnings, VUIDs or hazards.
+- Public standalone scan test matched every prefix, compacted value,
+  unused word and atomic result on both variants. Covered 0, 1, 7,
+  29, 32, 97 and 256 words, including full retention and full rejection.
+  Four ticks continued on CPU under saturation. A late timestamp retained
+  its workload, tick and pass. Tested duplicate consumption, foreign device
+  tickets, cancellation, reuse and simulated loss. Leaf tests injected
+  submit failure, poll failure and delayed readiness across a timeout,
+  checked unchanged allocation accounting, invalid ranges, overflows,
+  missing features, counter wrap and valid zero. Poll uses one fence
+  status query and no wait. Consumers must cancel abandoned tickets.
+- Decision #43 adds five unsafe blocks only in
+  `crates/pragma_rhi_vk/src/transfer/scan.rs`. Existing loader 2,
+  transfer 26 and compute 5 unchanged. Zero facade, Null, test allocator
+  and temporary editor sites. All-feature audit against 907aa7a passed
+  with inherited alloca and generator allowances. Miri passed nine host
+  tests. Four hardware tests ran separately with validation.
+- Illustrative warm debug samples with validation and concurrent builds,
+  256 alternating values, portable variant. CPU oracle / GPU timestamps /
+  submit through readback in microseconds were 17.1 / 36.608 / 900.1 on
+  GTX 650 and 14.8 / 224.9 / 720.1 on lavapipe. Total includes upload,
+  queueing, synchronization, polling and mapping. No acceleration claim.
+- Passed fmt, all-target all-feature Clippy and rustdoc with warnings
+  denied, cargo deny, Rust 1.88 all-target tests and doctests, followed
+  by the final scan test on 1.88. Null rhi_sim hashes matched on one
+  and eight workers. All-feature workspace tests passed 294 including
+  doctests. Facade tests passed for Null alone, native, wgpu and both.
+  Native normal tree excluded wgpu and pollster. Semver against 907aa7a
+  passed 229 checks with 31 skips. No new dependency or baseline changes.
+- Open coverage includes Linux CI and packaging, positive ASTC and
+  non-coherent hardware (both adapters skipped). No golden changes.
+  The fixed 256-word reference scan uses private storage shared between
+  phases. General kernel admission, graphics buffer sharing, renderer
+  FrameReport delivery, Physis and Audio integration and replay remain
+  separate work. Whether overlap helps under graphics load stays open
+  until after V3. No solver performance or real-time guarantee.
 
 ### Compute design review — 2026-12-20
 
