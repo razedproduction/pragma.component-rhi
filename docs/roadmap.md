@@ -3,7 +3,7 @@
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
 **Target** — [2.0 architecture](architecture.md) with direct Vulkan through
 ash, Slang and Null. [Earlier milestones and reviews](#release-history)
-remain below. V0–V6 are planned. No native implementation is claimed here.
+remain below. V0 adds a loader probe. Native devices and the remaining gates are planned.
 
 ## Native Vulkan roadmap
 
@@ -31,17 +31,83 @@ work with Vulkan validation and synchronization checks on a configured
 runner. Record absent coverage explicitly. A smoke run without layers cannot
 close a validation gate.
 
+## Consumer verification matrix
+
+See the [consumer contracts](architecture.md#consumer-contracts) for source
+revisions and scope. Recheck pins and optional features before integration.
+Future requirements apply at the indicated gates. Optional extensions need
+their own decision and evidence before a consumer depends on them.
+
+| Consumer | Gate | Evidence to collect |
+|---|---|---|
+| Audio M9 A6–A7 | V0/V1 | Separate headless devices on one adapter, foreign handle rejection, local loss reports and shared graph recording. Repeat on native in V1. |
+| Audio M9 A2–A5, A8 | V2a | In-pass timestamps, indirect dispatch, optional subgroups, per-submission polling, delayed readback and Null validation. Preserve CPU audio outside the GPU pump. Test optional A1 BLAS/TLAS build, refit and ray queries separately on supported hardware. |
+| Renderer §13 | V0/V2a/V3 | Retain recording reuse and BC/ASTC. Check M5 stencil reference and blend constant, M6 indirect dispatch and both draw forms, bounds and lifetimes. M8 needs validated bundles and timestamps. Counted multi-draw and binding arrays remain optional. |
+| Profiler P3 | V2a/V3 | Delayed FrameReport queries with frame/pass identity. Distinguish unsupported, measured zero and Null zero. |
+| Physis M9 | V2a/V5 | Shared host device, CPU comparison, bounded next-tick polling and Strict replay. |
+| Math | V2/V3 | Mat4 and Vec4 fixtures, asymmetric geometry, winding, +Y up, depth 0..1 and top-left textures after one conversion. |
+| Platform and runtime | V0/V4/V5 | Preserve raw-window-handle 0.6. Test external window lifetime, resize, loss, reconfiguration, pacing and shutdown during engine clear. |
+| UI, editor and engine | V5/V6 | Recheck renderer pins, migrate DX12 selection including ui_gallery_gpu and editor_mock_gpu. Restore atlases and meshes and verify scissor, blending and picking. |
+| Animation and assets | V3/V5 | Renderer tests for pose matrices, mip uploads, compressed rows and resource replacement. Keep data producers CPU-only. |
+
 ## V0 — Contracts and safety
 
-- [ ] Amend [decisions](../DECISIONS.md) for backend scope, dependencies,
+- [x] Amend [decisions](../DECISIONS.md) for backend scope, dependencies,
       packaging, layers and the approved native unsafe budget. Keep the
       facade and Null safe. Audit exact file counts against the PR base.
-- [ ] Introduce the lower native crate and additive fallible selection path.
+- [x] Introduce the lower native crate and additive fallible selection path.
       Preserve 1.x defaults and descriptor literals. Test missing loader,
       unsupported provider and explicit selection without silent fallback.
-- [ ] Build Null alone, each provider with Null, and both together. Verify
+- [x] Build Null alone, each provider with Null, and both together. Verify
       all-feature selection and absence of wgpu in the native-only tree.
       Test safe lower-crate misuse and run Miri on applicable host logic.
+
+### Local implementation review — 2026-12-20
+
+- Code range `6843a07..f4a2b13` on `codex/rhi-v0`. The follow-up review
+  commit adds this record and the consumer matrix above. No release or pin
+  change. Decisions #34–35 cover packaging and the safety exception.
+- Added `Provider`, `ProviderError`, `Instance::try_new`, `provider` and
+  `try_adapters`. No descriptor fields changed. The default 1.x factory
+  still selects Wgpu when built, including with both features. Without wgpu,
+  legacy calls enumerate enabled Null only. Native requires explicit selection.
+- Windows x86_64, Rust 1.99.0. Ran facade unit and integration tests and
+  all-target Clippy with defaults disabled for each feature set (empty,
+  native, wgpu, both). Legacy provider logs were Null, Null, Wgpu, Wgpu.
+  Both native builds loaded the installed runtime and reported Native,
+  followed by typed unavailable enumeration and no fallback. Simulated
+  missing loader, query failure, unsupported version and disabled masks.
+  Native normal tree contained ash 0.38.0 and neither wgpu nor pollster.
+  Null alone omitted all three.
+- Reference adapter tests exercised Vulkan and DX12 on GeForce GTX 650
+  (Windows driver 30.0.14.7514). No native device or queue exists in V0.
+  Miri passed both leaf host tests, including failed initialization,
+  foreign owner rejection and owner retention until the pending reference
+  drops. A compile-fail example checks dispatch table privacy. Miri does
+  not exercise dynamic loading. Audit against the base passed with the two
+  inherited purity exceptions. A synthetic baseline with one site and the
+  same decision correctly failed. Two sites in `crates/pragma_rhi_vk/src/lib.rs`
+  only, zero facade, editor, inherited or test allocator sites.
+- Audio A6 tested two headless Null devices on one adapter with distinct
+  handles and independent loss. No global device or window required. A7
+  graph tests use the `pragma_core` 1.0.0 re-export, caller-owned pools,
+  ordered tasks and reusable recording. Existing BC/ASTC tests passed.
+  Retained raw-window-handle 0.6.2 and external window ownership.
+- Workspace all-feature tests passed (278 including doctests). Rustdoc
+  passed with warnings denied. Null rhi_sim produced identical hashes on
+  one and eight workers. Wgpu DX12 WARP exited 1 for textured only,
+  local `3bd4194f04d5e1fe` versus CI `c444e5d6d946a6f1`. Rebuilt archived
+  `6843a07` with its lock on the same host. All seven scene hashes matched
+  the V0 run exactly. Kept the CI baseline unchanged.
+- Passed fmt, workspace Clippy with warnings denied, cargo deny, Rust 1.88
+  all-target and doc tests with targeted reruns, and semver against 6843a07
+  (229 checks passed, 31 skipped). Bench smoke used Null. No frame-path
+  optimization or timing claim.
+- V1 must repeat ownership and loss tests on real native devices, including
+  pending GPU work, validation layers and synchronization checks. Physical
+  failure may affect siblings. No consumer integration, Linux/lavapipe,
+  cloud CI or native validation run locally. Recheck consumer pins and
+  optional feature trees at integration. No open V0 API question.
 
 ### Design review — 2026-12-20
 
