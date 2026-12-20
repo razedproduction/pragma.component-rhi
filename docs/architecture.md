@@ -39,7 +39,7 @@ V0 implements provider selection and loader version checks. With defaults
 off, legacy construction enumerates only enabled Null. Native is opt-in even
 in a native-only build. A successful loader probe does not imply a device.
 V1 enumerates Vulkan 1.2 adapters with timeline support and opens independent
-headless devices. Only buffer operations are implemented. The native leaf
+headless devices. V1 covers buffer operations. The native leaf
 checks IDs independently of the facade. Each queue rotates three command
 pools and waits only for the chosen slot or an accessed buffer on reuse.
 Dedicated host-visible allocations use whole-allocation cache maintenance
@@ -215,11 +215,54 @@ and host layouts, including descriptors, array counts, offsets, matrix
 order, strides, stage I/O and workgroup size. Share interface checks with
 Null. Recheck device-specific requirements inside the native boundary.
 
-**Open at V2.** Select a runtime validator and supported Slang subset and
-show how shader memory safety is enforced. Neither a checksum nor offline
-`spirv-val` establishes that an arbitrary module is safe. Block unchecked
-input. Keep WGSL and naga on the reference path during migration. Native
-Slang output must not require a naga translation round trip.
+**V2 decision #39.** The runtime recognizes one finite language containing
+exactly the reviewed instruction stream in `pragma_rhi_vk/shaders/integer.spv`.
+The private constructor compares the entire binary and corresponding
+`integer.json` (allow CRLF). Changing a capability, decoration, code word,
+binding or reflection field rejects the pair. Both providers receive only
+the opaque proof. Vulkan always reads the immutable reviewed words, so a
+later disk change cannot substitute another program. Changes to the trusted
+pair require another disassembly and bounds review. The CI validator is an
+independent Vulkan 1.2 structural check. Keep WGSL and naga on the reference
+path. No general Slang, user SPIR-V, matrix, array-of-descriptors, image
+access from shaders or graphics entry point is admitted.
+
+The SPIR-V 1.5 module declares Shader, Logical GLSL450 and GLCompute main
+with local size (8,1,1). Its sole built-in is GlobalInvocationId. Both
+OpAccessChain instructions select member zero at offset zero of the single
+set 0 binding 0 storage block, then the X invocation index in a stride-four
+uint32 array. The sole load and store use that same element. Eight groups
+in X and one each in Y and Z cover indices 0 through 63 once each. The
+last byte is 255 within the 256-byte descriptor. Multiplication by three
+and addition of seven wrap in uint32 and cannot influence addresses. There
+are no pointers derived from data, loops or inter-invocation dependencies.
+This proof depends on fixed dispatch, layout and the leaf's limit checks.
+No optional robust access behavior is needed.
+
+The standalone `Device::integer_tile` probe uses an exclusive temporary
+buffer, a single-level, single-layer view and a private two-submit sequence.
+A storage dependency separates the dispatches. A transfer dependency orders
+the image upload, which initializes every block before the second submission
+changes that subresource from transfer destination to transfer source.
+Failure discards private state. The buffer starts zeroed, so two 64-byte
+rows at pitch 128 leave zero padding. Both submissions wait on the owning
+queue before releasing resources. Use this during loading only. No general
+native resource or command graph support for images or pipelines is implied.
+
+Run `python tools/package_slang.py` from the workspace root to stage the
+compiler and notices under `target/slang`. The packaging compile checks the
+generated manifest and reviewed pair. The runtime embeds the sources and
+manifest, uses a caller-supplied trusted compiler root and separate per-user
+cache, and starts no process on a hit. It serializes misses on a core blocking
+worker, polls output sizes every 10 ms and reaps timed-out children after
+30 seconds. Each accepted file is at most 16 KiB. Temporary files can grow
+between polls. The single entry contains its full input key and both outputs.
+Atomic replacement is best effort. A concurrent process may duplicate cold
+work. No engine loading or driver cache policy is implemented here.
+
+Run the standalone harness with
+`cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture`.
+Select the Vulkan ICD with the loader environment when comparing devices.
 
 Discard invalid cache entries and compile once. On fresh failure return a
 typed error with variant, stage, entry point and source diagnostics. Route

@@ -1,5 +1,6 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
 use super::Error;
+pub(crate) mod compute;
 use ash::vk;
 use std::{
     collections::HashMap,
@@ -54,6 +55,7 @@ impl Drop for Runtime {
 pub struct Adapter {
     runtime: Arc<Runtime>,
     physical: vk::PhysicalDevice,
+    compression: (bool, bool),
     family: u32,
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -103,12 +105,17 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
         };
         let flags = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
         // Graphics and compute queues implicitly support transfer.
+        let compression = (
+            features.features.texture_compression_bc != 0,
+            features.features.texture_compression_astc_ldr != 0,
+        );
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
                 .position(|q| q.queue_count > 0 && q.queue_flags.contains(flags))
         {
             out.push(Adapter {
+                compression,
                 runtime: runtime.clone(),
                 physical,
                 family: n as u32,
@@ -148,7 +155,11 @@ impl Adapter {
             .queue_priorities(&[1.0])];
         let mut timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let enabled = vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(self.compression.0)
+            .texture_compression_astc_ldr(self.compression.1);
         let info = vk::DeviceCreateInfo::default()
+            .enabled_features(&enabled)
             .queue_create_infos(&queues)
             .push_next(&mut timeline);
         // SAFETY: negotiated family, queue count and timeline support. Chain lives through call.
@@ -279,6 +290,14 @@ fn memory_type(
     req: vk::MemoryRequirements,
     non_coherent: bool,
 ) -> Result<u32, Error> {
+    select_memory(memory, req, non_coherent, true)
+}
+fn select_memory(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    req: vk::MemoryRequirements,
+    non_coherent: bool,
+    host: bool,
+) -> Result<u32, Error> {
     use vk::MemoryPropertyFlags as Flags;
     let bits = req.memory_type_bits;
     // V1 enables no protected memory or deviceCoherentMemory feature.
@@ -292,7 +311,7 @@ fn memory_type(
     {
         let flags = t.property_flags;
         if bits & 1u32.checked_shl(i as u32).unwrap_or(0) == 0
-            || !flags.contains(Flags::HOST_VISIBLE)
+            || (host && !flags.contains(Flags::HOST_VISIBLE))
             || flags.intersects(excluded)
             || (non_coherent && flags.contains(Flags::HOST_COHERENT))
         {
@@ -434,11 +453,16 @@ impl Device {
     }
     /// Create a zeroed dedicated transfer buffer. IDs are never recycled.
     pub fn allocate(&mut self, size: u64) -> Result<u64, Error> {
-        self.allocate_with(size, false).map(|(id, _)| id)
+        self.allocate_with(size, false, false).map(|(id, _)| id)
     }
 
     #[allow(unsafe_code)]
-    fn allocate_with(&mut self, size: u64, non_coherent: bool) -> Result<(u64, u32), Error> {
+    fn allocate_with(
+        &mut self,
+        size: u64,
+        non_coherent: bool,
+        storage: bool,
+    ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
             if size == 0 || size > MAX_SIZE || d.buffers.len() >= limit as usize {
@@ -446,9 +470,11 @@ impl Device {
             }
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             let id = next_id(&NEXT)?;
-            let info = vk::BufferCreateInfo::default()
-                .size(size)
-                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+            let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            if storage {
+                usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
+            }
+            let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
             let raw = unsafe { d.raw.create_buffer(&info, None) }?;
             let mut b = Buffer {
@@ -856,7 +882,7 @@ mod tests {
         let mut missing = Error::Unavailable;
         for a in crate::Loader::load()?.try_adapters()? {
             let mut d = a.open()?;
-            let (src, index) = match d.allocate_with(64, true) {
+            let (src, index) = match d.allocate_with(64, true, false) {
                 Err(e @ Error::MemoryType { .. }) => {
                     assert!(d.buffers.is_empty());
                     assert_eq!(d.allocated, 0);
@@ -866,7 +892,7 @@ mod tests {
                 }
                 r => r?,
             };
-            let (dst, other) = d.allocate_with(64, true)?;
+            let (dst, other) = d.allocate_with(64, true, false)?;
             for i in [index, other] {
                 let ty = a
                     .memory

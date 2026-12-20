@@ -346,3 +346,6 @@ pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, Uplo
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub use pragma_core;
+
+#[cfg(feature = "native")]
+pub mod slang;

@@ -6,6 +6,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Prepare a checked Slang integer kernel from the packaged compiler or
+  persistent cache with the native feature. Validate bindings on Null and
+  verify dependent compute dispatches and padded texture copies on Vulkan.
+
 - Select a provider with `Instance::try_new`, inspect `Instance::provider` and
   diagnose enumeration with `Instance::try_adapters`. Keep wgpu by default,
   allow Null alone and enumerate Vulkan 1.2 timeline devices with native.

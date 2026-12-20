@@ -1,10 +1,13 @@
 //! Safe loader boundary. The platform library search environment and Vulkan
-//! installation must be trusted. Headless buffer transfers only.
+//! installation must be trusted. Headless transfers and checked compute.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::Arc;
+mod slang;
 mod transfer;
+pub use slang::load_integer;
+pub use transfer::compute::{IntegerKernel, Tile};
 pub use transfer::{Adapter, Device, Transfer};
 
 /// Native startup and transfer failures.
@@ -54,6 +57,9 @@ pub enum Error {
     /// Invalid transfer range, sequence or handle.
     #[error("invalid Vulkan transfer")]
     Invalid,
+    /// Texture compression or sampled transfer support is absent.
+    #[error("unsupported native texture format")]
+    UnsupportedTile,
     /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,

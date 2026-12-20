@@ -68,7 +68,18 @@ jobs:
       - name: lavapipe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
-      - name: Native headless transfers with synchronization validation
+      - name: Verify the packaged Slang distribution and compiler import closure
+        run: python tools/package_slang.py
+      - name: Validate Slang output with SPIRV-Tools v2026.5
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/spirv/external/spirv-headers
+          curl -fsSL https://github.com/KhronosGroup/SPIRV-Tools/archive/340b4c41f92610d914abbf3754ba2354856a580f.tar.gz | tar xz --strip-components=1 -C target/spirv
+          curl -fsSL https://github.com/KhronosGroup/SPIRV-Headers/archive/fb1379425b16e58dcbdda7be0f8604a7f5cdce78.tar.gz | tar xz --strip-components=1 -C target/spirv/external/spirv-headers
+          cmake -S target/spirv -B target/validator -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
+          cmake --build target/validator --target spirv-val --parallel 3
+          target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
+      - name: Native headless transfers and compute with synchronization validation
         if: runner.os == 'Linux'
         shell: bash
         env:
@@ -79,6 +90,12 @@ jobs:
           set -eo pipefail
           cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture 2>&1 | tee target/native.log
           cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee -a target/native.log
+          VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$VK_DRIVER_FILES"
+          export VK_DRIVER_FILES
+          cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture 2>&1 | tee target/slang.log
+          grep -i llvmpipe target/slang.log
+          cat target/slang.log >> target/native.log
           grep -Ei 'Insert.*layer.*VK_LAYER_KHRONOS_validation' target/native.log
           if grep -Ei 'Validation Error|SYNC-HAZARD|VUID-' target/native.log; then exit 1; fi
       - name: Reference headless transfers
