@@ -3,7 +3,7 @@
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
 **Target** — [2.0 architecture](architecture.md) with direct Vulkan through
 ash, Slang and Null. [Earlier milestones and reviews](#release-history)
-remain below. V0 adds a loader probe. Native devices and the remaining gates are planned.
+remain below. V1 adds headless buffer transfers. Native validation remains open.
 
 ## Native Vulkan roadmap
 
@@ -122,16 +122,77 @@ their own decision and evidence before a consumer depends on them.
 
 ## V1 — Headless transfer
 
-- [ ] Negotiate the Vulkan 1.2 profile and one queue. Through the public API,
-      upload a known pattern, copy and compare every byte with independent
-      Null and wgpu Vulkan runs. Include unwritten ranges and non-coherent
-      memory. Test allocation limits and partial initialization cleanup.
-- [ ] Implement transactional submission and timeline retirement. Reject a
+- [x] Negotiate Vulkan 1.2 and one queue. Through the public API, upload
+      a known pattern, copy and compare every byte with independent Null
+      and wgpu Vulkan runs. Include unwritten ranges, allocation limits
+      and partial initialization failures.
+- [ ] Repeat on non-coherent host-visible memory.
+- [x] Implement transactional submission and timeline retirement. Reject a
       late invalid command without partial writes or lost uploads. Exercise
       stale and foreign handles, bounded pool reuse, delayed destruction,
       failed submission and loss. Report unsupported operations explicitly.
-- [ ] Verify deterministic command order with one and multiple workers.
-      Capture validation output and identify the actual native provider.
+- [x] Verify deterministic command order with one and multiple workers.
+      Identify the actual native provider.
+- [ ] Capture clean Vulkan validation and synchronization validation output.
+
+### Local implementation review — 2026-12-21
+
+- Implementation and test range `464f9ee..f3be7a0` on `codex/rhi-v1`.
+  The following documentation commit records this review. No release,
+  dependency or consumer pin change. Decisions #36–37 cover the leaf and
+  its limits. The facade adds `RhiError::NativeUnsupported`. Descriptor
+  literals and the default provider remain unchanged. The unpublished leaf
+  replaces its uninhabited enumeration result with adapters and adds safe
+  device and transfer APIs. No shader, graphics or presentation support.
+- Windows x86_64, GeForce GTX 650 (10de:0fc6), Vulkan 1.2.175, NVIDIA
+  475.14 (0x76c38000). Native enabled timeline semaphores on one queue.
+  Normal native-only tree contained ash 0.38.0 and pragma_core 1.0.0,
+  with no wgpu or pollster. Ran the README headless test separately with
+  native and wgpu, each with Null. All three returned the exact 64-byte
+  oracle through async and blocking readback, including 8 leading and
+  24 trailing zero bytes around 32 staged bytes overriding a queue write.
+- Audio A6 exercised two simultaneous devices on the same adapter, foreign
+  handles and simulated loss with pending work. The sibling still wrote and
+  read correctly. Physical adapter loss was not induced. A7 recorded three
+  tasks into a shared graph with caller-owned pools, 12 iterations each
+  on one and eight workers. Commands and results matched. No audio code ran.
+- A late foreign handle and a native unsupported pass preserved pending
+  uploads and left earlier commands unapplied. Checked stale handles and
+  deferred destruction. Ran `cargo test -p pragma_rhi_vk --lib -- --include-ignored`
+  on hardware. Injected failures after pool creation, after memory binding
+  and immediately before queue submission. Retried the same index, checked
+  prior bytes, partial host overwrite, 32 submissions on three slots,
+  last-use retention, budget recovery and terminal loss. These are injected
+  failures, without a real driver OOM or reset.
+- Both available host-visible types were coherent. Whole-allocation
+  invalidate and flush ran on hardware. Host tests check the range and
+  overflow rules. Non-coherent hardware behavior is still unverified.
+  With the Khronos layer and synchronization validation requested,
+  both the native test loader and `vulkaninfo --summary` reported “Failed to find layer name
+  VK_LAYER_KHRONOS_validation to activate”. No local layer coverage.
+  Added a Linux lavapipe CI run with layer insertion and error checks and
+  a native-validation log artifact. Confirm synchronization validation
+  activation and review the log on a configured runner before acceptance.
+- Native Criterion smoke with `PRAGMA_RHI_BENCH_NATIVE=1`, test profile,
+  64 KiB copy plus timeline wait, 10 samples under concurrent build load,
+  114.58–120.94 µs interval (116.64 µs estimate). No release performance
+  claim. The conservative barriers and direct-write waits remain tradeoffs.
+- Null rhi_sim hashes matched across one and eight workers. WARP matched
+  six scenes. The local textured hash `3bd4194f04d5e1fe` differed from CI
+  `c444e5d6d946a6f1` exactly as recorded for V0. No baseline change.
+- Rust 1.99.0 fmt, all-target all-feature Clippy with warnings denied,
+  workspace all-feature tests (283 passed, three hardware tests run
+  separately), rustdoc with warnings denied and the four facade feature
+  combinations passed. Rust 1.88 passed all-target and doc tests with
+  targeted reruns for the leaf, all-provider headless tests and submission
+  bench. Semver against 464f9ee passed 229 checks, 31 skipped.
+- Cargo deny and the workspace audit against 464f9ee passed with existing
+  purity exceptions. A synthetic 25-site baseline with the same decision
+  failed as expected. All 26 new sites are in the leaf transfer module,
+  plus the two existing loader sites. No facade, Null, editor or test
+  allocator sites. Nightly Miri passed three host tests. FFI was exercised
+  separately on hardware. Linux, cloud CI, fuzz and the comparative bench
+  gate were not run locally. No open API decision for V1.
 
 ## V2 — Slang, shader caching and compute
 
