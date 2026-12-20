@@ -67,6 +67,15 @@ Textures, compute, graphics and presentation are unavailable on this path.
 Run the public transfer test on a Vulkan host with
 `cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.
 Repeat with `--features wgpu` for the reference run.
+
+To test non-coherent memory specifically, run
+`cargo test -p pragma_rhi_vk --lib non_coherent_hardware -- --ignored --nocapture`.
+Set `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` for that process to require at least
+one successful hardware round trip. Without the variable the probe prints
+`SKIP` for incompatible adapters and can exit successfully without coverage.
+Only `VERIFIED` after two allocation reports with `HOST_COHERENT=false` counts.
+The reports include adapter, driver, actual type index, heap, flags and atom
+size. This test-only selection never changes application allocation policy.
 With both features, `Instance::new` keeps using wgpu for hardware.
 
 ## Building

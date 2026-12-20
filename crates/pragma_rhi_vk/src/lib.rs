@@ -38,6 +38,19 @@ pub enum Error {
     /// Host or device budget exhausted.
     #[error("Vulkan allocation failed for {0} bytes")]
     Memory(u64),
+    /// No eligible host-visible type for the buffer's memoryTypeBits.
+    #[error(
+        "no compatible host-visible type (bits {bits:#010x}, require non-coherent: {non_coherent})"
+    )]
+    MemoryType {
+        /// Mask reported by the driver for this buffer.
+        bits: u32,
+        /// Whether coherent types were excluded.
+        non_coherent: bool,
+    },
+    /// A host write failed to publish. The device epoch is closed.
+    #[error("Vulkan memory flush failed ({0}), device epoch closed")]
+    Flush(i32),
     /// Invalid transfer range, sequence or handle.
     #[error("invalid Vulkan transfer")]
     Invalid,

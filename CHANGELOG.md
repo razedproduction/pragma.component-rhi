@@ -12,6 +12,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 - Transfer buffers on independent headless native devices with queue writes,
   staged uploads, copy, clear, readback and timeline retirement. Unsupported
   native operations return `RhiError::NativeUnsupported` at backend dispatch.
+- Add a strict non-coherent Vulkan memory probe. Reject incompatible memory
+  types and report device loss if flushing a live buffer write fails.
 
 - Specify planned headless GPU compute, shared buffers and asynchronous
   readback for Physis and other components.

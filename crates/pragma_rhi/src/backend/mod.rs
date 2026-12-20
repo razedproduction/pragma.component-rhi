@@ -788,7 +788,7 @@ impl DeviceBackend {
 pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     use pragma_rhi_vk::Error;
     match e {
-        Error::Lost => RhiError::DeviceLost,
+        Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
         Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
         other => RhiError::backend(other.to_string()),
     }

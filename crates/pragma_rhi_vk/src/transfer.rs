@@ -274,10 +274,68 @@ impl Drop for Device {
         }
     }
 }
+fn memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    req: vk::MemoryRequirements,
+    non_coherent: bool,
+) -> Result<u32, Error> {
+    use vk::MemoryPropertyFlags as Flags;
+    let bits = req.memory_type_bits;
+    // V1 enables no protected memory or deviceCoherentMemory feature.
+    let excluded = Flags::PROTECTED | Flags::LAZILY_ALLOCATED | Flags::DEVICE_COHERENT_AMD;
+    let mut error = Error::MemoryType { bits, non_coherent };
+    for (i, t) in memory
+        .memory_types
+        .iter()
+        .take(memory.memory_type_count as usize)
+        .enumerate()
+    {
+        let flags = t.property_flags;
+        if bits & 1u32.checked_shl(i as u32).unwrap_or(0) == 0
+            || !flags.contains(Flags::HOST_VISIBLE)
+            || flags.intersects(excluded)
+            || (non_coherent && flags.contains(Flags::HOST_COHERENT))
+        {
+            continue;
+        }
+        if t.heap_index < memory.memory_heap_count
+            && memory
+                .memory_heaps
+                .get(t.heap_index as usize)
+                .is_some_and(|h| h.size >= req.size)
+        {
+            return Ok(i as u32);
+        }
+        // Capacity failure is not a hardware coverage skip.
+        error = Error::Memory(req.size);
+    }
+    Err(error)
+}
+
+#[derive(Clone, Copy)]
 enum Mapping {
     Initialize,
     Read,
     Write,
+}
+
+// Caller has waited for the last GPU use. Invalidate before a partial write
+// to preserve neighboring bytes in the same atom. Never publish a read.
+fn synchronize<T>(
+    mapped: &mut T,
+    mode: Mapping,
+    invalidate: impl FnOnce(&mut T) -> Result<(), Error>,
+    access: impl FnOnce(&mut T),
+    flush: impl FnOnce(&mut T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if !matches!(mode, Mapping::Initialize) {
+        invalidate(mapped)?;
+    }
+    access(mapped);
+    if !matches!(mode, Mapping::Read) {
+        flush(mapped)?;
+    }
+    Ok(())
 }
 
 impl Buffer {
@@ -315,32 +373,43 @@ impl Buffer {
         let ranges = [self.mapped_range()];
         // SAFETY: dedicated host-visible allocation. Caller holds exclusive device
         // access after its last GPU use. No other mapping or outstanding CPU slice.
-        let p =
+        let mut p =
             unsafe { d.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
-        // SAFETY: entire mapped allocation, aligned start and allocation end. Invalidate
-        // before partial writes too, preserving adjacent bytes in the same atom.
-        let result = unsafe { d.invalidate_mapped_memory_ranges(&ranges) }.and_then(|()| {
-            // SAFETY: checked range in a <=256 MiB logical buffer. The only first
-            // access is zero initialization (performed before constructing a slice).
-            unsafe {
-                if matches!(mode, Mapping::Initialize) {
-                    p.write_bytes(0, self.size as usize)
+        let result = synchronize(
+            &mut p,
+            mode,
+            |_| {
+                // SAFETY: entire mapped allocation, aligned start and allocation end.
+                unsafe { d.invalidate_mapped_memory_ranges(&ranges) }.map_err(Error::from)
+            },
+            |ptr| {
+                // SAFETY: checked range in a <=256 MiB logical buffer. The only first
+                // access is zero initialization (performed before constructing a slice).
+                unsafe {
+                    if matches!(mode, Mapping::Initialize) {
+                        (*ptr).cast::<u8>().write_bytes(0, self.size as usize)
+                    }
+                    op(std::slice::from_raw_parts_mut(
+                        (*ptr).cast::<u8>().add(offset as usize),
+                        size as usize,
+                    ));
                 }
-                op(std::slice::from_raw_parts_mut(
-                    p.cast::<u8>().add(offset as usize),
-                    size as usize,
-                ));
-            }
-            if !matches!(mode, Mapping::Read) {
+            },
+            |_| {
+                #[cfg(test)]
+                if matches!(mode, Mapping::Write) && fault(Fault::Flush).is_err() {
+                    return Err(Error::Flush(-1));
+                }
                 // SAFETY: CPU borrow ended, flush full mapping before unmapping and queue access.
-                unsafe { d.flush_mapped_memory_ranges(&ranges) }
-            } else {
-                Ok(())
-            }
-        });
+                unsafe { d.flush_mapped_memory_ranges(&ranges) }.map_err(|e| match mode {
+                    Mapping::Write => Error::Flush(e.as_raw()),
+                    _ => Error::from(e),
+                })
+            },
+        );
         // SAFETY: successful map paired on both success and driver error, no escaped slices.
         unsafe { d.unmap_memory(self.memory) };
-        result.map_err(Into::into)
+        result
     }
 }
 
@@ -358,14 +427,18 @@ impl Device {
             return Err(Error::Lost);
         }
         let r = f(self);
-        if matches!(r, Err(Error::Lost)) {
+        if matches!(r, Err(Error::Lost | Error::Flush(_))) {
             self.lost = true
         }
         r
     }
     /// Create a zeroed dedicated transfer buffer. IDs are never recycled.
-    #[allow(unsafe_code)]
     pub fn allocate(&mut self, size: u64) -> Result<u64, Error> {
+        self.allocate_with(size, false).map(|(id, _)| id)
+    }
+
+    #[allow(unsafe_code)]
+    fn allocate_with(&mut self, size: u64, non_coherent: bool) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
             if size == 0 || size > MAX_SIZE || d.buffers.len() >= limit as usize {
@@ -389,22 +462,7 @@ impl Device {
             let init = (|| {
                 // SAFETY: newly created unbound buffer from this device.
                 let req = unsafe { d.raw.get_buffer_memory_requirements(raw) };
-                let memory = &d.adapter.memory;
-                let (n, _) = memory
-                    .memory_types
-                    .iter()
-                    .take(memory.memory_type_count as usize)
-                    .enumerate()
-                    .find(|(i, t)| {
-                        req.memory_type_bits & (1u32.checked_shl(*i as u32).unwrap_or(0)) != 0
-                            && t.property_flags
-                                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-                            && memory
-                                .memory_heaps
-                                .get(t.heap_index as usize)
-                                .is_some_and(|h| h.size >= req.size)
-                    })
-                    .ok_or(Error::Memory(size))?;
+                let n = memory_type(&d.adapter.memory, req, non_coherent)?;
                 let total = d
                     .allocated
                     .checked_add(req.size)
@@ -412,7 +470,7 @@ impl Device {
                     .ok_or(Error::Memory(size))?;
                 let alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(n as u32);
+                    .memory_type_index(n);
                 // SAFETY: checked compatible memory type, allocation size, count and heap.
                 b.memory = unsafe { d.raw.allocate_memory(&alloc, None) }?;
                 b.bytes = req.size;
@@ -422,15 +480,18 @@ impl Device {
                 fault(Fault::Bound)?;
                 b.access(&d.raw, 0, size, Mapping::Initialize, |_| {})?;
                 d.allocated = total;
-                Ok::<_, Error>(())
+                Ok::<_, Error>(alloc.memory_type_index)
             })();
-            if let Err(e) = init {
-                b.destroy(&d.raw);
-                return Err(e);
+            match init {
+                Err(e) => {
+                    b.destroy(&d.raw);
+                    Err(e)
+                }
+                Ok(index) => {
+                    d.buffers.insert(id, b);
+                    Ok((id, index))
+                }
             }
-
-            d.buffers.insert(id, b);
-            Ok(id)
         })
     }
     fn get(&self, id: u64) -> Result<&Buffer, Error> {
@@ -658,6 +719,7 @@ impl Device {
 enum Fault {
     Pool,
     Bound,
+    Flush,
     Submit,
 }
 #[cfg(test)]
@@ -674,6 +736,170 @@ fn fault(site: Fault) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_selection() -> Result<(), Error> {
+        use vk::MemoryPropertyFlags as F;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 4,
+            memory_heap_count: 1,
+            ..Default::default()
+        };
+        props.memory_heaps.first_mut().ok_or(Error::Invalid)?.size = 64;
+        for (t, flags) in props.memory_types.iter_mut().zip([
+            F::HOST_COHERENT,
+            F::DEVICE_COHERENT_AMD,
+            F::empty(),
+            F::empty(),
+        ]) {
+            t.property_flags = flags | F::HOST_VISIBLE;
+        }
+        let mut req = vk::MemoryRequirements {
+            size: 64,
+            memory_type_bits: 0b1011,
+            ..Default::default()
+        };
+        assert_eq!(memory_type(&props, req, false)?, 0);
+        assert_eq!(memory_type(&props, req, true)?, 3);
+        req.memory_type_bits = 0b0011;
+        assert!(matches!(
+            memory_type(&props, req, true),
+            Err(Error::MemoryType { .. })
+        ));
+        req.memory_type_bits = 0b0100;
+        req.size = 65;
+        assert!(matches!(
+            memory_type(&props, req, true),
+            Err(Error::Memory(65))
+        ));
+        Ok(())
+    }
+
+    struct Atom {
+        cpu: [u8; 8],
+        gpu: [u8; 8],
+        trace: Vec<&'static str>,
+    }
+    impl Atom {
+        fn invalidate(&mut self) -> Result<(), Error> {
+            self.trace.push("invalidate");
+            self.cpu = self.gpu;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            self.trace.push("flush");
+            self.gpu = self.cpu;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn visibility_across_partial_writes() -> Result<(), Error> {
+        let mut atom = Atom {
+            cpu: [1; 8],
+            gpu: [2; 8],
+            trace: Vec::new(),
+        };
+        synchronize(
+            &mut atom,
+            Mapping::Initialize,
+            Atom::invalidate,
+            |a| a.cpu.fill(0),
+            Atom::flush,
+        )?;
+        assert_eq!(atom.gpu, [0; 8]);
+        assert_eq!(atom.trace, ["flush"]);
+        atom.trace.clear();
+        // GPU has replaced the entire atom since the last CPU mapping.
+        atom.gpu = [1, 2, 3, 4, 5, 6, 7, 8];
+        synchronize(
+            &mut atom,
+            Mapping::Write,
+            Atom::invalidate,
+            |a| {
+                a.trace.push("write");
+                if let Some(part) = a.cpu.get_mut(3..5) {
+                    part.fill(9)
+                }
+            },
+            Atom::flush,
+        )?;
+        assert_eq!(atom.gpu, [1, 2, 3, 9, 9, 6, 7, 8]);
+        assert_eq!(atom.trace, ["invalidate", "write", "flush"]);
+        atom.trace.clear();
+        atom.gpu.fill(42);
+        synchronize(
+            &mut atom,
+            Mapping::Read,
+            Atom::invalidate,
+            |a| assert_eq!(a.cpu, [42; 8]),
+            Atom::flush,
+        )?;
+        assert_eq!(atom.trace, ["invalidate"]);
+        let failed = synchronize(
+            &mut atom,
+            Mapping::Write,
+            |_| Err(Error::Lost),
+            |a| a.cpu.fill(3),
+            Atom::flush,
+        );
+        assert!(matches!(failed, Err(Error::Lost)));
+        assert_eq!(atom.cpu, [42; 8]);
+        assert_eq!(atom.trace, ["invalidate"]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan 1.2, reports SKIP when no eligible non-coherent type exists"]
+    fn non_coherent_hardware() -> Result<(), Error> {
+        use vk::MemoryPropertyFlags as F;
+        let mut exercised = false;
+        let mut missing = Error::Unavailable;
+        for a in crate::Loader::load()?.try_adapters()? {
+            let mut d = a.open()?;
+            let (src, index) = match d.allocate_with(64, true) {
+                Err(e @ Error::MemoryType { .. }) => {
+                    assert!(d.buffers.is_empty());
+                    assert_eq!(d.allocated, 0);
+                    eprintln!("SKIP {a:?}: {e}");
+                    missing = e;
+                    continue;
+                }
+                r => r?,
+            };
+            let (dst, other) = d.allocate_with(64, true)?;
+            for i in [index, other] {
+                let ty = a
+                    .memory
+                    .memory_types
+                    .get(i as usize)
+                    .ok_or(Error::Invalid)?;
+                assert!(ty.property_flags.contains(F::HOST_VISIBLE));
+                assert!(!ty.property_flags.contains(F::HOST_COHERENT));
+                eprintln!(
+                    "{a:?}: allocated type={i} heap={} flags={:#x} HOST_VISIBLE=true HOST_COHERENT=false atom={}",
+                    ty.heap_index,
+                    ty.property_flags.as_raw(),
+                    a.props.limits.non_coherent_atom_size
+                );
+            }
+            d.write(src, 0, &[7; 64])?;
+            d.submit(&[Transfer::Copy(src, 0, dst, 0, 64)], 1)?;
+            // No intervening host read. Neighbors must survive the full-atom flush.
+            d.write(dst, 3, &[9; 2])?;
+            d.submit(&[Transfer::Copy(dst, 0, src, 0, 64)], 2)?;
+            assert_eq!(
+                d.read(src, 0, 64)?,
+                [&[7; 3][..], &[9; 2], &[7; 59]].concat()
+            );
+            eprintln!("VERIFIED non-coherent GPU round trip on {a:?}");
+            exercised = true;
+        }
+        if !exercised && std::env::var_os("PRAGMA_RHI_REQUIRE_NON_COHERENT").is_some() {
+            return Err(missing);
+        }
+        Ok(())
+    }
+
     #[test]
     fn allocation_ids_never_wrap() {
         let ids = AtomicU64::new(u64::MAX - 1);
@@ -754,6 +980,13 @@ mod tests {
         ));
         assert!(matches!(d.poll(None), Err(Error::Lost)));
         assert!(!other.is_lost());
+        let buffer = other.allocate(16)?;
+        FAILURE.set(Some(Fault::Flush));
+        assert!(matches!(
+            other.write(buffer, 0, &[1; 4]),
+            Err(Error::Flush(-1))
+        ));
+        assert!(matches!(other.allocate(16), Err(Error::Lost)));
         Ok(())
     }
 }
