@@ -3,7 +3,7 @@
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
 **Target** — [2.0 architecture](architecture.md) with direct Vulkan through
 ash, Slang and Null. [Earlier milestones and reviews](#release-history)
-remain below. V1 adds headless buffer transfers. Native validation remains open.
+remain below. V1 adds headless buffer transfers. Non-coherent hardware coverage remains open.
 
 ## Native Vulkan roadmap
 
@@ -133,7 +133,7 @@ their own decision and evidence before a consumer depends on them.
       failed submission and loss. Report unsupported operations explicitly.
 - [x] Verify deterministic command order with one and multiple workers.
       Identify the actual native provider.
-- [ ] Capture clean Vulkan validation and synchronization validation output.
+- [x] Capture clean Vulkan validation and synchronization validation output.
 
 ### Local implementation review — 2026-12-21
 
@@ -167,12 +167,9 @@ their own decision and evidence before a consumer depends on them.
 - Both available host-visible types were coherent. Whole-allocation
   invalidate and flush ran on hardware. Host tests check the range and
   overflow rules. Non-coherent hardware behavior is still unverified.
-  With the Khronos layer and synchronization validation requested,
-  both the native test loader and `vulkaninfo --summary` reported “Failed to find layer name
-  VK_LAYER_KHRONOS_validation to activate”. No local layer coverage.
-  Added a Linux lavapipe CI run with layer insertion and error checks and
-  a native-validation log artifact. Confirm synchronization validation
-  activation and review the log on a configured runner before acceptance.
+  The system loader could not find the Khronos layer. The follow-up below
+  used a separate local loader. The Linux lavapipe CI job requests validation
+  and uploads a native-validation log artifact.
 - Native Criterion smoke with `PRAGMA_RHI_BENCH_NATIVE=1`, test profile,
   64 KiB copy plus timeline wait, 10 samples under concurrent build load,
   114.58–120.94 µs interval (116.64 µs estimate). No release performance
@@ -193,6 +190,43 @@ their own decision and evidence before a consumer depends on them.
   allocator sites. Nightly Miri passed three host tests. FFI was exercised
   separately on hardware. Linux, cloud CI, fuzz and the comparative bench
   gate were not run locally. No open API decision for V1.
+
+### V1 memory and validation follow-up — 2026-12-21
+
+- Range `2bdd5bd..1f1c68c` on `codex/rhi-v1`, followed by this record.
+  Decision #38 adds leaf errors `MemoryType` and `Flush`. The facade
+  reports an unsuccessful live write flush as `DeviceLost`. No new facade
+  API, dependency, system installation or change to the 26+2 FFI budget.
+- The allocator checks the driver mask, memory properties and heap capacity.
+  The probe uses the production allocator with a stricter filter and logs
+  the exact indices passed to successful allocations. Require two reports
+  and a verified GPU copy, unaligned two-byte CPU overwrite and GPU copy
+  back on the same adapter. See README for the strict invocation.
+- GTX 650 returned `memoryTypeBits=0x00000681` for the test buffer.
+  The probe explicitly reported SKIP. With
+  `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` it exited 101 with `MemoryType`.
+  No compatible non-coherent hardware was exercised. A host model with
+  separate CPU and GPU bytes uses the production synchronization sequence
+  to test initialization, invalidate before partial overwrite, preservation
+  of neighbors, flush after write, read without flush and failed invalidate.
+  Injected a flush failure during a real mapped write and confirmed the
+  device refused subsequent allocation.
+- Rebuilt both test executables with `cargo test --no-run` on 1f1c68c.
+  Ran beside the coordinator-provided MSYS2 UCRT64 loader and Khronos
+  validation layer 1.4.370.0 in ignored `target/vvl`. Set VK_LAYER_PATH
+  and VK_LAYER_SETTINGS_PATH to that directory, VK_INSTANCE_LAYERS to
+  VK_LAYER_KHRONOS_validation and VK_LAYER_VALIDATE_SYNC to 1. Used
+  info/warn/error logging and `--include-ignored --nocapture`.
+  `leaf-v1-final.log` reported seven tests passing including the explicit
+  coverage skip. `headless-v1-final.log` reported two passing (Null and
+  Native without wgpu). Both logs show CURRENT-VALIDATION-ENABLED,
+  Core Checks and Synchronization on GTX 650. No validation warnings,
+  errors, VUIDs or synchronization hazards. Logs and DLLs remain local.
+- Passed fmt, all-feature workspace tests, all-target all-feature Clippy
+  with warnings denied, native-only public transfers, Rust 1.88 leaf
+  tests, leaf rustdoc with warnings denied, five host tests under Miri
+  and the workspace audit against 2bdd5bd. Hardware verification on a
+  non-coherent memory type remains the only open V1 acceptance item.
 
 ## V2 — Slang, shader caching and compute
 
