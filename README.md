@@ -66,9 +66,12 @@ Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
 It also supports the checked Slang integer tile and a bounded headless
 [scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile).
 General texture, shader, graphics and presentation APIs remain unavailable.
-Run the standalone scan oracle on a Vulkan host with
+Stage the verified Slang distribution with `python tools/package_slang.py`
+before running the standalone scan oracle on a Vulkan host with
 `cargo test -p pragma_rhi --no-default-features --features native --test scan -- --include-ignored --nocapture`.
-The two reviewed variants are embedded. No compiler is needed for this test.
+Call `Device::prepare_scan` during loading for each selected variant. Cache
+hits and Null need no compiler. The hardware test exercises cold compilation,
+a restart without the compiler and recovery from a damaged cache entry.
 
 Run the public transfer test on a Vulkan host with
 `cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.

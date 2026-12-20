@@ -6,7 +6,7 @@
 use std::sync::Arc;
 mod slang;
 mod transfer;
-pub use slang::load_integer;
+pub use slang::{ScanKernel, load_integer, load_scan};
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::scan;
 pub use transfer::{Adapter, Device, Transfer};
@@ -58,6 +58,9 @@ pub enum Error {
     /// A host write failed to publish. The device epoch is closed.
     #[error("Vulkan memory flush failed ({0}), device epoch closed")]
     Flush(i32),
+    /// Prepare the requested scan variant before submitting.
+    #[error("scan variant is not prepared")]
+    ScanUnprepared,
     /// Invalid transfer range, sequence or handle.
     #[error("invalid Vulkan transfer")]
     Invalid,

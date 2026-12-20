@@ -8,7 +8,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 - Add a native headless scan and stable compaction profile for up to 256
   words with optional subgroup counting and timestamps. Poll or cancel
-  individual submissions in a bounded two-slot ring. Null validates only.
+  individual submissions in a bounded two-slot ring. Prepare selected
+  variants before simulation through the Slang cache. Submission returns
+  Unprepared for missing profiles. Null validates without the compiler.
 
 - Prepare a checked Slang integer kernel from the packaged compiler or
   persistent cache with the native feature. Validate bindings on Null and

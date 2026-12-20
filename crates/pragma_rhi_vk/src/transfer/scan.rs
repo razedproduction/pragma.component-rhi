@@ -72,19 +72,43 @@ pub struct Output {
 #[derive(Default)]
 pub(super) struct Slot {
     buffer: Option<Buffer>,
+    profiles: [Profile; 2],
+    pending: Option<(Ticket, Request)>,
+    canceled: bool,
+}
+impl Slot {
+    pub(super) fn destroy(&mut self, r: &ash::Device) {
+        for p in &mut self.profiles {
+            p.destroy(r)
+        }
+        if let Some(b) = self.buffer.take() {
+            b.destroy(r)
+        }
+    }
+    fn profile(&self, subgroup: bool) -> &Profile {
+        let [portable, wave] = &self.profiles;
+        if subgroup { wave } else { portable }
+    }
+    fn ready(&self, r: &ash::Device) -> Result<bool, Error> {
+        let (_, req) = self.pending.ok_or(Error::Invalid)?;
+        self.profile(req.subgroup).ready(r)
+    }
+}
+#[derive(Default)]
+struct Profile {
     h: Handles,
     compact: vk::Pipeline,
     set: vk::DescriptorSet,
     query: vk::QueryPool,
     fence: vk::Fence,
     cmd: vk::CommandBuffer,
-    variant: Option<(bool, bool)>,
-    pending: Option<(Ticket, Request)>,
-    canceled: bool,
 }
-impl Slot {
+impl Profile {
+    fn prepared(&self, timed: bool) -> bool {
+        self.set != vk::DescriptorSet::null() && (!timed || self.query != vk::QueryPool::null())
+    }
     #[allow(unsafe_code)]
-    pub(super) fn destroy(&mut self, r: &ash::Device) {
+    fn destroy(&mut self, r: &ash::Device) {
         let old = std::mem::take(self);
         // SAFETY: never submitted, fence signaled, or device drained/lost.
         // All handles belong to r. Partial construction leaves null handles.
@@ -94,9 +118,6 @@ impl Slot {
             r.destroy_pipeline(old.compact, None);
         }
         old.h.destroy(r);
-        if let Some(b) = old.buffer {
-            b.destroy(r)
-        }
     }
     #[allow(unsafe_code)]
     fn ready(&self, r: &ash::Device) -> Result<bool, Error> {
@@ -111,28 +132,37 @@ impl Slot {
         unsafe { Ok(r.get_fence_status(self.fence)?) }
     }
     #[allow(unsafe_code)]
-    fn init(&mut self, r: &ash::Device, family: u32, req: Request) -> Result<(), Error> {
-        let b = self.buffer.as_ref().ok_or(Error::Invalid)?.raw;
+    fn init(
+        &mut self,
+        r: &ash::Device,
+        family: u32,
+        b: vk::Buffer,
+        k: &crate::ScanKernel,
+        timed: bool,
+        builds: &mut u32,
+    ) -> Result<(), Error> {
         let h = &mut self.h;
-        let code: &[u8] = if req.subgroup {
-            include_bytes!("../../shaders/scan1.spv")
-        } else {
-            include_bytes!("../../shaders/scan0.spv")
-        };
         let ty = vk::DescriptorType::STORAGE_BUFFER;
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let words: Vec<_> = code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
-        // SAFETY: fixed reviewed module, only set 0 binding 0. Descriptor
-        // covers exactly 776 aligned words in the live dedicated storage buffer.
+        // SAFETY: checked words for this profile, set 0 binding 0 spans
+        // 776 aligned words in the slot's private live allocation. The slot
+        // is idle, each profile owns its handles and the device pins both.
         let set = unsafe {
-            h.shader =
-                r.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            if timed && self.query == vk::QueryPool::null() {
+                self.query = r.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )?;
+            }
+            if self.set != vk::DescriptorSet::null() {
+                return Ok(());
+            }
+            h.shader = r.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(k.words()),
+                None,
+            )?;
             h.set = r.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
                     vk::DescriptorSetLayoutBinding::default()
@@ -166,6 +196,7 @@ impl Slot {
                             .name(c"main")
                             .specialization_info(&spec),
                     );
+                *builds = builds.saturating_add(1);
                 let pipelines = r
                     .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
                     .map_err(|(partial, e)| {
@@ -175,6 +206,8 @@ impl Slot {
                         Error::from(e)
                     })?;
                 *target = *pipelines.first().ok_or(Error::Invalid)?;
+                #[cfg(test)]
+                super::fault(super::Fault::ScanPipeline)?;
             }
             h.pool = r.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
@@ -189,14 +222,6 @@ impl Slot {
                 .first()
                 .ok_or(Error::Invalid)?;
             self.fence = r.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            if req.timestamps {
-                self.query = r.create_query_pool(
-                    &vk::QueryPoolCreateInfo::default()
-                        .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(2),
-                    None,
-                )?;
-            }
             h.descriptors = r.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1)
@@ -223,13 +248,20 @@ impl Slot {
         Ok(())
     }
     #[allow(unsafe_code)]
-    fn submit(&mut self, r: &ash::Device, queue: vk::Queue, groups: u32) -> Result<(), Error> {
+    fn submit(
+        &self,
+        r: &ash::Device,
+        queue: vk::Queue,
+        groups: u32,
+        b: vk::Buffer,
+        timed: bool,
+    ) -> Result<(), Error> {
         use vk::{AccessFlags as A, PipelineStageFlags as S};
-        let b = self.buffer.as_ref().ok_or(Error::Invalid)?.raw;
+
         let cmd = self.cmd;
         let h = &self.h;
         let point = vk::PipelineBindPoint::COMPUTE;
-        let timed = self.query != vk::QueryPool::null();
+
         // SAFETY: private pool and fence are idle. Both reviewed phases share
         // one bounded binding. Copy the three generated words outside it before
         // indirect use. Slot ownership lasts through the fence or device teardown.
@@ -298,6 +330,7 @@ impl Slot {
     fn output(
         &self,
         r: &ash::Device,
+        buffer: &Buffer,
         request: Request,
         bits: u32,
         period: f32,
@@ -315,14 +348,11 @@ impl Slot {
             None
         };
         let mut words = [0; WORDS];
-        self.buffer
-            .as_ref()
-            .ok_or(Error::Invalid)?
-            .access(r, 0, SIZE, Mapping::Read, |src| {
-                for (word, bytes) in words.iter_mut().zip(src.as_chunks::<4>().0) {
-                    *word = u32::from_le_bytes(*bytes);
-                }
-            })?;
+        buffer.access(r, 0, SIZE, Mapping::Read, |src| {
+            for (word, bytes) in words.iter_mut().zip(src.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*bytes);
+            }
+        })?;
         let (_, tail) = words.split_at(1);
         let [count, min, max, any, _, _, _, rest @ ..] = tail else {
             return Err(Error::Invalid);
@@ -383,10 +413,76 @@ impl Device {
             timestamps: self.adapter.bits > 0 && l.timestamp_compute_and_graphics != 0,
         }
     }
+    /// Number of scan pipeline creation attempts in this epoch.
+    pub fn scan_pipeline_builds(&self) -> u32 {
+        self.scan_builds
+    }
+    fn retire_canceled_scans(&mut self) -> Result<(), Error> {
+        for s in &mut self.scans {
+            if s.canceled && s.ready(&self.raw)? {
+                s.pending = None;
+                s.canceled = false;
+            }
+        }
+        Ok(())
+    }
+    /// Prepare both slots during loading. Existing variants remain usable
+    /// after a failed addition. A timed variant also accepts untimed work.
+    pub fn prepare_scan(&mut self, k: &crate::ScanKernel, timestamps: bool) -> Result<(), Error> {
+        self.run(|d| {
+            let req = Request {
+                subgroup: k.subgroup(),
+                timestamps,
+                ..Default::default()
+            };
+            req.validate(d.scan_capabilities(), 0)?;
+            d.retire_canceled_scans()?;
+            if d.scans.iter().any(|s| s.pending.is_some()) {
+                return Err(Error::Invalid);
+            }
+            for i in 0..d.scans.len() {
+                if d.scans.get(i).ok_or(Error::Invalid)?.buffer.is_none() {
+                    let (id, _) = d.allocate_with(TOTAL, false, true)?;
+                    let b = d.buffers.remove(&id).ok_or(Error::Invalid)?;
+                    d.scans.get_mut(i).ok_or(Error::Invalid)?.buffer = Some(b);
+                }
+                let slot = d.scans.get_mut(i).ok_or(Error::Invalid)?;
+                let b = slot.buffer.as_ref().ok_or(Error::Invalid)?.raw;
+                let profile = slot
+                    .profiles
+                    .get_mut(usize::from(k.subgroup()))
+                    .ok_or(Error::Invalid)?;
+                if profile.prepared(timestamps) {
+                    continue;
+                }
+                if let Err(e) = profile.init(
+                    &d.raw,
+                    d.adapter.family,
+                    b,
+                    k,
+                    timestamps,
+                    &mut d.scan_builds,
+                ) {
+                    if !profile.prepared(false) {
+                        profile.destroy(&d.raw)
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })
+    }
     /// Submit without waiting. None means both slots are occupied.
     pub fn submit_scan(&mut self, req: Request, input: &[u32]) -> Result<Option<Ticket>, Error> {
         self.run(|d| {
             req.validate(d.scan_capabilities(), input.len())?;
+            if !d
+                .scans
+                .iter()
+                .all(|s| s.profile(req.subgroup).prepared(req.timestamps))
+            {
+                return Err(Error::ScanUnprepared);
+            }
             let l = d.adapter.props.limits;
             let groups = dispatch(
                 input.len(),
@@ -397,56 +493,33 @@ impl Device {
                 SIZE,
                 TOTAL,
             )?;
-            for s in &mut d.scans {
-                if s.canceled && s.ready(&d.raw)? {
-                    s.pending = None;
-                    s.canceled = false;
-                }
-            }
+            d.retire_canceled_scans()?;
             let Some(index) = d.scans.iter().position(|s| s.pending.is_none()) else {
                 return Ok(None);
             };
             let ticket = Ticket(next_id(&NEXT)?);
             let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
-            let variant = (req.subgroup, req.timestamps);
-            if slot.variant != Some(variant) {
-                if let Some(b) = &slot.buffer {
-                    d.allocated = d.allocated.saturating_sub(b.bytes);
-                }
-                slot.destroy(&d.raw);
-                let (id, _) = d.allocate_with(TOTAL, false, true)?;
-                let b = d.buffers.remove(&id).ok_or(Error::Invalid)?;
-                let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
-                let bytes = b.bytes;
-                slot.buffer = Some(b);
-                if let Err(e) = slot.init(&d.raw, d.adapter.family, req) {
-                    slot.destroy(&d.raw);
-                    d.allocated = d.allocated.saturating_sub(bytes);
-                    return Err(e);
-                }
-                slot.variant = Some(variant);
-            }
-            let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
+            let buffer = slot.buffer.as_ref().ok_or(Error::Invalid)?;
             let n = input.len() as u32;
-            slot.buffer.as_ref().ok_or(Error::Invalid)?.access(
-                &d.raw,
-                0,
-                SIZE,
-                Mapping::Write,
-                |dst| {
-                    dst.fill(0);
-                    for (word, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(
-                        [n, 0, u32::MAX, 0, 0, 0, 0, 0]
-                            .into_iter()
-                            .chain(input.iter().copied()),
-                    ) {
-                        *word = value.to_le_bytes();
-                    }
-                },
-            )?;
+            buffer.access(&d.raw, 0, SIZE, Mapping::Write, |dst| {
+                dst.fill(0);
+                for (word, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(
+                    [n, 0, u32::MAX, 0, 0, 0, 0, 0]
+                        .into_iter()
+                        .chain(input.iter().copied()),
+                ) {
+                    *word = value.to_le_bytes();
+                }
+            })?;
             #[cfg(test)]
             super::fault(super::Fault::Submit)?;
-            slot.submit(&d.raw, d.queue, groups)?;
+            slot.profile(req.subgroup).submit(
+                &d.raw,
+                d.queue,
+                groups,
+                buffer.raw,
+                req.timestamps,
+            )?;
             slot.pending = Some((ticket, req));
             Ok(Some(ticket))
         })
@@ -476,8 +549,9 @@ impl Device {
                 return Ok(None);
             }
             let (_, req) = slot.pending.ok_or(Error::Invalid)?;
-            let output = slot.output(
+            let output = slot.profile(req.subgroup).output(
                 &d.raw,
+                slot.buffer.as_ref().ok_or(Error::Invalid)?,
                 req,
                 d.adapter.bits,
                 d.adapter.props.limits.timestamp_period,
@@ -541,6 +615,24 @@ mod tests {
             .ok_or(Error::Unavailable)?
             .open()?;
         let req = Request::default();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let (k, _) = crate::load_scan(&root.join("slang"), &root.join("leaf-scan-cache"), false)
+            .map_err(|_| Error::Invalid)?;
+        FAILURE.set(Some(Fault::Bound));
+        assert!(d.prepare_scan(&k, false).is_err());
+        assert!(matches!(
+            d.submit_scan(req, &[1]),
+            Err(Error::ScanUnprepared)
+        ));
+        FAILURE.set(Some(Fault::ScanPipeline));
+        assert!(d.prepare_scan(&k, false).is_err());
+        assert_eq!(d.scan_pipeline_builds(), 1);
+        assert!(matches!(
+            d.submit_scan(req, &[1]),
+            Err(Error::ScanUnprepared)
+        ));
+        d.prepare_scan(&k, false)?;
+        assert_eq!(d.scan_pipeline_builds(), 5);
         FAILURE.set(Some(Fault::Submit));
         assert!(d.submit_scan(req, &[1]).is_err());
         let first = d.submit_scan(req, &[1])?.ok_or(Error::Invalid)?;

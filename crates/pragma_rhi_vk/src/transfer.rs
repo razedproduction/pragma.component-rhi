@@ -207,6 +207,7 @@ impl Adapter {
             tiles,
             pending_probe: None,
             scans: Default::default(),
+            scan_builds: 0,
         };
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -285,6 +286,7 @@ pub struct Device {
     lost: bool,
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
+    scan_builds: u32,
     pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
@@ -804,6 +806,7 @@ enum Fault {
     FirstWait,
     SecondWait,
     DeviceDrain,
+    ScanPipeline,
     ScanDelay,
     ScanPoll,
 }

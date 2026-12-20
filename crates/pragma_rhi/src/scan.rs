@@ -1,7 +1,9 @@
 //! Headless scan and compaction on the owner thread.
 //! ```no_run
-//! # fn tick(d:&mut pragma_rhi::Device)->Result<(),pragma_rhi::RhiError>{
+//! # fn run(d:&mut pragma_rhi::Device, executor:&pragma_rhi::pragma_core::tasks::Executor)->Result<(),pragma_rhi::RhiError>{
 //! use pragma_rhi::scan::{Request,Submission};
+//! d.prepare_scan(executor,"install/slang".into(),"cache".into(),Request::default())?;
+//! // On a later tick:
 //! if let Submission::Queued(ticket)=d.submit_scan(Request::default(), &[4,3,7])? {
 //!     // Normally keep the ticket for a future tick.
 //!     if d.poll_scan(ticket)?.is_none() { d.cancel_scan(ticket)?; }
@@ -19,6 +21,8 @@ pub use pragma_rhi_vk::scan::{Capabilities, Output, Request, Ticket};
 pub enum Submission {
     /// Null checked the request without executing it.
     Validated,
+    /// Load this variant before simulation or use the CPU fallback.
+    Unprepared,
     /// Both slots are occupied. Continue on CPU or retry later.
     Busy,
     /// Poll or cancel exactly once on the same device.
@@ -38,8 +42,46 @@ impl Device {
             DeviceBackend::Wgpu(_) => Capabilities::default(),
         }
     }
-    /// Scan at most 256 words. The first use of a variant builds pipelines.
-    /// Warm up outside callbacks and latency-sensitive loops.
+    /// Prepare one variant in both slots before simulation. Only the subgroup
+    /// and timestamp flags matter. Returns compiler starts (zero on cache hits
+    /// and Null). A timed preparation covers untimed submissions too.
+    pub fn prepare_scan(
+        &mut self,
+        executor: &pragma_core::tasks::Executor,
+        install: std::path::PathBuf,
+        cache: std::path::PathBuf,
+        req: Request,
+    ) -> Result<u32, RhiError> {
+        if self.is_lost() {
+            return Err(RhiError::DeviceLost);
+        }
+        req.validate(self.scan_capabilities(), 0)
+            .map_err(native_error)?;
+        match &mut self.backend {
+            DeviceBackend::Null(_) => Ok(0),
+            DeviceBackend::Native(d) => {
+                let (kernel, starts) = executor
+                    .unblock(move || pragma_rhi_vk::load_scan(&install, &cache, req.subgroup))
+                    .wait()
+                    .map_err(|e| RhiError::backend(e.to_string()))?
+                    .map_err(|e| RhiError::backend(format!("scan.slang: {e}")))?;
+                d.prepare_scan(&kernel, req.timestamps)
+                    .map_err(native_error)?;
+                Ok(starts)
+            }
+            #[cfg(feature = "wgpu")]
+            DeviceBackend::Wgpu(_) => Err(RhiError::NativeUnsupported("scan")),
+        }
+    }
+    /// Scan pipeline creation attempts on this device. Always zero on Null.
+    pub fn scan_pipeline_builds(&self) -> u32 {
+        if let DeviceBackend::Native(d) = &self.backend {
+            d.scan_pipeline_builds()
+        } else {
+            0
+        }
+    }
+    /// Scan at most 256 words. Never compiles shaders or creates pipelines.
     pub fn submit_scan(&mut self, req: Request, input: &[u32]) -> Result<Submission, RhiError> {
         if self.is_lost() {
             return Err(RhiError::DeviceLost);
@@ -47,10 +89,12 @@ impl Device {
         req.validate(self.scan_capabilities(), input.len())
             .map_err(native_error)?;
         match &mut self.backend {
-            DeviceBackend::Native(d) => Ok(d
-                .submit_scan(req, input)
-                .map_err(native_error)?
-                .map_or(Submission::Busy, Submission::Queued)),
+            DeviceBackend::Native(d) => match d.submit_scan(req, input) {
+                Err(pragma_rhi_vk::Error::ScanUnprepared) => Ok(Submission::Unprepared),
+                other => Ok(other
+                    .map_err(native_error)?
+                    .map_or(Submission::Busy, Submission::Queued)),
+            },
             DeviceBackend::Null(_) => Ok(Submission::Validated),
             #[cfg(feature = "wgpu")]
             DeviceBackend::Wgpu(_) => Err(RhiError::NativeUnsupported("scan")),

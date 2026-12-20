@@ -159,20 +159,31 @@ through FrameInput for replay.
 
 ### V2a checked scan profile
 
-With the native feature, use Device::scan_capabilities and submit_scan.
-The standalone consumer in crates/pragma_rhi/tests/scan.rs provides a CPU
-oracle. Null validates the selected variant and returns Validated. Native
-returns Busy or a device-bound ticket. Request subgroup counting and timestamps
-independently. The portable variant uses core 32-bit storage atomics.
-A caller can retry without optional capabilities or continue on CPU.
+With the native feature, query Device::scan_capabilities first. During
+loading call Device::prepare_scan once per required subgroup setting with
+the executor, trusted compiler installation, user cache and a Request.
+Only the subgroup and timestamps fields affect preparation. The operation
+waits for the core blocking worker and installs resources on the owner
+thread. Finish or cancel outstanding work and allow retirement before
+changing the prepared set. Keep preparation outside simulation and audio
+callbacks. Null performs validation without disk access or an SDK.
 
 Each of two slots owns one private 3116-byte host-visible allocation with
-storage, transfer and indirect usage. A slot retains the two phase pipelines,
-command pool, descriptor and optional query pair for reuse with the same
-variant. Variant changes rebuild idle resources. Warm up on the device owner
-outside simulation and audio callbacks. The compute passes share this buffer
-on one queue. This profile exposes neither arbitrary shaders nor buffer
-aliases to callers. Graphics consumers and cross-queue transfers remain open.
+storage, transfer and indirect usage. Each requested shader variant retains
+its own descriptor, command pool, fence and two specialized pipelines in
+each slot. At most eight pipelines exist. Timed preparation adds one query
+pair per slot for that variant and covers untimed submissions too. A later
+upgrade adds only the query pools. Both profiles share the slot allocation
+under one pending ticket. Partial failure keeps completed profiles for retry.
+The device admits a request only when both slots support it.
+
+The standalone consumer in crates/pragma_rhi/tests/scan.rs provides a CPU
+oracle. Null returns Validated. Native submit_scan returns Unprepared for
+a missing profile, Busy for saturation or Queued with a device-bound ticket.
+The consumer can use a prepared portable path or continue on CPU. Neither
+submit nor poll loads artifacts or builds pipelines. Device::scan_pipeline_builds
+counts creation attempts in this epoch. The passes share one buffer on one
+queue. Graphics consumers and cross-queue transfers remain open.
 
 A ticket uses a process-wide non-wrapping serial checked against the owning
 device's pending slots. Poll once per tick with poll_scan. A pending fence
@@ -181,7 +192,7 @@ WAIT, mask the counter delta to valid bits and return the input workload,
 tick and pass. One interval covers both dispatches and the argument copy.
 Zero is a valid duration. Consume once or explicitly call cancel_scan on
 timeout. Losing a ticket without cancellation leaves its slot occupied until
-teardown. A canceled slot stays pinned until a subsequent submission observes
+teardown. A canceled slot stays pinned until submission or preparation observes
 its fence. Loss closes the epoch and teardown follows decision #42.
 The consumer owns deadline, CPU continuity and FrameInput reporting.
 
@@ -236,10 +247,16 @@ cache and leave persistent driver caching open.
 
 ### V2a scan bounds review
 
-Decision #43 adds immutable scan0.spv and scan1.spv compiled from scan.slang.
-Packaging compares each binary, its sole source dependency and the common
-scan.json reflection. No runtime bytecode parameter or writable cache is used
-for this profile. Both declare Shader, GLCompute main, local size (32,1,1),
+Decisions #43–44 admit two reviewed instruction streams. Packaging and
+runtime use the same scan0.args and scan1.args with Slang 2026.24.2.
+Each miss compiles only the selected definition and verifies a dependency
+closure of scan.slang alone. The key binds the source, arguments, stage,
+compiler version, target platform and schema. A change to one definition
+invalidates only its entry. On both cache hits and misses the private
+constructor compares the full binary with the matching reference and
+the normalized reflection with scan.json. It owns the validated words.
+The driver never reads untrusted files directly. The public API accepts
+no raw bytecode. Both declare Shader, GLCompute main, local size (32,1,1),
 uint32 specialization ID 0 and a single stride-four storage array at set 0
 binding 0. Only scan1 requires GroupNonUniform and GroupNonUniformArithmetic.
 Require compute-stage BASIC and ARITHMETIC for its reduction and election.
