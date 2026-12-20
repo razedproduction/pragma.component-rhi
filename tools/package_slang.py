@@ -63,3 +63,20 @@ if (out / "integer.spv").read_bytes() != (source / "integer.spv").read_bytes():
     sys.exit("Unreviewed SPIR-V")
 if (out / "integer.json").read_text() != (source / "integer.json").read_text():
     sys.exit("Unreviewed reflection")
+
+# V2a is embedded. Reproduce both exact binaries and their common ABI.
+for wave in (0, 1):
+    stem = f"scan{wave}"
+    subprocess.run(
+        [compiler, "scan.slang", f"-DUSE_WAVE={wave}", "-entry", "main",
+         "-target", "spirv", "-profile", "spirv_1_5", "-o", f"{stem}.spv",
+         "-reflection-json", f"{stem}.json", "-depfile", f"{stem}.deps"],
+        cwd=out, check=True, timeout=30,
+    )
+    deps = (out / f"{stem}.deps").read_text().replace("\\:", ":").replace("\\\\", "\\").replace("\\ ", " ")
+    if deps.strip() != f"{stem}.spv: {out / 'scan.slang'}":
+        sys.exit(f"Unexpected scan closure: {deps}")
+    if (out / f"{stem}.spv").read_bytes() != (source / f"{stem}.spv").read_bytes():
+        sys.exit(f"Unreviewed {stem} SPIR-V")
+    if (out / f"{stem}.json").read_text() != (source / "scan.json").read_text():
+        sys.exit(f"Unreviewed {stem} reflection")

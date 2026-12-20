@@ -1,6 +1,7 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
 use super::{Error, TileFeatures};
 pub(crate) mod compute;
+pub mod scan;
 use ash::vk;
 use std::{
     collections::HashMap,
@@ -56,6 +57,8 @@ pub struct Adapter {
     runtime: Arc<Runtime>,
     physical: vk::PhysicalDevice,
     compression: (bool, bool),
+    wave: bool,
+    bits: u32,
     family: u32,
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -86,7 +89,10 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
         let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
         let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut subgroup)
+            .push_next(&mut maintenance);
         // SAFETY: live physical device from this instance, distinct initialized output chains.
         unsafe { i.get_physical_device_properties2(physical, &mut properties) };
         let props = properties.properties;
@@ -116,6 +122,13 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
         {
             out.push(Adapter {
                 compression,
+                wave: subgroup
+                    .supported_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
+                    && subgroup.supported_operations.contains(
+                        vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
+                    ),
+                bits: families.get(n).ok_or(Error::Invalid)?.timestamp_valid_bits,
                 runtime: runtime.clone(),
                 physical,
                 family: n as u32,
@@ -193,6 +206,7 @@ impl Adapter {
             lost: false,
             tiles,
             pending_probe: None,
+            scans: Default::default(),
         };
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -270,6 +284,7 @@ pub struct Device {
     allocated: u64,
     lost: bool,
     tiles: TileFeatures,
+    scans: [scan::Slot; 2],
     pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
@@ -309,6 +324,9 @@ impl Drop for Device {
                 h.destroy(&self.raw);
             }
 
+            for slot in &mut self.scans {
+                slot.destroy(&self.raw);
+            }
             for slot in &self.slots {
                 self.raw.destroy_command_pool(slot.pool, None)
             }
@@ -500,14 +518,15 @@ impl Device {
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
-            if size == 0 || size > MAX_SIZE || d.buffers.len() >= limit as usize {
+            if size == 0 || size > MAX_SIZE || d.allocation_count() >= limit as usize {
                 return Err(Error::Memory(size));
             }
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             let id = next_id(&NEXT)?;
             let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
             if storage {
-                usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
+                usage |=
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
             }
             let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
@@ -785,6 +804,8 @@ enum Fault {
     FirstWait,
     SecondWait,
     DeviceDrain,
+    ScanDelay,
+    ScanPoll,
 }
 #[cfg(test)]
 thread_local! { static FAILURE:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)}; }

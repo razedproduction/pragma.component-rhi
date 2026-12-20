@@ -63,7 +63,13 @@ the [architecture](docs/architecture.md).
 The optional `native` feature enables headless Vulkan 1.2 buffer transfers.
 Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
 `try_adapters()` and request a device. Native requires timeline semaphores.
-Textures, compute, graphics and presentation are unavailable on this path.
+It also supports the checked Slang integer tile and a bounded headless
+[scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile).
+General texture, shader, graphics and presentation APIs remain unavailable.
+Run the standalone scan oracle on a Vulkan host with
+`cargo test -p pragma_rhi --no-default-features --features native --test scan -- --include-ignored --nocapture`.
+The two reviewed variants are embedded. No compiler is needed for this test.
+
 Run the public transfer test on a Vulkan host with
 `cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.
 Repeat with `--features wgpu` for the reference run.
@@ -94,7 +100,7 @@ The same rules as pragma.core, checked in CI on every PR:
 - **Pure Rust.** No C/C++ compiled into the dependency tree (`cargo deny`, `tools/audit_workspace.py`).
 - **No panics in the library.** `unwrap`/`expect`/`panic!`/unchecked indexing are denied by lints;
   failures, device loss included, are typed `#[non_exhaustive]` errors.
-- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35–36](DECISIONS.md)).
+- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35–36, #40 and #43](DECISIONS.md)).
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
 - **Verified.** Golden images on WARP and lavapipe, fuzzing and property tests against naive
   oracles, device-loss recovery tests, a bench gate and `cargo semver-checks` on every PR.

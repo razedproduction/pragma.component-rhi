@@ -8,6 +8,7 @@ mod slang;
 mod transfer;
 pub use slang::load_integer;
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
+pub use transfer::scan;
 pub use transfer::{Adapter, Device, Transfer};
 
 /// Native startup and transfer failures.

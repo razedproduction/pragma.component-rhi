@@ -48,15 +48,15 @@ pub struct TileFeatures {
 }
 #[derive(Default)]
 pub(super) struct Handles {
-    pool: vk::CommandPool,
-    descriptors: vk::DescriptorPool,
-    set: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    shader: vk::ShaderModule,
-    pipeline: vk::Pipeline,
-    image: vk::Image,
-    view: vk::ImageView,
-    memory: vk::DeviceMemory,
+    pub(super) pool: vk::CommandPool,
+    pub(super) descriptors: vk::DescriptorPool,
+    pub(super) set: vk::DescriptorSetLayout,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) shader: vk::ShaderModule,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) image: vk::Image,
+    pub(super) view: vk::ImageView,
+    pub(super) memory: vk::DeviceMemory,
 }
 struct Probe<'a> {
     d: &'a mut Device,
@@ -184,7 +184,7 @@ impl Probe<'_> {
             || l.max_compute_work_group_invocations < 8
             || !matches!(l.max_compute_work_group_size, [8..=u32::MAX, _, _])
             || !matches!(l.max_compute_work_group_count, [8..=u32::MAX, _, _])
-            || self.d.buffers.len() >= l.max_memory_allocation_count.min(4096) as usize
+            || self.d.allocation_count() >= l.max_memory_allocation_count.min(4096) as usize
         {
             return Err(Error::Unavailable);
         }

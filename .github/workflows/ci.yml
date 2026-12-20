@@ -82,6 +82,9 @@ jobs:
           cmake -S target/spirv -B target/validator -DSPIRV-Headers_SOURCE_DIR="$PWD/target/spirv/external/spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
           cmake --build target/validator --target spirv-val --parallel 3
           target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
+          for variant in scan0 scan1; do
+            target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
+          done
       - name: Native headless transfers and compute with synchronization validation
         if: runner.os == 'Linux'
         shell: bash
@@ -104,9 +107,11 @@ jobs:
           cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/native.log
           cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee target/headless.log
           cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture 2>&1 | tee target/slang.log
+          cargo test -p pragma_rhi --no-default-features --features native --test scan -- --ignored --nocapture 2>&1 | tee target/scan.log
+          grep -i llvmpipe target/scan.log
           grep -i llvmpipe target/slang.log
           grep -F 'Bc1 exact' target/slang.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
@@ -118,6 +123,7 @@ jobs:
             target/native.log
             target/headless.log
             target/slang.log
+            target/scan.log
           if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})
         run: cargo run -p pragma_rhi --example rhi_golden -- --adapter ${{ matrix.adapter }} --dump target/golden

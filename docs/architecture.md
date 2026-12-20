@@ -139,7 +139,7 @@ capabilities and budgets before enabling a workload. No component needs an
 ash dependency, private queue or worker thread. CPU-only builds can omit RHI.
 
 The 1.2 API already has compute pipelines, direct workgroup dispatch and
-asynchronous readback. The following extensions are planned for V2a.
+asynchronous readback. The table describes the component target. V2a verifies the bounded subset below.
 
 | Requirement | Contract |
 |---|---|
@@ -156,6 +156,34 @@ returns backpressure. A dropped or timed-out result cannot release a slot
 still in GPU use. Discard stale generations and late duplicates. Keep timing
 policy in the consumer and record externally observed readiness and failures
 through FrameInput for replay.
+
+### V2a checked scan profile
+
+With the native feature, use Device::scan_capabilities and submit_scan.
+The standalone consumer in crates/pragma_rhi/tests/scan.rs provides a CPU
+oracle. Null validates the selected variant and returns Validated. Native
+returns Busy or a device-bound ticket. Request subgroup counting and timestamps
+independently. The portable variant uses core 32-bit storage atomics.
+A caller can retry without optional capabilities or continue on CPU.
+
+Each of two slots owns one private 3116-byte host-visible allocation with
+storage, transfer and indirect usage. A slot retains the two phase pipelines,
+command pool, descriptor and optional query pair for reuse with the same
+variant. Variant changes rebuild idle resources. Warm up on the device owner
+outside simulation and audio callbacks. The compute passes share this buffer
+on one queue. This profile exposes neither arbitrary shaders nor buffer
+aliases to callers. Graphics consumers and cross-queue transfers remain open.
+
+A ticket uses a process-wide non-wrapping serial checked against the owning
+device's pending slots. Poll once per tick with poll_scan. A pending fence
+returns None immediately. After completion, read optional timestamps without
+WAIT, mask the counter delta to valid bits and return the input workload,
+tick and pass. One interval covers both dispatches and the argument copy.
+Zero is a valid duration. Consume once or explicitly call cancel_scan on
+timeout. Losing a ticket without cancellation leaves its slot occupied until
+teardown. A canceled slot stays pinned until a subsequent submission observes
+its fence. Loss closes the epoch and teardown follows decision #42.
+The consumer owns deadline, CPU continuity and FrameInput reporting.
 
 ### Physis integration
 
@@ -205,6 +233,33 @@ interrupted writes and read-only directories. Keep valid in-memory results on
 write failure. Synchronize driver cache access and extraction. If provenance
 of opaque bytes cannot be demonstrated, start with an empty in-memory driver
 cache and leave persistent driver caching open.
+
+### V2a scan bounds review
+
+Decision #43 adds immutable scan0.spv and scan1.spv compiled from scan.slang.
+Packaging compares each binary, its sole source dependency and the common
+scan.json reflection. No runtime bytecode parameter or writable cache is used
+for this profile. Both declare Shader, GLCompute main, local size (32,1,1),
+uint32 specialization ID 0 and a single stride-four storage array at set 0
+binding 0. Only scan1 requires GroupNonUniform and GroupNonUniformArithmetic.
+Require compute-stage BASIC and ARITHMETIC for its reduction and election.
+
+- The descriptor covers words 0 through 775. The host checks n <= 256,
+  initializes all words and dispatches max(1, ceil(n/32)) groups directly.
+  Even padded invocations have X <= 255. Read-only input spans 8..264
+  (exclusive end). Phase zero writes each exclusive prefix once at 264+i.
+  Each invocation sums preceding odd flags in input order. This quadratic
+  reference algorithm is bounded and intentionally small.
+- Word 0 holds n. Atomic add counts odd words at 1, per lane or per subgroup.
+  Atomic unsigned min, max and compare-exchange at 2..5 track first and
+  last retained index and presence. Lane X=0 alone writes the three words at
+  5..8. X groups are ceil(min(n,256)/32), including zero. Y and Z are one.
+- Make shader writes visible to transfer and compute. Copy bytes 20..32
+  to the disjoint four-byte aligned tail 3104..3116. Order transfer before
+  indirect and compute. Phase one dispatches indirectly. Each odd word
+  has a distinct prefix below n and writes at 520+min(prefix,255), at
+  most word 775. The final barrier publishes shader writes to host reads.
+  No host-provided indirect counts, offsets or pipeline constants are accepted.
 
 ### Shader acceptance
 

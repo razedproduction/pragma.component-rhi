@@ -1,0 +1,577 @@
+//! Two reusable headless scan slots. Each owns a private storage arena.
+//! See decision #43 and the public consumer in tests/scan.rs.
+use super::{Buffer, Device, Error, Mapping, NEXT, compute::Handles, next_id};
+use ash::vk;
+
+const WORDS: usize = 776;
+const SIZE: u64 = 3104;
+const TOTAL: u64 = SIZE + 12;
+
+/// Hardware support for the closed integer profile.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Capabilities {
+    /// Core uint32 storage atomics and 32-wide workgroups.
+    pub atomics: bool,
+    /// Compute subgroup arithmetic and election.
+    pub subgroup: bool,
+    /// Timestamps on the selected queue.
+    pub timestamps: bool,
+}
+
+/// Explicit variant and application identity. Default selects the portable path.
+/// ```
+/// let request = pragma_rhi_vk::scan::Request { tick: 7, ..Default::default() };
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Request {
+    /// Component identity.
+    pub workload: u64,
+    /// Source frame or simulation tick.
+    pub tick: u64,
+    /// Pass within this tick.
+    pub pass: u32,
+    /// Require subgroup acceleration for counting.
+    pub subgroup: bool,
+    /// Require asynchronous pass timing.
+    pub timestamps: bool,
+}
+impl Request {
+    /// Reject unavailable variants before reserving a slot.
+    pub fn validate(self, c: Capabilities, n: usize) -> Result<(), Error> {
+        if n > 256 || !c.atomics || self.subgroup && !c.subgroup || self.timestamps && !c.timestamps
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+/// Globally unique through device recovery. Cancel abandoned requests explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct Ticket(u64);
+/// Exact exclusive scan and stable compaction of odd input words.
+#[derive(Debug)]
+pub struct Output {
+    /// Original identity and selected variant.
+    pub request: Request,
+    /// First n words are the prefix sums.
+    pub prefix: [u32; 256],
+    /// First count words are the retained values.
+    pub compact: [u32; 256],
+    /// Number of retained values.
+    pub count: u32,
+    /// First retained index, or u32::MAX.
+    pub min: u32,
+    /// Last retained index, or zero.
+    pub max: u32,
+    /// Atomic compare-exchange indicator.
+    pub any: u32,
+    /// End-to-end GPU interval in nanoseconds, independent of host latency.
+    pub nanos: Option<f64>,
+}
+#[derive(Default)]
+pub(super) struct Slot {
+    buffer: Option<Buffer>,
+    h: Handles,
+    compact: vk::Pipeline,
+    set: vk::DescriptorSet,
+    query: vk::QueryPool,
+    fence: vk::Fence,
+    cmd: vk::CommandBuffer,
+    variant: Option<(bool, bool)>,
+    pending: Option<(Ticket, Request)>,
+    canceled: bool,
+}
+impl Slot {
+    #[allow(unsafe_code)]
+    pub(super) fn destroy(&mut self, r: &ash::Device) {
+        let old = std::mem::take(self);
+        // SAFETY: never submitted, fence signaled, or device drained/lost.
+        // All handles belong to r. Partial construction leaves null handles.
+        unsafe {
+            r.destroy_fence(old.fence, None);
+            r.destroy_query_pool(old.query, None);
+            r.destroy_pipeline(old.compact, None);
+        }
+        old.h.destroy(r);
+        if let Some(b) = old.buffer {
+            b.destroy(r)
+        }
+    }
+    #[allow(unsafe_code)]
+    fn ready(&self, r: &ash::Device) -> Result<bool, Error> {
+        #[cfg(test)]
+        {
+            if super::fault(super::Fault::ScanDelay).is_err() {
+                return Ok(false);
+            }
+            super::fault(super::Fault::ScanPoll)?;
+        }
+        // SAFETY: only called for a pending slot with a live submission fence.
+        unsafe { Ok(r.get_fence_status(self.fence)?) }
+    }
+    #[allow(unsafe_code)]
+    fn init(&mut self, r: &ash::Device, family: u32, req: Request) -> Result<(), Error> {
+        let b = self.buffer.as_ref().ok_or(Error::Invalid)?.raw;
+        let h = &mut self.h;
+        let code: &[u8] = if req.subgroup {
+            include_bytes!("../../shaders/scan1.spv")
+        } else {
+            include_bytes!("../../shaders/scan0.spv")
+        };
+        let ty = vk::DescriptorType::STORAGE_BUFFER;
+        let stage = vk::ShaderStageFlags::COMPUTE;
+        let words: Vec<_> = code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        // SAFETY: fixed reviewed module, only set 0 binding 0. Descriptor
+        // covers exactly 776 aligned words in the live dedicated storage buffer.
+        let set = unsafe {
+            h.shader =
+                r.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            h.set = r.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(ty)
+                        .descriptor_count(1)
+                        .stage_flags(stage),
+                ]),
+                None,
+            )?;
+            h.layout = r.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[h.set]),
+                None,
+            )?;
+            for (phase, target) in [(0u32, &mut h.pipeline), (1, &mut self.compact)] {
+                let entries = [vk::SpecializationMapEntry {
+                    constant_id: 0,
+                    offset: 0,
+                    size: 4,
+                }];
+                let data = phase.to_ne_bytes();
+                let spec = vk::SpecializationInfo::default()
+                    .map_entries(&entries)
+                    .data(&data);
+                let info = vk::ComputePipelineCreateInfo::default()
+                    .layout(h.layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .module(h.shader)
+                            .stage(stage)
+                            .name(c"main")
+                            .specialization_info(&spec),
+                    );
+                let pipelines = r
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(partial, e)| {
+                        for p in partial {
+                            r.destroy_pipeline(p, None)
+                        }
+                        Error::from(e)
+                    })?;
+                *target = *pipelines.first().ok_or(Error::Invalid)?;
+            }
+            h.pool = r.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                None,
+            )?;
+            self.cmd = *r
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(h.pool)
+                        .command_buffer_count(1),
+                )?
+                .first()
+                .ok_or(Error::Invalid)?;
+            self.fence = r.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            if req.timestamps {
+                self.query = r.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )?;
+            }
+            h.descriptors = r.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default().ty(ty).descriptor_count(1)]),
+                None,
+            )?;
+            let sets = r.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(h.descriptors)
+                    .set_layouts(&[h.set]),
+            )?;
+            let set = *sets.first().ok_or(Error::Invalid)?;
+            r.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .descriptor_type(ty)
+                    .buffer_info(&[vk::DescriptorBufferInfo::default().buffer(b).range(SIZE)])],
+                &[],
+            );
+            set
+        };
+
+        self.set = set;
+        Ok(())
+    }
+    #[allow(unsafe_code)]
+    fn submit(&mut self, r: &ash::Device, queue: vk::Queue, groups: u32) -> Result<(), Error> {
+        use vk::{AccessFlags as A, PipelineStageFlags as S};
+        let b = self.buffer.as_ref().ok_or(Error::Invalid)?.raw;
+        let cmd = self.cmd;
+        let h = &self.h;
+        let point = vk::PipelineBindPoint::COMPUTE;
+        let timed = self.query != vk::QueryPool::null();
+        // SAFETY: private pool and fence are idle. Both reviewed phases share
+        // one bounded binding. Copy the three generated words outside it before
+        // indirect use. Slot ownership lasts through the fence or device teardown.
+        unsafe {
+            r.reset_fences(&[self.fence])?;
+            r.reset_command_pool(h.pool, vk::CommandPoolResetFlags::empty())?;
+            r.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            if timed {
+                r.cmd_reset_query_pool(cmd, self.query, 0, 2);
+                r.cmd_write_timestamp(cmd, S::TOP_OF_PIPE, self.query, 0);
+            }
+            r.cmd_bind_descriptor_sets(cmd, point, h.layout, 0, &[self.set], &[]);
+            r.cmd_bind_pipeline(cmd, point, h.pipeline);
+            r.cmd_dispatch(cmd, groups, 1, 1);
+            let barrier = |src, dst, read, write| {
+                r.cmd_pipeline_barrier(
+                    cmd,
+                    src,
+                    dst,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(read)
+                        .dst_access_mask(write)],
+                    &[],
+                    &[],
+                );
+            };
+            barrier(
+                S::COMPUTE_SHADER,
+                S::TRANSFER | S::COMPUTE_SHADER,
+                A::SHADER_WRITE,
+                A::TRANSFER_READ | A::SHADER_READ | A::SHADER_WRITE,
+            );
+            r.cmd_copy_buffer(
+                cmd,
+                b,
+                b,
+                &[vk::BufferCopy {
+                    src_offset: 20,
+                    dst_offset: SIZE,
+                    size: 12,
+                }],
+            );
+            barrier(
+                S::TRANSFER,
+                S::DRAW_INDIRECT | S::COMPUTE_SHADER,
+                A::TRANSFER_WRITE,
+                A::INDIRECT_COMMAND_READ,
+            );
+            r.cmd_bind_pipeline(cmd, point, self.compact);
+            r.cmd_dispatch_indirect(cmd, b, SIZE);
+            barrier(S::COMPUTE_SHADER, S::HOST, A::SHADER_WRITE, A::HOST_READ);
+            if timed {
+                r.cmd_write_timestamp(cmd, S::BOTTOM_OF_PIPE, self.query, 1);
+            }
+            r.end_command_buffer(cmd)?;
+            r.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                self.fence,
+            )?;
+        }
+        Ok(())
+    }
+    #[allow(unsafe_code)]
+    fn output(
+        &self,
+        r: &ash::Device,
+        request: Request,
+        bits: u32,
+        period: f32,
+    ) -> Result<Output, Error> {
+        let nanos = if request.timestamps {
+            let mut pair = [0u64; 2];
+            // SAFETY: signaled fence covers both writes to this live two-query pool.
+            // The destination holds exactly two 64-bit results. Never request WAIT.
+            unsafe {
+                r.get_query_pool_results(self.query, 0, &mut pair, vk::QueryResultFlags::TYPE_64)?;
+            }
+            let [start, end] = pair;
+            Some(elapsed(start, end, bits) as f64 * f64::from(period))
+        } else {
+            None
+        };
+        let mut words = [0; WORDS];
+        self.buffer
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .access(r, 0, SIZE, Mapping::Read, |src| {
+                for (word, bytes) in words.iter_mut().zip(src.as_chunks::<4>().0) {
+                    *word = u32::from_le_bytes(*bytes);
+                }
+            })?;
+        let (_, tail) = words.split_at(1);
+        let [count, min, max, any, _, _, _, rest @ ..] = tail else {
+            return Err(Error::Invalid);
+        };
+        let (_, results) = rest.split_at(256);
+        let (prefix, compact) = results.split_at(256);
+        Ok(Output {
+            request,
+            count: *count,
+            min: *min,
+            max: *max,
+            any: *any,
+            nanos,
+            prefix: prefix.try_into().map_err(|_| Error::Invalid)?,
+            compact: compact.try_into().map_err(|_| Error::Invalid)?,
+        })
+    }
+}
+fn elapsed(start: u64, end: u64, bits: u32) -> u64 {
+    end.wrapping_sub(start)
+        & u64::MAX
+            .checked_shr(64u32.saturating_sub(bits))
+            .unwrap_or(0)
+}
+
+fn dispatch(n: usize, limit: u32, storage: u32, offset: u64, bytes: u64) -> Result<u32, Error> {
+    let groups = u32::try_from(n)
+        .map_err(|_| Error::Invalid)?
+        .div_ceil(32)
+        .max(1);
+    if n > 256
+        || groups > limit
+        || u64::from(storage) < SIZE
+        || !offset.is_multiple_of(4)
+        || offset < SIZE
+        || offset.checked_add(12).is_none_or(|end| end > bytes)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(groups)
+}
+impl Device {
+    pub(super) fn allocation_count(&self) -> usize {
+        self.buffers
+            .len()
+            .saturating_add(self.scans.iter().filter(|s| s.buffer.is_some()).count())
+    }
+    /// Query this queue's optional operations before choosing a variant.
+    pub fn scan_capabilities(&self) -> Capabilities {
+        let l = self.adapter.props.limits;
+        Capabilities {
+            atomics: l.max_compute_work_group_invocations >= 32
+                && l.max_compute_work_group_size
+                    .first()
+                    .is_some_and(|x| *x >= 32)
+                && u64::from(l.max_storage_buffer_range) >= SIZE,
+            subgroup: self.adapter.wave,
+            timestamps: self.adapter.bits > 0 && l.timestamp_compute_and_graphics != 0,
+        }
+    }
+    /// Submit without waiting. None means both slots are occupied.
+    pub fn submit_scan(&mut self, req: Request, input: &[u32]) -> Result<Option<Ticket>, Error> {
+        self.run(|d| {
+            req.validate(d.scan_capabilities(), input.len())?;
+            let l = d.adapter.props.limits;
+            let groups = dispatch(
+                input.len(),
+                *l.max_compute_work_group_count
+                    .first()
+                    .ok_or(Error::Invalid)?,
+                l.max_storage_buffer_range,
+                SIZE,
+                TOTAL,
+            )?;
+            for s in &mut d.scans {
+                if s.canceled && s.ready(&d.raw)? {
+                    s.pending = None;
+                    s.canceled = false;
+                }
+            }
+            let Some(index) = d.scans.iter().position(|s| s.pending.is_none()) else {
+                return Ok(None);
+            };
+            let ticket = Ticket(next_id(&NEXT)?);
+            let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
+            let variant = (req.subgroup, req.timestamps);
+            if slot.variant != Some(variant) {
+                if let Some(b) = &slot.buffer {
+                    d.allocated = d.allocated.saturating_sub(b.bytes);
+                }
+                slot.destroy(&d.raw);
+                let (id, _) = d.allocate_with(TOTAL, false, true)?;
+                let b = d.buffers.remove(&id).ok_or(Error::Invalid)?;
+                let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
+                let bytes = b.bytes;
+                slot.buffer = Some(b);
+                if let Err(e) = slot.init(&d.raw, d.adapter.family, req) {
+                    slot.destroy(&d.raw);
+                    d.allocated = d.allocated.saturating_sub(bytes);
+                    return Err(e);
+                }
+                slot.variant = Some(variant);
+            }
+            let slot = d.scans.get_mut(index).ok_or(Error::Invalid)?;
+            let n = input.len() as u32;
+            slot.buffer.as_ref().ok_or(Error::Invalid)?.access(
+                &d.raw,
+                0,
+                SIZE,
+                Mapping::Write,
+                |dst| {
+                    dst.fill(0);
+                    for (word, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(
+                        [n, 0, u32::MAX, 0, 0, 0, 0, 0]
+                            .into_iter()
+                            .chain(input.iter().copied()),
+                    ) {
+                        *word = value.to_le_bytes();
+                    }
+                },
+            )?;
+            #[cfg(test)]
+            super::fault(super::Fault::Submit)?;
+            slot.submit(&d.raw, d.queue, groups)?;
+            slot.pending = Some((ticket, req));
+            Ok(Some(ticket))
+        })
+    }
+    /// Discard a timeout or cancellation. Only completion permits physical reuse.
+    pub fn cancel_scan(&mut self, t: Ticket) -> Result<(), Error> {
+        self.run(|d| {
+            d.find_scan(t)?.canceled = true;
+            Ok(())
+        })
+    }
+    fn find_scan(&mut self, t: Ticket) -> Result<&mut Slot, Error> {
+        self.scans
+            .iter_mut()
+            .find(|s| !s.canceled && s.pending.is_some_and(|(id, _)| id == t))
+            .ok_or(Error::Invalid)
+    }
+    /// Consume once after a successful fence poll. None means still pending.
+    pub fn poll_scan(&mut self, t: Ticket) -> Result<Option<Output>, Error> {
+        self.run(|d| {
+            let slot = d
+                .scans
+                .iter_mut()
+                .find(|s| !s.canceled && s.pending.is_some_and(|(id, _)| id == t))
+                .ok_or(Error::Invalid)?;
+            if !slot.ready(&d.raw)? {
+                return Ok(None);
+            }
+            let (_, req) = slot.pending.ok_or(Error::Invalid)?;
+            let output = slot.output(
+                &d.raw,
+                req,
+                d.adapter.bits,
+                d.adapter.props.limits.timestamp_period,
+            )?;
+            slot.pending = None;
+            Ok(Some(output))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounds_and_variants() {
+        assert_eq!(dispatch(0, 1, 3104, SIZE, TOTAL).ok(), Some(1));
+        assert_eq!(dispatch(256, 8, 3104, SIZE, TOTAL).ok(), Some(8));
+        for (n, limit, storage, offset, bytes) in [
+            (257, 9, 3104, SIZE, TOTAL),
+            (usize::MAX, 8, 3104, SIZE, TOTAL),
+            (33, 1, 3104, SIZE, TOTAL),
+            (1, 8, 3103, SIZE, TOTAL),
+            (1, 8, 3104, SIZE, 3115),
+            (1, 8, 3104, 3105, 3120),
+            (1, 8, 3104, 3100, TOTAL),
+            (1, 8, 3104, u64::MAX - 3, u64::MAX),
+        ] {
+            assert!(dispatch(n, limit, storage, offset, bytes).is_err());
+        }
+        let caps = Capabilities {
+            atomics: true,
+            ..Default::default()
+        };
+        assert!(Request::default().validate(caps, 0).is_ok());
+        assert!(
+            Request {
+                subgroup: true,
+                ..Default::default()
+            }
+            .validate(caps, 0)
+            .is_err()
+        );
+        assert!(
+            Request {
+                timestamps: true,
+                ..Default::default()
+            }
+            .validate(caps, 0)
+            .is_err()
+        );
+        assert_eq!(elapsed(255, 1, 8), 2);
+        assert_eq!(elapsed(1, 1, 64), 0);
+    }
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn delayed_timeout_and_retry() -> Result<(), Error> {
+        use super::super::{FAILURE, Fault};
+        let mut d = crate::Loader::load()?
+            .try_adapters()?
+            .first()
+            .ok_or(Error::Unavailable)?
+            .open()?;
+        let req = Request::default();
+        FAILURE.set(Some(Fault::Submit));
+        assert!(d.submit_scan(req, &[1]).is_err());
+        let first = d.submit_scan(req, &[1])?.ok_or(Error::Invalid)?;
+        let second = d.submit_scan(req, &[3])?.ok_or(Error::Invalid)?;
+        let bytes = d.allocated;
+        FAILURE.set(Some(Fault::ScanPoll));
+        assert!(d.poll_scan(first).is_err());
+        FAILURE.set(Some(Fault::ScanDelay));
+        assert!(d.poll_scan(first)?.is_none());
+        // Simulate an expired consumer deadline. Continue on CPU without waiting.
+        d.cancel_scan(first)?;
+        FAILURE.set(Some(Fault::ScanDelay));
+        assert!(d.submit_scan(req, &[7])?.is_none());
+        assert!(d.poll_scan(first).is_err());
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(done) = d.poll_scan(second)? {
+                assert_eq!(done.compact.first(), Some(&3));
+                assert!(done.nanos.is_none());
+                break;
+            }
+            if start.elapsed().as_secs() > 10 {
+                return Err(Error::Invalid);
+            }
+        }
+        let replacement = d.submit_scan(req, &[7])?.ok_or(Error::Invalid)?;
+        assert_ne!(first, replacement);
+        assert_eq!(bytes, d.allocated);
+        assert!(d.poll_scan(first).is_err());
+        d.lose();
+        assert!(matches!(d.poll_scan(replacement), Err(Error::Lost)));
+        Ok(())
+    }
+}

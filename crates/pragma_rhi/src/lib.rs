@@ -348,4 +348,6 @@ pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, Uplo
 pub use pragma_core;
 
 #[cfg(feature = "native")]
+pub mod scan;
+#[cfg(feature = "native")]
 pub mod slang;
