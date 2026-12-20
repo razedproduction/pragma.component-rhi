@@ -57,11 +57,15 @@ fn native_never_falls_back() -> Result<(), ProviderError> {
         Ok(instance) => {
             eprintln!("explicit provider: {:?}", instance.provider());
             assert_eq!(instance.provider(), Provider::Native);
-            assert!(matches!(
-                instance.try_adapters(),
-                Err(ProviderError::Unavailable(Provider::Native))
-            ));
-            assert!(instance.adapters().is_empty());
+            match instance.try_adapters() {
+                Ok(list) => assert!(
+                    !list.is_empty() && list.iter().all(|a| a.info().backend == Backend::Vulkan)
+                ),
+                Err(ProviderError::Unavailable(Provider::Native)) => {
+                    assert!(instance.adapters().is_empty())
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(e @ (ProviderError::Loader(_) | ProviderError::Unsupported(Provider::Native))) => {
             eprintln!("{e}")

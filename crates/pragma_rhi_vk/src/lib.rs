@@ -1,11 +1,13 @@
 //! Safe loader boundary. The platform library search environment and Vulkan
-//! installation must be trusted. Device operations are unavailable in V0.
+//! installation must be trusted. Headless buffer transfers only.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::Arc;
+mod transfer;
+pub use transfer::{Adapter, Device, Transfer};
 
-/// Native startup failures.
+/// Native startup and transfer failures.
 /// ```
 /// use pragma_rhi_vk::{Error, Loader};
 /// if let Err(Error::Loader(message)) = Loader::load() {
@@ -27,7 +29,19 @@ pub enum Error {
     /// An operation belongs to a different runtime.
     #[error("foreign Vulkan owner")]
     ForeignOwner,
-    /// This build cannot enumerate physical devices yet.
+    /// A native call failed.
+    #[error("Vulkan error {0}")]
+    Driver(i32),
+    /// Lost device epoch.
+    #[error("Vulkan device lost")]
+    Lost,
+    /// Host or device budget exhausted.
+    #[error("Vulkan allocation failed for {0} bytes")]
+    Memory(u64),
+    /// Invalid transfer range, sequence or handle.
+    #[error("invalid Vulkan transfer")]
+    Invalid,
+    /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,
 }
@@ -35,7 +49,7 @@ pub enum Error {
 /// A loaded Vulkan 1.2 or newer runtime. No device support is implied.
 /// ```
 /// if let Ok(loader) = pragma_rhi_vk::Loader::load() {
-///     assert!(loader.try_adapters().is_err());
+///     let _ = loader.try_adapters();
 /// }
 /// ```
 ///
@@ -84,30 +98,10 @@ impl Loader {
         .map(|entry| Self { entry })
     }
 
-    /// Check enumeration availability. Always returns [`Error::Unavailable`] in V0.
-    pub fn try_adapters(&self) -> Result<core::convert::Infallible, Error> {
-        enumerate(&self.entry)
+    /// Enumerate headless transfer adapters with Vulkan 1.2 timelines.
+    pub fn try_adapters(&self) -> Result<Vec<Adapter>, Error> {
+        transfer::discover(self.entry.clone())
     }
-}
-
-// An operation pins its original owner. Reject a foreign target before
-// dispatch, even if both runtimes came from the same system library.
-struct Pending<T>(Arc<T>);
-
-impl<T> Pending<T> {
-    fn resolve<'a>(&'a self, target: &Arc<T>) -> Result<&'a T, Error> {
-        if Arc::ptr_eq(&self.0, target) {
-            Ok(&self.0)
-        } else {
-            Err(Error::ForeignOwner)
-        }
-    }
-}
-
-fn enumerate<T>(owner: &Arc<T>) -> Result<core::convert::Infallible, Error> {
-    let pending = Pending(owner.clone());
-    pending.resolve(owner)?;
-    Err(Error::Unavailable)
 }
 
 #[cfg(test)]
@@ -133,22 +127,5 @@ mod tests {
             Err(Error::Query(-1))
         ));
         assert_eq!(Arc::strong_count(&entry), 1);
-    }
-
-    #[test]
-    fn independent_owners_and_pending_references() -> Result<(), Error> {
-        let open = || checked(Ok(()), |_| Ok(Some(vk::API_VERSION_1_2)));
-        let first = open()?;
-        let second = open()?;
-        let pending = Pending(first.clone());
-        assert!(pending.resolve(&first).is_ok());
-        assert!(matches!(pending.resolve(&second), Err(Error::ForeignOwner)));
-        assert!(matches!(enumerate(&second), Err(Error::Unavailable)));
-        let weak = Arc::downgrade(&first);
-        drop(first);
-        assert!(weak.upgrade().is_some());
-        drop(pending);
-        assert!(weak.upgrade().is_none());
-        Ok(())
     }
 }

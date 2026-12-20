@@ -26,6 +26,9 @@ use crate::surface::SurfaceError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RhiError {
+    /// The selected native provider does not implement this operation yet.
+    #[error("unsupported native operation: {0}")]
+    NativeUnsupported(&'static str),
     /// Requested capabilities missing on this adapter.
     #[error("unsupported device features: {0:?}")]
     UnsupportedFeatures(crate::DeviceFeatures),

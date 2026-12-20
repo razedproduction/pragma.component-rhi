@@ -1292,19 +1292,26 @@ impl Device {
                 let bytes = buffers.len() as u64;
                 (RhiError::OutOfMemory { bytes }, true)
             })?;
+        // Native staging is unmapped after each host write. No belt state
+        // needs to change until the queue has accepted the entire batch.
+        let native = self.backend.native();
         if let Some(uploads) = uploads {
-            batches.push(ctx.batch(uploads).map_err(|err| (err, false))?);
+            batches.push(ctx.batch(uploads).map_err(|err| (err, native))?);
         }
         for buffer in buffers {
             batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
         }
-        if uploads.is_some() {
+        if uploads.is_some() && !native {
             self.belt
                 .unmap_pending(&mut self.backend, &self.buffers, index);
         }
         self.backend
             .execute(&batches, index)
-            .map_err(|err| (err, false))?;
+            .map_err(|err| (err, native))?;
+        if native && uploads.is_some() {
+            self.belt
+                .unmap_pending(&mut self.backend, &self.buffers, index);
+        }
         drop(batches);
         self.submitted(index);
         Ok(SubmissionIndex(index))

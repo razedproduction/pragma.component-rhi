@@ -1,0 +1,759 @@
+//! Single-owner transfer queue. Each buffer owns one host-visible allocation.
+use super::Error;
+use ash::vk;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const BUDGET: u64 = 512 << 20;
+const MAX_SIZE: u64 = 256 << 20;
+const SLOTS: usize = 3;
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[allow(deprecated)] // Rust 1.88 predates try_update.
+fn next_id(ids: &AtomicU64) -> Result<u64, Error> {
+    ids.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| Error::Invalid)
+}
+
+impl From<vk::Result> for Error {
+    fn from(r: vk::Result) -> Self {
+        match r {
+            vk::Result::ERROR_DEVICE_LOST => Self::Lost,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+                Self::Memory(0)
+            }
+            _ => Self::Driver(r.as_raw()),
+        }
+    }
+}
+
+struct Runtime {
+    instance: ash::Instance,
+    _entry: Arc<ash::Entry>,
+}
+impl Drop for Runtime {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: devices retain this runtime through teardown. Entry is still loaded.
+        unsafe { self.instance.destroy_instance(None) }
+    }
+}
+
+/// A physical device with one graphics, compute and transfer queue family.
+/// ```no_run
+/// # fn run()->Result<(),pragma_rhi_vk::Error>{
+/// for a in pragma_rhi_vk::Loader::load()?.try_adapters()? { println!("{}",a.name()); }
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+pub struct Adapter {
+    runtime: Arc<Runtime>,
+    physical: vk::PhysicalDevice,
+    family: u32,
+    props: vk::PhysicalDeviceProperties,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    max_alloc: u64,
+}
+impl std::fmt::Debug for Adapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Adapter")
+            .field("name", &self.name())
+            .field("driver", &self.props.driver_version)
+            .finish_non_exhaustive()
+    }
+}
+#[allow(unsafe_code)]
+pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+    let info = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: borrowed descriptors live through creation, no callbacks or extensions.
+    let instance = unsafe { entry.create_instance(&info, None) }?;
+    let runtime = Arc::new(Runtime {
+        instance,
+        _entry: entry,
+    });
+    let i = &runtime.instance;
+    let mut out = Vec::new();
+    // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
+    for physical in unsafe { i.enumerate_physical_devices() }? {
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+        let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
+        // SAFETY: live physical device from this instance, distinct initialized output chains.
+        unsafe { i.get_physical_device_properties2(physical, &mut properties) };
+        let props = properties.properties;
+        if props.api_version < vk::API_VERSION_1_2
+            || vk::api_version_variant(props.api_version) != 0
+        {
+            continue;
+        }
+        // SAFETY: core 1.2 queries, unique output chain and live device as above.
+        let (families, memory) = unsafe {
+            i.get_physical_device_features2(physical, &mut features);
+            (
+                i.get_physical_device_queue_family_properties(physical),
+                i.get_physical_device_memory_properties(physical),
+            )
+        };
+        let flags = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+        // Graphics and compute queues implicitly support transfer.
+        if timeline.timeline_semaphore != 0
+            && let Some(n) = families
+                .iter()
+                .position(|q| q.queue_count > 0 && q.queue_flags.contains(flags))
+        {
+            out.push(Adapter {
+                runtime: runtime.clone(),
+                physical,
+                family: n as u32,
+                props,
+                memory,
+                max_alloc: maintenance.max_memory_allocation_size,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(Error::Unavailable);
+    }
+    Ok(out)
+}
+
+impl Adapter {
+    /// Driver-supplied adapter name.
+    pub fn name(&self) -> String {
+        self.props
+            .device_name_as_c_str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    /// PCI vendor, device and Vulkan device type code.
+    pub fn identity(&self) -> (u32, u32, i32) {
+        (
+            self.props.vendor_id,
+            self.props.device_id,
+            self.props.device_type.as_raw(),
+        )
+    }
+    /// Create an independent headless device.
+    #[allow(unsafe_code)]
+    pub fn open(&self) -> Result<Device, Error> {
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(self.family)
+            .queue_priorities(&[1.0])];
+        let mut timeline =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut timeline);
+        // SAFETY: negotiated family, queue count and timeline support. Chain lives through call.
+        let raw = unsafe {
+            self.runtime
+                .instance
+                .create_device(self.physical, &info, None)
+        }?;
+        // SAFETY: queue zero was requested on this family. Device retains exclusive queue access.
+        let queue = unsafe { raw.get_device_queue(self.family, 0) };
+        let mut d = Device {
+            raw,
+            queue,
+            adapter: self.clone(),
+            semaphore: vk::Semaphore::null(),
+            slots: Vec::with_capacity(SLOTS),
+            buffers: HashMap::new(),
+            submitted: 0,
+            completed: 0,
+            allocated: 0,
+            lost: false,
+        };
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let sem = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        // SAFETY: timeline enabled, initial value zero. Device owns all partial results.
+        d.semaphore = unsafe { d.raw.create_semaphore(&sem, None) }?;
+        for _ in 0..SLOTS {
+            let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
+            // SAFETY: same family as the queue. Register pool before fallible allocation.
+            let pool = unsafe { d.raw.create_command_pool(&info, None) }?;
+            d.slots.push(Slot {
+                pool,
+                cmd: vk::CommandBuffer::null(),
+                until: 0,
+            });
+            #[cfg(test)]
+            fault(Fault::Pool)?;
+            let alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .command_buffer_count(1);
+            // SAFETY: exclusive new pool, one primary buffer, freed with its pool.
+            let cmds = unsafe { d.raw.allocate_command_buffers(&alloc) }?;
+            d.slots.last_mut().ok_or(Error::Invalid)?.cmd = *cmds.first().ok_or(Error::Invalid)?;
+        }
+        Ok(d)
+    }
+}
+
+struct Slot {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    until: u64,
+}
+struct Buffer {
+    raw: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    bytes: u64,
+    last: u64,
+    dead: bool,
+}
+
+/// A four-byte aligned copy or zero fill. IDs come from [Device::allocate].
+/// ```
+/// use pragma_rhi_vk::Transfer;
+/// let clear = |id| Transfer::Clear(id,0,16);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub enum Transfer {
+    /// Source, source offset, destination, destination offset, bytes.
+    Copy(u64, u64, u64, u64, u64),
+    /// Destination, offset, bytes.
+    Clear(u64, u64, u64),
+}
+
+/// Exclusive queue owner. Submitted indices start at one and increase by one.
+/// ```no_run
+/// # fn run(a:&pragma_rhi_vk::Adapter)->Result<(),pragma_rhi_vk::Error>{
+/// let mut d=a.open()?;
+/// let id=d.allocate(16)?;
+/// d.submit(&[pragma_rhi_vk::Transfer::Clear(id,0,16)],1)?;
+/// d.poll(Some(1))?;
+/// d.release(id);
+/// # Ok(()) }
+/// ```
+pub struct Device {
+    raw: ash::Device,
+    queue: vk::Queue,
+    adapter: Adapter,
+    semaphore: vk::Semaphore,
+    slots: Vec<Slot>,
+    buffers: HashMap<u64, Buffer>,
+    submitted: u64,
+    completed: u64,
+    allocated: u64,
+    lost: bool,
+}
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("adapter", &self.adapter)
+            .field("submitted", &self.submitted)
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for Device {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
+        // also ends pending use. Null handles are allowed for partial initialization.
+        unsafe {
+            let _ = self.raw.device_wait_idle();
+            for slot in &self.slots {
+                self.raw.destroy_command_pool(slot.pool, None)
+            }
+            for (_, b) in self.buffers.drain() {
+                b.destroy(&self.raw)
+            }
+            self.raw.destroy_semaphore(self.semaphore, None);
+            self.raw.destroy_device(None);
+        }
+    }
+}
+enum Mapping {
+    Initialize,
+    Read,
+    Write,
+}
+
+impl Buffer {
+    #[allow(unsafe_code)]
+    fn destroy(&self, d: &ash::Device) {
+        // SAFETY: private owner consumes once after retirement or failed creation, never mapped.
+        unsafe {
+            d.destroy_buffer(self.raw, None);
+            d.free_memory(self.memory, None)
+        }
+    }
+    fn check(&self, offset: u64, size: u64) -> Result<(), Error> {
+        if offset.checked_add(size).is_none_or(|end| end > self.size) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn mapped_range(&self) -> vk::MappedMemoryRange<'static> {
+        vk::MappedMemoryRange::default()
+            .memory(self.memory)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)
+    }
+    // Map the whole dedicated allocation so both ends satisfy nonCoherentAtomSize.
+    #[allow(unsafe_code)]
+    fn access(
+        &self,
+        d: &ash::Device,
+        offset: u64,
+        size: u64,
+        mode: Mapping,
+        op: impl FnOnce(&mut [u8]),
+    ) -> Result<(), Error> {
+        self.check(offset, size)?;
+        let ranges = [self.mapped_range()];
+        // SAFETY: dedicated host-visible allocation. Caller holds exclusive device
+        // access after its last GPU use. No other mapping or outstanding CPU slice.
+        let p =
+            unsafe { d.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
+        // SAFETY: entire mapped allocation, aligned start and allocation end. Invalidate
+        // before partial writes too, preserving adjacent bytes in the same atom.
+        let result = unsafe { d.invalidate_mapped_memory_ranges(&ranges) }.and_then(|()| {
+            // SAFETY: checked range in a <=256 MiB logical buffer. The only first
+            // access is zero initialization (performed before constructing a slice).
+            unsafe {
+                if matches!(mode, Mapping::Initialize) {
+                    p.write_bytes(0, self.size as usize)
+                }
+                op(std::slice::from_raw_parts_mut(
+                    p.cast::<u8>().add(offset as usize),
+                    size as usize,
+                ));
+            }
+            if !matches!(mode, Mapping::Read) {
+                // SAFETY: CPU borrow ended, flush full mapping before unmapping and queue access.
+                unsafe { d.flush_mapped_memory_ranges(&ranges) }
+            } else {
+                Ok(())
+            }
+        });
+        // SAFETY: successful map paired on both success and driver error, no escaped slices.
+        unsafe { d.unmap_memory(self.memory) };
+        result.map_err(Into::into)
+    }
+}
+
+impl Device {
+    /// Whether this epoch has ended.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+    /// End this device epoch for recovery tests.
+    pub fn lose(&mut self) {
+        self.lost = true
+    }
+    fn run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.lost {
+            return Err(Error::Lost);
+        }
+        let r = f(self);
+        if matches!(r, Err(Error::Lost)) {
+            self.lost = true
+        }
+        r
+    }
+    /// Create a zeroed dedicated transfer buffer. IDs are never recycled.
+    #[allow(unsafe_code)]
+    pub fn allocate(&mut self, size: u64) -> Result<u64, Error> {
+        self.run(|d| {
+            let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
+            if size == 0 || size > MAX_SIZE || d.buffers.len() >= limit as usize {
+                return Err(Error::Memory(size));
+            }
+            d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
+            let id = next_id(&NEXT)?;
+            let info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+            // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
+            let raw = unsafe { d.raw.create_buffer(&info, None) }?;
+            let mut b = Buffer {
+                raw,
+                memory: vk::DeviceMemory::null(),
+                size,
+                bytes: 0,
+                last: 0,
+                dead: false,
+            };
+            let init = (|| {
+                // SAFETY: newly created unbound buffer from this device.
+                let req = unsafe { d.raw.get_buffer_memory_requirements(raw) };
+                let memory = &d.adapter.memory;
+                let (n, _) = memory
+                    .memory_types
+                    .iter()
+                    .take(memory.memory_type_count as usize)
+                    .enumerate()
+                    .find(|(i, t)| {
+                        req.memory_type_bits & (1u32.checked_shl(*i as u32).unwrap_or(0)) != 0
+                            && t.property_flags
+                                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                            && memory
+                                .memory_heaps
+                                .get(t.heap_index as usize)
+                                .is_some_and(|h| h.size >= req.size)
+                    })
+                    .ok_or(Error::Memory(size))?;
+                let total = d
+                    .allocated
+                    .checked_add(req.size)
+                    .filter(|v| *v <= BUDGET && req.size <= d.adapter.max_alloc)
+                    .ok_or(Error::Memory(size))?;
+                let alloc = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(n as u32);
+                // SAFETY: checked compatible memory type, allocation size, count and heap.
+                b.memory = unsafe { d.raw.allocate_memory(&alloc, None) }?;
+                b.bytes = req.size;
+                // SAFETY: offset zero satisfies alignment, dedicated allocation covers requirements.
+                unsafe { d.raw.bind_buffer_memory(raw, b.memory, 0) }?;
+                #[cfg(test)]
+                fault(Fault::Bound)?;
+                b.access(&d.raw, 0, size, Mapping::Initialize, |_| {})?;
+                d.allocated = total;
+                Ok::<_, Error>(())
+            })();
+            if let Err(e) = init {
+                b.destroy(&d.raw);
+                return Err(e);
+            }
+
+            d.buffers.insert(id, b);
+            Ok(id)
+        })
+    }
+    fn get(&self, id: u64) -> Result<&Buffer, Error> {
+        self.buffers
+            .get(&id)
+            .filter(|b| !b.dead)
+            .ok_or(Error::ForeignOwner)
+    }
+    /// Invalidate immediately and free after the last submission.
+    pub fn release(&mut self, id: u64) {
+        if let Some(b) = self.buffers.get_mut(&id) {
+            b.dead = true
+        }
+        // Loss can leave the fate of the last attempted submit unknown.
+        // Keep its dependencies until device teardown.
+        if !self.lost {
+            self.retire()
+        }
+    }
+    fn retire(&mut self) {
+        self.buffers.retain(|_, b| {
+            if !b.dead || b.last > self.completed {
+                return true;
+            }
+            self.allocated = self.allocated.saturating_sub(b.bytes);
+            b.destroy(&self.raw);
+            false
+        })
+    }
+    fn ready(&mut self, id: u64, offset: u64, size: u64) -> Result<(), Error> {
+        let b = self.get(id)?;
+        b.check(offset, size)?;
+        if b.last > self.completed {
+            self.poll(Some(b.last))?;
+        }
+        Ok(())
+    }
+    /// Write after prior uses of this allocation finish.
+    pub fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.run(|d| {
+            let size = data.len() as u64;
+            d.ready(id, offset, size)?;
+            d.get(id)?
+                .access(&d.raw, offset, size, Mapping::Write, |dst| {
+                    dst.copy_from_slice(data)
+                })
+        })
+    }
+    /// Read only after the last use completes.
+    pub fn read(&mut self, id: u64, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
+        self.run(|d| {
+            d.ready(id, offset, size)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(size as usize)
+                .map_err(|_| Error::Memory(size))?;
+            d.get(id)?
+                .access(&d.raw, offset, size, Mapping::Read, |src| {
+                    out.extend_from_slice(src)
+                })?;
+            Ok(out)
+        })
+    }
+    /// Query completion or wait for an accepted index.
+    #[allow(unsafe_code)]
+    pub fn poll(&mut self, wait: Option<u64>) -> Result<u64, Error> {
+        self.run(|d| {
+            if let Some(n) = wait {
+                if n > d.submitted {
+                    return Err(Error::Invalid);
+                }
+                if n > d.completed {
+                    let sem = [d.semaphore];
+                    let values = [n];
+                    let info = vk::SemaphoreWaitInfo::default()
+                        .semaphores(&sem)
+                        .values(&values);
+                    // SAFETY: only wait on an accepted signal from this live device. Arrays live through wait.
+                    unsafe { d.raw.wait_semaphores(&info, u64::MAX) }?;
+                }
+            }
+            // SAFETY: private timeline, signaled only by this queue.
+            d.completed = unsafe { d.raw.get_semaphore_counter_value(d.semaphore) }?;
+            d.retire();
+            Ok(d.completed)
+        })
+    }
+    fn range(&self, id: u64, offset: u64, size: u64) -> Result<vk::Buffer, Error> {
+        if size == 0 || (offset | size) & 3 != 0 {
+            return Err(Error::Invalid);
+        }
+        let b = self.get(id)?;
+        b.check(offset, size)?;
+        Ok(b.raw)
+    }
+    /// Validate every command before recording. Commit last-use indices only on success.
+    pub fn submit(&mut self, ops: &[Transfer], index: u64) -> Result<(), Error> {
+        self.run(|d| d.execute(ops, index))
+    }
+    #[allow(unsafe_code)]
+    fn execute(&mut self, ops: &[Transfer], index: u64) -> Result<(), Error> {
+        if self.submitted.checked_add(1) != Some(index) {
+            return Err(Error::Invalid);
+        }
+        for &op in ops {
+            match op {
+                Transfer::Copy(a, x, b, y, n) => {
+                    if a == b {
+                        return Err(Error::Invalid);
+                    }
+                    self.range(a, x, n)?;
+                    self.range(b, y, n)?;
+                }
+                Transfer::Clear(a, x, n) => {
+                    self.range(a, x, n)?;
+                }
+            }
+        }
+        let at = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.until)
+            .map(|(i, _)| i)
+            .ok_or(Error::Invalid)?;
+        let until = self.slots.get(at).ok_or(Error::Invalid)?.until;
+        if until > self.completed {
+            self.poll(Some(until))?;
+        }
+        let slot = self.slots.get(at).ok_or(Error::Invalid)?;
+        let cmd = slot.cmd;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: exclusive slot after its timeline signal, reset discards any failed recording.
+        unsafe {
+            self.raw
+                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
+            self.raw.begin_command_buffer(cmd, &begin)?;
+        }
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        let access = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(access)
+            .dst_access_mask(access)];
+        for &op in ops {
+            // SAFETY: recording outside passes on transfer-capable queue. Whole-memory
+            // dependency covers RAW, WAR and WAW including earlier submits. Ranges were
+            // checked above, buffers distinct and bound, retained through the signal.
+            unsafe {
+                self.raw.cmd_pipeline_barrier(
+                    cmd,
+                    transfer,
+                    transfer,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+                match op {
+                    Transfer::Copy(a, x, b, y, n) => self.raw.cmd_copy_buffer(
+                        cmd,
+                        self.get(a)?.raw,
+                        self.get(b)?.raw,
+                        &[vk::BufferCopy {
+                            src_offset: x,
+                            dst_offset: y,
+                            size: n,
+                        }],
+                    ),
+                    Transfer::Clear(a, x, n) => {
+                        self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
+                    }
+                }
+            }
+        }
+        let host = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
+        let values = [index];
+        let signals = [self.semaphore];
+        let commands = [cmd];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let info = vk::SubmitInfo::default()
+            .command_buffers(&commands)
+            .signal_semaphores(&signals)
+            .push_next(&mut timeline);
+        let slot = self.slots.get_mut(at).ok_or(Error::Invalid)?;
+        // SAFETY: publish transfer writes before host access. Single exclusive queue,
+        // executable primary, matching signal arrays, strictly increasing value.
+        unsafe {
+            self.raw.cmd_pipeline_barrier(
+                cmd,
+                transfer,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+            self.raw.end_command_buffer(cmd)?;
+            #[cfg(test)]
+            fault(Fault::Submit)?;
+            self.raw
+                .queue_submit(self.queue, &[info], vk::Fence::null())?;
+        }
+        slot.until = index;
+        self.submitted = index;
+        for &op in ops {
+            let (a, b) = match op {
+                Transfer::Copy(a, _, b, _, _) => (a, b),
+                Transfer::Clear(a, _, _) => (a, a),
+            };
+            for id in [a, b] {
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.last = index
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Pool,
+    Bound,
+    Submit,
+}
+#[cfg(test)]
+thread_local! { static FAILURE:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)}; }
+#[cfg(test)]
+fn fault(site: Fault) -> Result<(), Error> {
+    if FAILURE.get() == Some(site) {
+        FAILURE.set(None);
+        return Err(Error::Memory(0));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn allocation_ids_never_wrap() {
+        let ids = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_id(&ids).ok(), Some(u64::MAX - 1));
+        assert!(next_id(&ids).is_err());
+        assert_eq!(ids.load(Ordering::Relaxed), u64::MAX);
+    }
+    #[test]
+    fn checked_ranges() {
+        let b = Buffer {
+            raw: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 64,
+            bytes: 64,
+            last: 0,
+            dead: false,
+        };
+        // Even a partial access uses whole atoms, including the final short one.
+        let range = b.mapped_range();
+        assert_eq!(range.offset, 0);
+        assert_eq!(range.size, vk::WHOLE_SIZE);
+        assert!(b.check(60, 4).is_ok());
+        assert!(b.check(60, 5).is_err());
+        assert!(b.check(u64::MAX, 1).is_err());
+        assert!(matches!(
+            Error::from(vk::Result::ERROR_DEVICE_LOST),
+            Error::Lost
+        ));
+    }
+    #[test]
+    #[ignore = "requires Vulkan 1.2 with timelines"]
+    fn rollback_and_retirement() -> Result<(), Error> {
+        let a = crate::Loader::load()?
+            .try_adapters()?
+            .into_iter()
+            .next()
+            .ok_or(Error::Unavailable)?;
+        eprintln!("{a:?}");
+        FAILURE.set(Some(Fault::Pool));
+        assert!(matches!(a.open(), Err(Error::Memory(0))));
+        let mut d = a.open()?;
+        let mut other = a.open()?;
+        FAILURE.set(Some(Fault::Bound));
+        assert!(matches!(d.allocate(64), Err(Error::Memory(0))));
+        assert_eq!(d.allocated, 0);
+        assert!(d.buffers.is_empty());
+        assert!(d.allocate(MAX_SIZE.saturating_add(1)).is_err());
+        let id = d.allocate(64)?;
+        assert!(matches!(other.read(id, 0, 4), Err(Error::ForeignOwner)));
+        d.write(id, 0, &[7; 64])?;
+        let op = Transfer::Clear(id, 4, 56);
+        assert!(d.submit(&[op, Transfer::Clear(id, 64, 4)], 1).is_err());
+        assert!(d.submit(&[op], 2).is_err());
+        FAILURE.set(Some(Fault::Submit));
+        assert!(matches!(d.submit(&[op], 1), Err(Error::Memory(0))));
+        assert_eq!(d.submitted, 0);
+        assert_eq!(d.get(id)?.last, 0);
+        assert_eq!(d.read(id, 0, 64)?, [7; 64]);
+        assert!(d.poll(Some(1)).is_err());
+        d.submit(&[op], 1)?;
+        d.write(id, 8, &[9; 4])?;
+        assert_eq!(
+            d.read(id, 0, 64)?,
+            [&[7; 4][..], &[0; 4], &[9; 4], &[0; 48], &[7; 4]].concat()
+        );
+        for i in 2..=32 {
+            d.submit(&[op], i)?;
+        }
+        assert_eq!(d.slots.len(), SLOTS);
+        d.release(id);
+        assert!(d.read(id, 0, 4).is_err());
+        assert!(d.allocated > 0);
+        d.poll(Some(32))?;
+        assert_eq!(d.allocated, 0);
+        assert!(matches!(
+            d.run::<()>(|_| Err(Error::Lost)),
+            Err(Error::Lost)
+        ));
+        assert!(matches!(d.poll(None), Err(Error::Lost)));
+        assert!(!other.is_lost());
+        Ok(())
+    }
+}

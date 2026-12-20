@@ -60,9 +60,13 @@ the [architecture](docs/architecture.md).
 ## Provider selection during migration
 
 `pragma_rhi` defaults to the `wgpu` feature. Disable defaults for Null alone.
-The optional `native` feature enables the Vulkan loader probe. Select it with
-`Instance::try_new(&descriptor, Provider::Native)`. In V0, `try_adapters()`
-reports unavailable after a successful probe. No native device is created.
+The optional `native` feature enables headless Vulkan 1.2 buffer transfers.
+Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
+`try_adapters()` and request a device. Native requires timeline semaphores.
+Textures, compute, graphics and presentation are unavailable on this path.
+Run the public transfer test on a Vulkan host with
+`cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.
+Repeat with `--features wgpu` for the reference run.
 With both features, `Instance::new` keeps using wgpu for hardware.
 
 ## Building
@@ -81,7 +85,7 @@ The same rules as pragma.core, checked in CI on every PR:
 - **Pure Rust.** No C/C++ compiled into the dependency tree (`cargo deny`, `tools/audit_workspace.py`).
 - **No panics in the library.** `unwrap`/`expect`/`panic!`/unchecked indexing are denied by lints;
   failures, device loss included, are typed `#[non_exhaustive]` errors.
-- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35](DECISIONS.md)).
+- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35–36](DECISIONS.md)).
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
 - **Verified.** Golden images on WARP and lavapipe, fuzzing and property tests against naive
   oracles, device-loss recovery tests, a bench gate and `cargo semver-checks` on every PR.

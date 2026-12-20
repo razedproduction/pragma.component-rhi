@@ -8,8 +8,10 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 - Select a provider with `Instance::try_new`, inspect `Instance::provider` and
   diagnose enumeration with `Instance::try_adapters`. Keep wgpu by default,
-  allow Null alone and probe the Vulkan loader with the optional native leaf.
-  Native adapter enumeration and device creation remain unavailable.
+  allow Null alone and enumerate Vulkan 1.2 timeline devices with native.
+- Transfer buffers on independent headless native devices with queue writes,
+  staged uploads, copy, clear, readback and timeline retirement. Unsupported
+  native operations return `RhiError::NativeUnsupported` at backend dispatch.
 
 - Specify planned headless GPU compute, shared buffers and asynchronous
   readback for Physis and other components.

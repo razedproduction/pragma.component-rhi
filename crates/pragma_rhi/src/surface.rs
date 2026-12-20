@@ -616,7 +616,7 @@ impl Adapter {
                 gpu_surface_capabilities(surface, adapter)
             }
             (AdapterInner::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
-            #[cfg(feature = "wgpu")]
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         }
     }
@@ -632,7 +632,7 @@ impl Device {
                 device.surface_capabilities(surface)
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
-            #[cfg(feature = "wgpu")]
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         }
     }
@@ -669,7 +669,7 @@ impl Device {
                 device.configure_surface(inner, &config)?;
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(inner)) => inner.lost = false,
-            #[cfg(feature = "wgpu")]
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => return Err(SurfaceError::Unsupported.into()),
         }
         surface.configured = Some(Configured {
@@ -738,7 +738,7 @@ impl Device {
                 let id = device.allocate(bytes)?;
                 (Obj::Null(id), Acquired::Null(id), false)
             }
-            #[cfg(feature = "wgpu")]
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => return Err(SurfaceError::Unsupported.into()),
         };
         let texture = self.textures.insert(TextureEntry {

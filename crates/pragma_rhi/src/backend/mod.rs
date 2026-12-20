@@ -33,6 +33,8 @@ use crate::{
 /// A device of one of the backends.
 #[derive(Debug)]
 pub(crate) enum DeviceBackend {
+    #[cfg(feature = "native")]
+    Native(Box<pragma_rhi_vk::Device>),
     #[cfg(feature = "wgpu")]
     Wgpu(GpuDevice),
     Null(NullDevice),
@@ -43,6 +45,8 @@ pub(crate) enum DeviceBackend {
 /// A null buffer or texture carries the id of its memory in the null device.
 #[derive(Debug, Clone)]
 pub(crate) enum Obj<W, N = ()> {
+    #[cfg(feature = "native")]
+    Native(u64),
     #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     Wgpu(W),
     Null(N),
@@ -123,7 +127,7 @@ fn wrong_backend() -> RhiError {
 fn wgpu_of<W, N>(obj: &Obj<W, N>) -> Result<&W, RhiError> {
     match obj {
         Obj::Wgpu(object) => Ok(object),
-        Obj::Null(_) => Err(wrong_backend()),
+        _ => Err(wrong_backend()),
     }
 }
 
@@ -131,7 +135,7 @@ fn wgpu_of<W, N>(obj: &Obj<W, N>) -> Result<&W, RhiError> {
 fn null_of<W>(obj: &Obj<W, NullId>) -> Result<NullId, RhiError> {
     match obj {
         Obj::Null(id) => Ok(*id),
-        Obj::Wgpu(_) => Err(wrong_backend()),
+        _ => Err(wrong_backend()),
     }
 }
 
@@ -356,6 +360,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.backend(),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Backend::Vulkan,
             Self::Null(_) => Backend::Null,
         }
     }
@@ -364,6 +370,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.is_lost(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.is_lost(),
             Self::Null(device) => device.is_lost(),
         }
     }
@@ -372,6 +380,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.lose(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.lose(),
             Self::Null(device) => device.lose(),
         }
     }
@@ -381,6 +391,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => None,
+            #[cfg(feature = "native")]
+            Self::Native(_) => None,
             Self::Null(device) => Some(device.allocated()),
         }
     }
@@ -393,6 +405,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.allocate(info.size).map(Obj::Native).map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
     }
@@ -401,9 +415,11 @@ impl DeviceBackend {
         match (self, obj) {
             #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(buffer)) => buffer.destroy(),
+            #[cfg(feature = "native")]
+            (Self::Native(d), Obj::Native(id)) => d.release(id),
             (Self::Null(device), Obj::Null(id)) => device.release(id, info.size),
-            #[cfg(feature = "wgpu")]
-            (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -416,6 +432,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_texture(label, info, bytes).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture")),
             Self::Null(device) => device.allocate(bytes).map(Obj::Null),
         }
     }
@@ -425,8 +443,8 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(texture)) => texture.destroy(),
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
-            #[cfg(feature = "wgpu")]
-            (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -441,6 +459,8 @@ impl DeviceBackend {
             Self::Wgpu(device) => device
                 .create_texture_view(label, wgpu_of(texture)?, info)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture_view")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -453,6 +473,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_sampler(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_sampler")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -465,6 +487,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_shader_module")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -479,6 +503,8 @@ impl DeviceBackend {
             Self::Wgpu(device) => device
                 .create_bind_group_layout(label, entries)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group_layout")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -511,6 +537,8 @@ impl DeviceBackend {
                     .create_bind_group(label, wgpu_of(layout)?, &entries)
                     .map(Obj::Wgpu)
             }
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -529,6 +557,8 @@ impl DeviceBackend {
                     .collect::<Result<Vec<_>, RhiError>>()?;
                 device.create_pipeline_layout(label, &groups).map(Obj::Wgpu)
             }
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_pipeline_layout")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -551,6 +581,8 @@ impl DeviceBackend {
                 fragment: fragment.map(wgpu_of).transpose()?.cloned(),
                 key: key.clone(),
             }),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("render_job")),
             Self::Null(_) => Ok(RenderJob::Null),
         }
     }
@@ -571,6 +603,8 @@ impl DeviceBackend {
                 module: wgpu_of(module)?.clone(),
                 key: key.clone(),
             }),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("compute_job")),
             Self::Null(_) => Ok(ComputeJob::Null),
         }
     }
@@ -582,6 +616,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.execute(batches, index),
+            #[cfg(feature = "native")]
+            Self::Native(d) => native_execute(d, batches, index),
             Self::Null(device) => device.execute(batches, index),
         }
     }
@@ -592,6 +628,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.poll(wait),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.poll(wait).map_err(native_error),
             Self::Null(device) => device.poll(wait),
         }
     }
@@ -601,6 +639,14 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.wait_for_maps(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                if d.is_lost() {
+                    Err(RhiError::DeviceLost)
+                } else {
+                    Ok(())
+                }
+            }
             Self::Null(device) => device.alive(),
         }
     }
@@ -610,8 +656,8 @@ impl DeviceBackend {
     pub(crate) fn release_surface_texture(&mut self, obj: TextureObj, bytes: u64) {
         match (self, obj) {
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
-            #[cfg(feature = "wgpu")]
-            (Self::Wgpu(_) | Self::Null(_), _) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -626,6 +672,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_mapped_buffer(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.allocate(info.size).map(Obj::Native).map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
     }
@@ -639,12 +687,14 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::write_mapped(wgpu_of(obj)?, offset, data),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.write(native_id(obj)?, offset, data).map_err(native_error),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
     }
 
     pub(crate) fn read_mapped(
-        &self,
+        &mut self,
         obj: &BufferObj,
         offset: u64,
         size: u64,
@@ -652,6 +702,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::read_mapped(wgpu_of(obj)?, offset, size),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.read(native_id(obj)?, offset, size).map_err(native_error),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }
     }
@@ -676,6 +728,12 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.map_async(wgpu_of(obj)?, mode, offset, size, flag),
+            #[cfg(feature = "native")]
+            Self::Native(_) => {
+                native_id(obj)?;
+                flag.resolve(true);
+                Ok(())
+            }
             Self::Null(device) => {
                 device.alive()?;
                 flag.resolve(true);
@@ -694,6 +752,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.write_buffer(wgpu_of(obj)?, offset, data),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.write(native_id(obj)?, offset, data).map_err(native_error),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
     }
@@ -709,7 +769,78 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.read_buffer(wgpu_of(obj)?, info, offset, size),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.read(native_id(obj)?, offset, size).map_err(native_error),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }
     }
+}
+impl DeviceBackend {
+    pub(crate) fn native(&self) -> bool {
+        #[cfg(feature = "native")]
+        if matches!(self, Self::Native(_)) {
+            return true;
+        }
+        false
+    }
+}
+#[cfg(feature = "native")]
+pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
+    use pragma_rhi_vk::Error;
+    match e {
+        Error::Lost => RhiError::DeviceLost,
+        Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
+        other => RhiError::backend(other.to_string()),
+    }
+}
+#[cfg(feature = "native")]
+fn native_id(obj: &BufferObj) -> Result<u64, RhiError> {
+    if let Obj::Native(id) = obj {
+        Ok(*id)
+    } else {
+        Err(wrong_backend())
+    }
+}
+#[cfg(feature = "native")]
+fn native_execute(
+    d: &mut pragma_rhi_vk::Device,
+    batches: &[Batch<'_>],
+    index: u64,
+) -> Result<(), RhiError> {
+    use pragma_rhi_vk::Transfer;
+    let mut ops = smallvec::SmallVec::<[Transfer; 8]>::new();
+    for op in batches.iter().flat_map(|b| &b.ops) {
+        let command = match *op {
+            Op::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
+                if size == 0 {
+                    continue;
+                }
+                Transfer::Copy(
+                    native_id(src)?,
+                    src_offset,
+                    native_id(dst)?,
+                    dst_offset,
+                    size,
+                )
+            }
+            Op::ClearBuffer { obj, offset, size } => {
+                if size == 0 {
+                    continue;
+                }
+                Transfer::Clear(native_id(obj)?, offset, size)
+            }
+            _ => return Err(RhiError::NativeUnsupported("non-buffer command")),
+        };
+        ops.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
+            bytes: std::mem::size_of::<Transfer>() as u64,
+        })?;
+        ops.push(command);
+    }
+    d.submit(&ops, index).map_err(native_error)
 }

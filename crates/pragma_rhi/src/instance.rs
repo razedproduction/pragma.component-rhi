@@ -221,7 +221,7 @@ pub enum ProviderError {
     /// No suitable runtime or adapter.
     #[error("unsupported {0:?} runtime or device")]
     Unsupported(Provider),
-    /// Enumeration is not implemented for this provider.
+    /// Enumeration is unavailable or no adapter meets the required profile.
     #[error("{0:?} adapter enumeration unavailable")]
     Unavailable(Provider),
     /// Other initialization error.
@@ -377,10 +377,32 @@ impl Instance {
     pub fn try_adapters(&self) -> Result<Vec<Adapter>, ProviderError> {
         #[cfg(feature = "native")]
         if let Some(loader) = &self.native {
-            return loader
-                .try_adapters()
-                .map(|never| match never {})
-                .map_err(native_error);
+            return loader.try_adapters().map_err(native_error).map(|adapters| {
+                adapters
+                    .into_iter()
+                    .map(|a| {
+                        let (vendor, device, kind) = a.identity();
+                        let device_type = match kind {
+                            1 => DeviceType::IntegratedGpu,
+                            2 => DeviceType::DiscreteGpu,
+                            3 => DeviceType::VirtualGpu,
+                            4 => DeviceType::Cpu,
+                            _ => DeviceType::Other,
+                        };
+                        Adapter {
+                            info: AdapterInfo {
+                                name: a.name(),
+                                vendor,
+                                device,
+                                device_type,
+                                backend: Backend::Vulkan,
+                            },
+                            limits: Limits::default(),
+                            inner: AdapterInner::Native(Box::new(a)),
+                        }
+                    })
+                    .collect()
+            });
         }
         let adapters = self.reference_and_null();
         if self.provider() != Provider::Null
@@ -433,6 +455,8 @@ impl Instance {
 
 #[derive(Debug, Clone)]
 pub(crate) enum AdapterInner {
+    #[cfg(feature = "native")]
+    Native(Box<pragma_rhi_vk::Adapter>),
     #[cfg(feature = "wgpu")]
     Wgpu(wgpu::Adapter),
     Null(NullConfig),
@@ -505,6 +529,8 @@ impl Adapter {
     #[must_use]
     pub fn features(&self) -> DeviceFeatures {
         match &self.inner {
+            #[cfg(feature = "native")]
+            AdapterInner::Native(_) => DeviceFeatures::empty(),
             AdapterInner::Null(_) => DeviceFeatures::all(),
             #[cfg(feature = "wgpu")]
             AdapterInner::Wgpu(adapter) => {
@@ -605,6 +631,10 @@ impl Adapter {
         }
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
+            #[cfg(feature = "native")]
+            AdapterInner::Native(a) => {
+                DeviceBackend::Native(Box::new(a.open().map_err(crate::backend::native_error)?))
+            }
             #[cfg(feature = "wgpu")]
             AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
                 adapter,

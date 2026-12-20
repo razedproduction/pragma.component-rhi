@@ -38,7 +38,15 @@ and preserve Vulkan bit 0 and Null bit 2.
 V0 implements provider selection and loader version checks. With defaults
 off, legacy construction enumerates only enabled Null. Native is opt-in even
 in a native-only build. A successful loader probe does not imply a device.
-The native path reports unavailable enumeration until V1.
+V1 enumerates Vulkan 1.2 adapters with timeline support and opens independent
+headless devices. Only buffer operations are implemented. The native leaf
+checks IDs independently of the facade. Each queue rotates three command
+pools and waits only for the chosen slot or an accessed buffer on reuse.
+Dedicated host-visible allocations use whole-allocation cache maintenance
+and zero initialization. Queue writes wait for prior accesses to the buffer.
+Submission places a global transfer dependency before each command and a
+host dependency at the end. Only a successful submit commits the slot, last
+uses and upload belt. See decisions #36–37 for budgets and tradeoffs.
 
 ## Consumer contracts
 
@@ -77,7 +85,7 @@ even when callers bypass the front end. Share checked types through a lower
 leaf if necessary. Neither lower layer may depend on the facade.
 
 The approved unsafe budget covers native Vulkan implementation only. Retain
-`#![forbid(unsafe_code)]` in the facade and Null. Decisions #34 and #35 amend
+`#![forbid(unsafe_code)]` in the facade and Null. Decisions #34–36 amend
 #6 and #8. Audit each file against the PR base in `layers.toml`. Require local `// SAFETY:` arguments for ownership, synchronization,
 pointer validity and lifetimes. Unwind partial construction in reverse
 dependency order. Keep the loader alive through the final native call.
