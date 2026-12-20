@@ -293,6 +293,45 @@ their own decision and evidence before a consumer depends on them.
   policy and renderer retains the 1.x path. The probe blocks the queue and
   creates transient resources, so keep it outside callbacks and frame loops.
 
+### Coordinator review follow-up — 2026-12-21
+
+- Corrections `c8852fc..1eed272` on `codex/rhi-v2`, full code range
+  `9805e0a..1eed272`. Decisions #41–42 supersede the original assumptions
+  about automatic compression and unconditional queue retirement.
+- Native now reports only supported probe formats. Request TILE_BC1 and
+  TILE_ASTC_4X4 independently. General compression bits do not enable the
+  probe. Null accepted each and both, and rejected use without the proper
+  bit. Both hardware runs below advertised only TILE_BC1, rejected ASTC
+  and combined requests, rejected general compression requests, and
+  required explicit BC1 opt-in. The lower default open rejected both.
+- An inconclusive queue wait returns NativeQueueWait with the Vulkan code.
+  Injected host allocation errors after the first and second submissions.
+  Verified a closed epoch, retained handles and dead buffer, failed polling
+  and failed subsequent allocation. Injected a device drain failure on the
+  second teardown and completed the fallback queue drain. Miri covered
+  the retirement predicate, including device loss and unknown errors.
+  A double drain failure retains the native allocation graph until process
+  exit. This exceptional leak path was reviewed but not forced on a live GPU.
+- Repeated Windows native runs with synchronization validation on NVIDIA
+  GTX 650 (30.0.14.7514) and lavapipe (Mesa 26.3.2, LLVM 23.1.7).
+  Both passed exact RGBA8 and BC1 CPU comparisons, restart without slangc,
+  native headless transfer and the 11 leaf tests including fault injection.
+  The non-coherent hardware probe explicitly skipped on both. V1 hardware
+  coverage and positive Vulkan ASTC coverage remain open.
+- CI checks each of the leaf, headless and shader logs for active sync
+  validation. All six local logs passed. A real layer run with sync disabled
+  and a loader-only fixture failed the check as intended. Verified the older
+  validation 1.3.275 enable-list syntax against source and a fixture.
+  Compared the SPIRV-Headers revision to the pinned SPIRV-Tools DEPS,
+  extracted both archives, configured CMake with an explicit include root,
+  built spirv-val on Windows and validated the packaged Vulkan 1.2 output.
+  Linux CI remains unexecuted locally. No publication or consumer changes.
+- Passed fmt, all-feature workspace Clippy with warnings denied, 290 tests
+  including doctests, eight host Miri tests and the base audit against
+  c8852fc. No unsafe count change. The two purity allowances are inherited.
+  Rust 1.88 all-target checking, strict rustdoc, Null-only and default
+  checks and facade semver against 9805e0a passed.
+
 ## V2a — Component compute foundation
 
 Prerequisite for Physis M9. See [component compute](architecture.md#component-compute).
