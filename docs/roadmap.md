@@ -3,7 +3,8 @@
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
 **Target** — [2.0 architecture](architecture.md) with direct Vulkan through
 ash, Slang and Null. [Earlier milestones and reviews](#release-history)
-remain below. V1 adds headless buffer transfers. Non-coherent hardware coverage remains open.
+remain below. V1 adds headless transfers and V2 a checked integer kernel.
+Non-coherent hardware coverage remains open.
 
 ## Native Vulkan roadmap
 
@@ -233,13 +234,64 @@ their own decision and evidence before a consumer depends on them.
 - [ ] Use a standalone harness to compile packaged Slang on demand. Pin
       compiler distributions, check redistribution and runtime dependencies,
       and verify per-variant import closures. Run `spirv-val` in CI.
-- [ ] Close the [shader acceptance review](architecture.md#shader-acceptance)
+- [x] Close the [shader acceptance review](architecture.md#shader-acceptance)
       before exposing native modules. Test malformed modules, mismatched
       reflection, unsupported capabilities and binding errors on Null and
       Vulkan. Verify the safe API cannot bypass checks.
-- [ ] Run integer compute on the GTX 650 and lavapipe against CPU results.
+- [x] Run integer compute on the GTX 650 and lavapipe against CPU results.
       Cover descriptors, image transitions, storage hazards, views, padded
       rows, BC and ASTC negotiation and unsupported texture formats.
+
+### Local implementation review — 2026-12-21
+
+- Code range `9805e0a..39d7cba` on `codex/rhi-v2`. This follow-up records
+  results. No release, consumer edits, dependency or 1.x default changes.
+  The native feature adds `slang::prepare`, its startup error, an opaque
+  integer kernel, three tile formats and `Device::integer_tile`. The lower
+  crate checks the same ABI without exposing raw Vulkan or SPIR-V input.
+- Decisions #39–40 and the [bounds proof](architecture.md#shader-acceptance)
+  cover the single admitted Slang program. Inspected disassembly against
+  reflection and host descriptors. Tested mutation of every SPIR-V byte
+  including the capability, mismatched reflection, bad lengths and cache
+  key, private construction, and incorrect binding on both Null and Native.
+  Null reports no computed bytes. Any new program requires a new review.
+- Verified checksums for both x86-64 distributions of Slang 2026.24.2.
+  Staged the Windows package with licenses and notices, verified compiler
+  dependencies against the manifest and ran with only System32 on PATH.
+  Local SPIRV-Tools 1.4.370.0 accepted the generated binary for Vulkan 1.2.
+  Cold, warm, truncated and recovered calls were 1/0/1/0. A separate
+  process loaded the entry with a missing compiler. Also tested a missing
+  tool on a miss and successful use after failed cache publication.
+  Single Windows debug sample on GTX 650, excluding pipeline creation,
+  was 353 ms cold and 0.28 ms warm. No performance threshold claimed.
+- Native Vulkan, Windows x86-64, GTX 650 driver 30.0.14.7514 and Mesa
+  lavapipe 26.3.2 (llvmpipe LLVM 23.1.7 via VK_DRIVER_FILES). Both
+  matched all 512 bytes for RGBA8 and BC1 after two dependent dispatches,
+  including zero padding in both readback rows. Both rejected ASTC 4x4.
+  Successful ASTC copies remain untested. Used the V1 local loader and
+  validation settings. Both logs reported core and synchronization checks
+  without warnings, errors, VUIDs or hazards. Repeated native V1 transfers
+  and leaf tests. The GTX 650 again skipped non-coherent memory, leaving
+  that V1 hardware item open.
+- Five new FFI blocks only in `crates/pragma_rhi_vk/src/transfer/compute.rs`.
+  Unchanged 26 in transfer.rs and two in lib.rs. Zero facade, Null,
+  editor and test allocator sites. Base audit passed with the two inherited
+  purity allowances. Miri passed seven host tests and skipped hardware.
+- Passed fmt, workspace all-feature Clippy with warnings denied, all-feature
+  tests (289 including doctests), rustdoc with warnings denied and deny.
+  Rust 1.88 passed all-target tests and doctests, followed by final all-target
+  checking and a leaf test rerun after manifest and test refinements.
+- Facade tests passed for Null alone, native, wgpu and both providers.
+  Native normal dependencies excluded wgpu and pollster. Null rhi_sim
+  matched on one and eight workers. Semver against 9805e0a passed 229
+  checks with 31 skips. No reference golden baseline changed or rerun.
+- Linux packaging, CI spirv-val and the CI lavapipe job are configured
+  but have no cloud result. The first checkbox stays open. Linux archive
+  layout and checksum were inspected locally. No Linux runtime was run.
+  No general shader compiler API, frame-path performance claim, persistent
+  driver data or consumer integration. Audio and Physis retain CPU fallback
+  policy and renderer retains the 1.x path. The probe blocks the queue and
+  creates transient resources, so keep it outside callbacks and frame loops.
 
 ## V2a — Component compute foundation
 
