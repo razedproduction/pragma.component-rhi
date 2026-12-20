@@ -122,17 +122,58 @@ fn exercise(provider: Provider) -> Result {
             );
         }
     }
-    let req = Request::default();
+    // A worker can defer delivery while the CPU continues to supply results.
+    // No queue access, allocation or waiting belongs in the callback.
+    let req = Request {
+        workload: 9,
+        tick: 41,
+        pass: 3,
+        timestamps: caps.timestamps,
+        ..Default::default()
+    };
     let Submission::Queued(a) = device.submit_scan(req, &[1])? else {
         return Err("first".into());
     };
-    let Submission::Queued(b) = device.submit_scan(req, &[3])? else {
+    let Submission::Queued(b) = device.submit_scan(Request { tick: 42, ..req }, &[3])? else {
         return Err("second".into());
     };
-    assert!(matches!(device.submit_scan(req, &[])?, Submission::Busy));
+    let mut delivered = [0; 4];
+    for (tick, value) in (43u32..).zip(&mut delivered) {
+        let input = [tick, tick.checked_add(1).ok_or("tick overflow")?];
+        match device.submit_scan(
+            Request {
+                tick: u64::from(tick),
+                ..req
+            },
+            &input,
+        )? {
+            Submission::Busy => *value = input.into_iter().find(|x| x & 1 != 0).ok_or("CPU")?,
+            _ => return Err("overwrote an outstanding result".into()),
+        }
+    }
+    assert_eq!(delivered, [43, 45, 45, 47]);
     device.cancel_scan(a)?;
     assert!(device.poll_scan(a).is_err());
     assert!(second.poll_scan(b).is_err());
+    let start = Instant::now();
+    loop {
+        if let Some(late) = device.poll_scan(b)? {
+            assert_eq!(
+                (late.request.workload, late.request.tick, late.request.pass),
+                (9, 42, 3)
+            );
+            assert_eq!(late.nanos.is_some(), caps.timestamps);
+            assert_eq!(late.compact.first(), Some(&3));
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("late query timeout".into());
+        }
+        std::thread::yield_now();
+    }
+    let Submission::Queued(b) = device.submit_scan(req, &[7])? else {
+        return Err("recovery".into());
+    };
     device.simulate_device_loss();
     assert!(matches!(device.poll_scan(b), Err(RhiError::DeviceLost)));
     Ok(())
