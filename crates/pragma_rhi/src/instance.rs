@@ -498,6 +498,12 @@ bitflags::bitflags! {
         const TEXTURE_COMPRESSION_BC = 1;
         /// ASTC low dynamic range block compression.
         const TEXTURE_COMPRESSION_ASTC = 2;
+        /// BC1 RGBA UNORM for the integer probe only. No general BC support.
+        #[cfg(feature="native")]
+        const TILE_BC1 = 4;
+        /// ASTC 4x4 LDR for the integer probe only. No general ASTC support.
+        #[cfg(feature="native")]
+        const TILE_ASTC_4X4 = 8;
     }
 }
 
@@ -530,7 +536,13 @@ impl Adapter {
     pub fn features(&self) -> DeviceFeatures {
         match &self.inner {
             #[cfg(feature = "native")]
-            AdapterInner::Native(_) => DeviceFeatures::empty(),
+            AdapterInner::Native(a) => {
+                let tiles = a.tile_features();
+                let mut flags = DeviceFeatures::empty();
+                flags.set(DeviceFeatures::TILE_BC1, tiles.bc1);
+                flags.set(DeviceFeatures::TILE_ASTC_4X4, tiles.astc_4x4);
+                flags
+            }
             AdapterInner::Null(_) => DeviceFeatures::all(),
             #[cfg(feature = "wgpu")]
             AdapterInner::Wgpu(adapter) => {
@@ -624,17 +636,22 @@ impl Adapter {
         desc: &DeviceDescriptor<'_>,
         features: DeviceFeatures,
     ) -> Result<Device, RhiError> {
-        if !self.features().contains(features) {
+        let supported = self.features();
+        if !supported.contains(features) {
             return Err(RhiError::UnsupportedFeatures(
-                features.difference(self.features()),
+                features.difference(supported),
             ));
         }
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
             #[cfg(feature = "native")]
-            AdapterInner::Native(a) => {
-                DeviceBackend::Native(Box::new(a.open().map_err(crate::backend::native_error)?))
-            }
+            AdapterInner::Native(a) => DeviceBackend::Native(Box::new(
+                a.open_with_tiles(pragma_rhi_vk::TileFeatures {
+                    bc1: features.contains(DeviceFeatures::TILE_BC1),
+                    astc_4x4: features.contains(DeviceFeatures::TILE_ASTC_4X4),
+                })
+                .map_err(crate::backend::native_error)?,
+            )),
             #[cfg(feature = "wgpu")]
             AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
                 adapter,

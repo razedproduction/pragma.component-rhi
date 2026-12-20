@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod slang;
 mod transfer;
 pub use slang::load_integer;
-pub use transfer::compute::{IntegerKernel, Tile};
+pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::{Adapter, Device, Transfer};
 
 /// Native startup and transfer failures.
@@ -35,6 +35,9 @@ pub enum Error {
     /// A native call failed.
     #[error("Vulkan error {0}")]
     Driver(i32),
+    /// Completion could not be established. This epoch is closed.
+    #[error("Vulkan queue wait failed ({0}), device epoch closed")]
+    QueueWait(i32),
     /// Lost device epoch.
     #[error("Vulkan device lost")]
     Lost,

@@ -244,10 +244,22 @@ buffer, a single-level, single-layer view and a private two-submit sequence.
 A storage dependency separates the dispatches. A transfer dependency orders
 the image upload, which initializes every block before the second submission
 changes that subresource from transfer destination to transfer source.
-Failure discards private state. The buffer starts zeroed, so two 64-byte
+A rejected submission publishes no state. An inconclusive queue wait
+returns `NativeQueueWait` and closes the epoch. The device holds all probe
+resources until teardown confirms completion or Vulkan device loss.
+If both the device and sole queue drains fail without confirming loss,
+the raw objects, instance and loader remain live until process exit.
+The buffer starts zeroed, so two 64-byte
 rows at pitch 128 leave zero padding. Both submissions wait on the owning
 queue before releasing resources. Use this during loading only. No general
 native resource or command graph support for images or pipelines is implied.
+
+With the native feature, query `Adapter::features` and pass only the desired
+`DeviceFeatures::TILE_BC1` and/or `TILE_ASTC_4X4` to
+`request_device_with_features`. The default enables neither. Both Null and
+Native require these specific flags, independently of general texture
+features. Native does not advertise general BC or ASTC support. The lower
+API uses `Adapter::tile_features` and `open_with_tiles` for the same contract.
 
 Run `python tools/package_slang.py` from the workspace root to stage the
 compiler and notices under `target/slang`. The packaging compile checks the

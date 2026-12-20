@@ -1,7 +1,7 @@
 //! Checked Slang startup for the single V2 compute variant.
 //! The installation is trusted executable code. The cache is disposable.
 use crate::{
-    Device, RhiError,
+    Device, DeviceFeatures, RhiError,
     backend::{DeviceBackend, native_error},
 };
 use pragma_core::tasks::Executor;
@@ -35,6 +35,8 @@ pub fn prepare(
 impl Device {
     /// Validate the storage binding on Null or run the checked tile on
     /// Native. Null returns no shader output. Requires binding zero.
+    /// Request [`DeviceFeatures::TILE_BC1`] or [`DeviceFeatures::TILE_ASTC_4X4`]
+    /// explicitly for compressed probes, including on Null.
     pub fn integer_tile(
         &mut self,
         k: &IntegerKernel,
@@ -44,6 +46,14 @@ impl Device {
     ) -> Result<Option<Vec<u8>>, RhiError> {
         if binding != 0 {
             return Err(RhiError::NativeUnsupported("integer storage binding"));
+        }
+        let required = match tile {
+            Tile::Rgba => DeviceFeatures::empty(),
+            Tile::Bc1 => DeviceFeatures::TILE_BC1,
+            Tile::Astc => DeviceFeatures::TILE_ASTC_4X4,
+        };
+        if !self.features().contains(required) {
+            return Err(RhiError::UnsupportedFeatures(required));
         }
         match &mut self.backend {
             DeviceBackend::Null(d) if d.is_lost() => Err(RhiError::DeviceLost),

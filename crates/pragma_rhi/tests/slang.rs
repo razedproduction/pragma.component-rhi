@@ -43,17 +43,61 @@ fn exercise(provider: Provider, kernel: &IntegerKernel) -> Result {
         expected.extend_from_within(row);
         expected.extend([0; 64]);
     }
-    for tile in [Tile::Rgba, Tile::Bc1, Tile::Astc] {
-        match device.integer_tile(kernel, 0, &input, tile) {
-            Ok(None) => assert_eq!(provider, Provider::Null),
-            Ok(Some(bytes)) => {
+    let bc = DeviceFeatures::TILE_BC1;
+    let astc = DeviceFeatures::TILE_ASTC_4X4;
+    let supported = adapter.features();
+    eprintln!("supported {supported:?}");
+    if provider == Provider::Native {
+        assert!(!supported.intersects(
+            DeviceFeatures::TEXTURE_COMPRESSION_BC | DeviceFeatures::TEXTURE_COMPRESSION_ASTC
+        ));
+    } else {
+        assert!(supported.contains(bc | astc));
+    }
+    assert!(device.features().is_empty());
+    let check = |d: &mut Device, tile| -> Result {
+        match d.integer_tile(kernel, 0, &input, tile)? {
+            None => assert_eq!(provider, Provider::Null),
+            Some(bytes) => {
+                assert_eq!(provider, Provider::Native);
                 assert_eq!(bytes, expected);
                 eprintln!("{tile:?} exact");
             }
-            Err(RhiError::NativeUnsupported("texture format")) if !matches!(tile, Tile::Rgba) => {
-                eprintln!("{tile:?} unsupported")
+        }
+        Ok(())
+    };
+    check(&mut device, Tile::Rgba)?;
+    for (flag, tile) in [(bc, Tile::Bc1), (astc, Tile::Astc)] {
+        assert_eq!(
+            device.integer_tile(kernel, 0, &input, tile),
+            Err(RhiError::UnsupportedFeatures(flag))
+        );
+    }
+    for requested in [
+        bc,
+        astc,
+        bc | astc,
+        DeviceFeatures::TEXTURE_COMPRESSION_BC,
+        DeviceFeatures::TEXTURE_COMPRESSION_ASTC,
+    ] {
+        let result = adapter.request_device_with_features(&DeviceDescriptor::default(), requested);
+        if !supported.contains(requested) {
+            assert!(
+                matches!(result,Err(RhiError::UnsupportedFeatures(missing)) if missing==requested.difference(supported))
+            );
+            continue;
+        }
+        let mut enabled = result?;
+        assert_eq!(enabled.features(), requested);
+        for (flag, tile) in [(bc, Tile::Bc1), (astc, Tile::Astc)] {
+            if requested.contains(flag) {
+                check(&mut enabled, tile)?;
+            } else {
+                assert_eq!(
+                    enabled.integer_tile(kernel, 0, &input, tile),
+                    Err(RhiError::UnsupportedFeatures(flag))
+                );
             }
-            Err(e) => return Err(e.into()),
         }
     }
     Ok(())

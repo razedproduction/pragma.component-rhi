@@ -1,5 +1,5 @@
 //! One closed, audited compute profile. See decision #39.
-use super::{BUDGET, Device, Error};
+use super::{Adapter, BUDGET, Device, Error};
 use ash::vk;
 
 const CODE: &[u8] = include_bytes!("../../shaders/integer.spv");
@@ -38,8 +38,16 @@ pub enum Tile {
     Astc,
 }
 
+/// Independent optional formats for the integer probe only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileFeatures {
+    /// BC1 RGBA UNORM.
+    pub bc1: bool,
+    /// ASTC 4x4 LDR UNORM.
+    pub astc_4x4: bool,
+}
 #[derive(Default)]
-struct Handles {
+pub(super) struct Handles {
     pool: vk::CommandPool,
     descriptors: vk::DescriptorPool,
     set: vk::DescriptorSetLayout,
@@ -51,15 +59,28 @@ struct Handles {
     memory: vk::DeviceMemory,
 }
 struct Probe<'a> {
-    d: &'a Device,
+    d: &'a mut Device,
+    pending: bool,
     h: Handles,
 }
 impl Drop for Probe<'_> {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        let r = &self.d.raw;
-        let h = &self.h;
-        // SAFETY: all submissions drained before returning, same owner and allocator.
+        let handles = std::mem::take(&mut self.h);
+        if self.pending {
+            // Close before release(id). No later operation may retire the buffer
+            // against the unrelated transfer timeline or overwrite this slot.
+            self.d.lost = true;
+            self.d.pending_probe = Some(handles);
+        } else {
+            handles.destroy(&self.d.raw);
+        }
+    }
+}
+impl Handles {
+    #[allow(unsafe_code)]
+    pub(super) fn destroy(self, r: &ash::Device) {
+        let h = self;
+        // SAFETY: never submitted, drained or lost. Same owner and allocator.
         // Partial initialization leaves nullable destruction arguments null.
         unsafe {
             r.destroy_command_pool(h.pool, None);
@@ -84,6 +105,11 @@ impl Device {
         input: &[u8; 256],
         tile: Tile,
     ) -> Result<Vec<u8>, Error> {
+        if matches!(tile, Tile::Bc1) && !self.tiles.bc1
+            || matches!(tile, Tile::Astc) && !self.tiles.astc_4x4
+        {
+            return Err(Error::UnsupportedTile);
+        }
         let (id, _) = self.allocate_with(512, false, true)?;
         let result = self.run(|d| {
             d.write(id, 0, input)?;
@@ -91,6 +117,7 @@ impl Device {
             Probe {
                 d,
                 h: Handles::default(),
+                pending: false,
             }
             .execute(k, buffer, tile)?;
             d.read(id, 0, 512)
@@ -99,25 +126,26 @@ impl Device {
         result
     }
 }
-impl Probe<'_> {
+impl Adapter {
+    /// Probe-only support including format, extent and usage checks.
+    pub fn tile_features(&self) -> TileFeatures {
+        TileFeatures {
+            bc1: self.tile_profile(Tile::Bc1).is_ok(),
+            astc_4x4: self.tile_profile(Tile::Astc).is_ok(),
+        }
+    }
     #[allow(unsafe_code)]
-    fn execute(&mut self, _: &IntegerKernel, b: vk::Buffer, tile: Tile) -> Result<(), Error> {
-        let a = &self.d.adapter;
-        let l = a.props.limits;
+    pub(super) fn tile_profile(
+        &self,
+        tile: Tile,
+    ) -> Result<(vk::Format, u32, u32, vk::ImageUsageFlags), Error> {
+        let a = self;
         let (format, width, height) = match tile {
             Tile::Rgba => (vk::Format::R8G8B8A8_UNORM, 16, 2),
             Tile::Bc1 if a.compression.0 => (vk::Format::BC1_RGBA_UNORM_BLOCK, 32, 8),
             Tile::Astc if a.compression.1 => (vk::Format::ASTC_4X4_UNORM_BLOCK, 16, 8),
             _ => return Err(Error::UnsupportedTile),
         };
-        if l.max_storage_buffer_range < 256
-            || l.max_compute_work_group_invocations < 8
-            || !matches!(l.max_compute_work_group_size, [8..=u32::MAX, _, _])
-            || !matches!(l.max_compute_work_group_count, [8..=u32::MAX, _, _])
-            || self.d.buffers.len() >= l.max_memory_allocation_count.min(4096) as usize
-        {
-            return Err(Error::Unavailable);
-        }
         let usage = vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED;
@@ -144,6 +172,23 @@ impl Probe<'_> {
         if caps.max_extent.width < width || caps.max_extent.height < height {
             return Err(Error::UnsupportedTile);
         }
+        Ok((format, width, height, usage))
+    }
+}
+impl Probe<'_> {
+    #[allow(unsafe_code)]
+    fn execute(&mut self, _: &IntegerKernel, b: vk::Buffer, tile: Tile) -> Result<(), Error> {
+        let a = &self.d.adapter;
+        let l = a.props.limits;
+        if l.max_storage_buffer_range < 256
+            || l.max_compute_work_group_invocations < 8
+            || !matches!(l.max_compute_work_group_size, [8..=u32::MAX, _, _])
+            || !matches!(l.max_compute_work_group_count, [8..=u32::MAX, _, _])
+            || self.d.buffers.len() >= l.max_memory_allocation_count.min(4096) as usize
+        {
+            return Err(Error::Unavailable);
+        }
+        let (format, width, height, usage) = a.tile_profile(tile)?;
         let extent = vk::Extent3D {
             width,
             height,
@@ -363,14 +408,85 @@ impl Probe<'_> {
                     &[vk::SubmitInfo::default().command_buffers(&[cmd])],
                     vk::Fence::null(),
                 )?;
-                loop {
-                    match r.queue_wait_idle(queue) {
-                        Ok(()) => break,
-                        Err(vk::Result::ERROR_DEVICE_LOST) => return Err(Error::Lost),
-                        Err(_) => std::thread::yield_now(),
+                self.pending = true;
+                #[cfg(test)]
+                let injected = super::fault(if cmd == first {
+                    super::Fault::FirstWait
+                } else {
+                    super::Fault::SecondWait
+                })
+                .is_err();
+                #[cfg(not(test))]
+                let injected = false;
+                let status = if injected {
+                    Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+                } else {
+                    r.queue_wait_idle(queue)
+                };
+                self.pending = !super::retired(status);
+                status.map_err(|e| {
+                    if self.pending {
+                        Error::QueueWait(e.as_raw())
+                    } else {
+                        Error::Lost
                     }
-                }
+                })?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::{FAILURE, Fault, retired};
+    #[test]
+    fn drain_requires_positive_evidence() {
+        assert!(retired(Ok(())));
+        assert!(retired(Err(vk::Result::ERROR_DEVICE_LOST)));
+        for e in [
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_UNKNOWN,
+        ] {
+            assert!(!retired(Err(e)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan 1.2 with timelines"]
+    fn failed_wait_retains_the_whole_submission() -> Result<(), Error> {
+        let a = crate::Loader::load()?
+            .try_adapters()?
+            .into_iter()
+            .next()
+            .ok_or(Error::Unavailable)?;
+        let kernel = IntegerKernel::check(CODE, REFLECTION, 0)?;
+        for site in [Fault::FirstWait, Fault::SecondWait] {
+            let mut d = a.open()?;
+            for tile in [Tile::Bc1, Tile::Astc] {
+                assert!(matches!(
+                    d.integer_tile(&kernel, &[0; 256], tile),
+                    Err(Error::UnsupportedTile)
+                ));
+            }
+            FAILURE.set(Some(site));
+            assert!(matches!(
+                d.integer_tile(&kernel, &[0; 256], Tile::Rgba),
+                Err(Error::QueueWait(code)) if code == vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw()
+            ));
+            assert!(d.is_lost());
+            assert!(d.pending_probe.is_some());
+            assert_eq!(d.buffers.len(), 1);
+            assert!(d.buffers.values().all(|b| b.dead));
+            assert!(matches!(d.poll(None), Err(Error::Lost)));
+            assert!(matches!(d.allocate(16), Err(Error::Lost)));
+            if site == Fault::SecondWait {
+                FAILURE.set(Some(Fault::DeviceDrain));
+            }
+            drop(d);
+            assert!(FAILURE.get().is_none());
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
-use super::Error;
+use super::{Error, TileFeatures};
 pub(crate) mod compute;
 use ash::vk;
 use std::{
@@ -148,16 +148,26 @@ impl Adapter {
         )
     }
     /// Create an independent headless device.
-    #[allow(unsafe_code)]
     pub fn open(&self) -> Result<Device, Error> {
+        self.open_with_tiles(TileFeatures::default())
+    }
+    /// Enable exactly the requested compressed probe formats.
+    #[allow(unsafe_code)]
+    pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
+        if tiles.bc1 {
+            self.tile_profile(compute::Tile::Bc1)?;
+        }
+        if tiles.astc_4x4 {
+            self.tile_profile(compute::Tile::Astc)?;
+        }
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(self.family)
             .queue_priorities(&[1.0])];
         let mut timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let enabled = vk::PhysicalDeviceFeatures::default()
-            .texture_compression_bc(self.compression.0)
-            .texture_compression_astc_ldr(self.compression.1);
+            .texture_compression_bc(tiles.bc1)
+            .texture_compression_astc_ldr(tiles.astc_4x4);
         let info = vk::DeviceCreateInfo::default()
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
@@ -181,6 +191,8 @@ impl Adapter {
             completed: 0,
             allocated: 0,
             lost: false,
+            tiles,
+            pending_probe: None,
         };
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -257,6 +269,8 @@ pub struct Device {
     completed: u64,
     allocated: u64,
     lost: bool,
+    tiles: TileFeatures,
+    pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -267,13 +281,34 @@ impl std::fmt::Debug for Device {
             .finish_non_exhaustive()
     }
 }
+// An allocation failure while waiting says nothing about queue progress.
+fn retired(status: Result<(), vk::Result>) -> bool {
+    matches!(status, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST))
+}
 impl Drop for Device {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
-            let _ = self.raw.device_wait_idle();
+            // The one requested queue owns every submission. Try that queue
+            // once if the global drain fails without establishing loss.
+            #[cfg(test)]
+            let injected = fault(Fault::DeviceDrain).is_err();
+            #[cfg(not(test))]
+            let injected = false;
+            if (injected || !retired(self.raw.device_wait_idle()))
+                && !retired(self.raw.queue_wait_idle(self.queue))
+            {
+                // Raw ash handles have no destructors. Keep the instance and loader
+                // live too if even the final drain cannot prove retirement.
+                std::mem::forget(Arc::clone(&self.adapter.runtime));
+                return;
+            }
+            if let Some(h) = self.pending_probe.take() {
+                h.destroy(&self.raw);
+            }
+
             for slot in &self.slots {
                 self.raw.destroy_command_pool(slot.pool, None)
             }
@@ -747,6 +782,9 @@ enum Fault {
     Bound,
     Flush,
     Submit,
+    FirstWait,
+    SecondWait,
+    DeviceDrain,
 }
 #[cfg(test)]
 thread_local! { static FAILURE:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)}; }
