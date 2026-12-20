@@ -6,6 +6,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Specify planned headless GPU compute, shared buffers and asynchronous
+  readback for Physis and other components.
+
 - Document the Vulkan-only 2.0 design, Slang startup caches and migration gates.
   The 1.x runtime and public API are unchanged.
 

@@ -12,6 +12,7 @@ remain below. V0–V6 are planned. No native implementation is claimed here.
 | V0 | Safe backend boundary | Provider matrix and audit |
 | V1 | Headless transfer | Exact readback and retirement |
 | V2 | Slang and compute | Checked module and integer output |
+| V2a | Shared component compute | Headless kernels, bounded transfers and CPU comparison |
 | V3 | Graphics | Seven scenes and comparative timings |
 | V4 | Presentation and recovery | Window, loss and cache tests |
 | V5 | Renderer and engine | Offline cold and warm starts |
@@ -79,6 +80,37 @@ close a validation gate.
       Cover descriptors, image transitions, storage hazards, views, padded
       rows, BC and ASTC negotiation and unsupported texture formats.
 
+## V2a — Component compute foundation
+
+Prerequisite for Physis M9. See [component compute](architecture.md#component-compute).
+Use a standalone consumer before integrating any solver.
+
+- [ ] Run a headless Slang scan and compaction pipeline with direct and
+      indirect dispatch. Compare exact outputs with a CPU oracle for empty,
+      partial-group and multi-group inputs. Test invalid argument ranges,
+      excessive counts, storage limits and suballocation reuse hazards.
+- [ ] Exercise integer add, min, max and compare-exchange on storage buffers,
+      specialization variants, subgroup and portable paths, and asynchronous
+      timestamps where available. Report missing capabilities and fallback.
+- [ ] Test a bounded readback ring with delayed completion, saturation,
+      timeout, cancellation, device loss and stale epochs. Prove that the
+      simulation poll never waits or reuses in-flight storage.
+- [ ] Verify single-queue correctness first. Evaluate optional asynchronous
+      compute on suitable hardware after V3. Gate overlap on correct resource
+      transfers, completion accounting and measured benefit under graphics load.
+
+### Compute design review — 2026-12-20
+
+- Range `2052039..HEAD` on `codex/rhi-vulkan-design`. Documentation only.
+  Compared existing direct dispatch and async readback with Physis at
+  `48fbd2e1`, M9, solvers §3.4 and fault-tolerance §3.6.
+- The physics plan still names WGSL and Null compute execution. Before M9,
+  reconcile those assumptions in the physics repository with Slang and
+  component-owned CPU reference execution alongside Null. Do not count
+  validation-only dispatch as kernel coverage.
+- No implementation, GPU speedup or solver parity verified. Separate queue
+  availability and the workload size at which offload pays remain open.
+
 ## V3 — Graphics parity
 
 - [ ] Use traditional render passes and framebuffers. Port the seven golden
@@ -104,6 +136,15 @@ close a validation gate.
       fallback alone leaves persistence unverified.
 
 ## V5 — Consumer integration
+
+- [ ] Run compute and rendering on shared buffers without host readback.
+      Test compute-only startup without the renderer. Compare CPU and GPU
+      end-to-end costs at several workload sizes, including transfers and
+      frame impact. Record the crossover or retain CPU execution.
+- [ ] Exercise a Physis-style tick N to N+1 coupling harness with replayed
+      readiness, late results, CPU fallback and retry. Verify Strict state
+      is unaffected by GPU timing across worker counts. Record actual solver
+      acceptance in Physis M9 when available.
 
 - [ ] Port renderer `ShaderLibrary` imports, `ShaderDef` switches, source
       locations and embedded mip shaders. Test cycles, missing imports and
@@ -144,7 +185,8 @@ close a validation gate.
 ## Scope
 
 RHI owns backend-neutral validation, native execution and reusable shader
-tooling. The renderer owns materials, scenes, variants and high-level render
+tooling. Components own kernels, variants and fallback policy.
+The renderer owns materials, scenes and high-level render
 graphs. The engine owns startup, window events, input and the game loop.
 Asset loading, ECS integration and editor implementation stay outside RHI.
 There is no native DX12 milestone.

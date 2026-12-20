@@ -10,12 +10,14 @@ force until their replacements land with the corresponding milestones.
 ## System boundary
 
 ```text
-pragma.engine               startup, window events, recovery, FrameInput
-    └── renderer            passes, shader sources, variant manifest, assets
-          └── pragma_rhi    safe public API, validation, device tables, CommandGraph
-                ├── Null    deterministic validation and byte operations
-                └── pragma_rhi_vk
-                      └── ash → Vulkan loader → device
+pragma.engine               startup, shared device, recovery, FrameInput
+    ├── renderer            graphics passes and rendering kernels
+    ├── Physis              optional physics kernels and CPU equivalents
+    └── other components    optional compute workloads
+              ↓ shared public API
+pragma_rhi                  validation, device tables, CommandGraph
+    ├── Null                deterministic validation and byte operations
+    └── pragma_rhi_vk       ash → Vulkan loader → device
 
 pragma_core                 caller-owned pools, frame graph and blocking jobs
 ```
@@ -88,9 +90,57 @@ Keep the existing frames-in-flight bound and Null latency model. Apply
 backpressure at pool limits. Avoid device-wide idle waits in normal frames.
 Null executes transfers and clears. Shader execution requires a Vulkan test.
 
+## Component compute
+
+Compute must work without a renderer, window, swapchain or graphics pipeline.
+The host owns the device and submissions. A component supplies its own Slang
+kernels, resource requirements, variants and CPU implementation. It records
+passes using public RHI handles and declared graph accesses. The host resolves
+capabilities and budgets before enabling a workload. No component needs an
+ash dependency, private queue or worker thread. CPU-only builds can omit RHI.
+
+The 1.2 API already has compute pipelines, direct workgroup dispatch and
+asynchronous readback. The following extensions are planned for V2a.
+
+| Requirement | Contract |
+|---|---|
+| Large storage arenas | Check alignment, range limits and arithmetic. Use bounded suballocations. Permit physical reuse only after the previous range's last access is ordered and complete for reuse. |
+| GPU-generated counts | Add indirect dispatch with validated usage, offset, alignment and argument span. Bound generated counts to device limits before execution, including overflow and empty workloads. |
+| Kernel capabilities | Query integer storage atomics, subgroup operations and timestamp support. Supply a portable scan path without subgroups. Include specialization values in pipeline identity and predeclare quality variants. |
+| Shared GPU outputs | Order storage writes before subsequent compute, vertex, indirect or sampled reads. Pin the same device resources through the final consumer. Render-only outputs stay on the GPU. |
+| Scheduling | Start with one queue. Optional overlap needs measured benefit, per-queue completion tracking, semaphore dependencies and ownership transfers across exclusive queue families. Preserve graph order for conflicting accesses. |
+| Profiling | Read timestamp results asynchronously where supported. Report unavailable measurements explicitly. Include upload, synchronization and readback costs in CPU/GPU comparisons. |
+
+Use a bounded, reusable readback ring for small CPU results. Tag requests by
+device epoch, workload and source tick. Poll without waiting. Ring exhaustion
+returns backpressure. A dropped or timed-out result cannot release a slot
+still in GPU use. Discard stale generations and late duplicates. Keep timing
+policy in the consumer and record externally observed readiness and failures
+through FrameInput for replay.
+
+### Physis integration
+
+The target consumer is Physis M9 (physics decisions #24 and #25, solvers
+§3.4). Physis owns sort, scan, compaction, fixed-order reductions, grids and
+signed distance fields. Upload body proxies once per step. A dense wind field
+or particle grid can feed rendering directly and return only compact forces.
+
+Dispatch at tick N and poll at N+1. This is a consumption target, never a
+GPU deadline guarantee. Retain the last valid field if late. On a configured
+timeout, device loss, allocation or pipeline failure, switch the affected
+solver to its reduced-resolution CPU path at the next tick. Retry after
+backoff using fresh resources. Required graphics failures still fail startup.
+
+Keep authoritative rigid bodies and Strict gameplay on tier A CPU results.
+Only SameMachine and Local worlds may apply tier B GPU forces. Test tier B
+repeatability on the same GPU, driver and build using fixed-order reductions
+and bounded fixed-point accumulation. Tier C outputs never contribute forces.
+Null validates commands and simulates faults. Run component CPU references
+alongside Null for headless goldens. Only actual Vulkan runs verify kernels.
+
 ## Slang startup and cache ownership
 
-The renderer owns Slang sources and structural variants. The game ships their
+Each enabled component owns its Slang sources and structural variants. The game ships their
 manifest, transitive imports and a pinned platform build of `slangc` with
 runtime files and notices. Packaging verifies the import graph against the
 compiler. Resolve the tool and imports from the installation. Players need
@@ -133,7 +183,8 @@ input. Keep WGSL and naga on the reference path during migration. Native
 Slang output must not require a naga translation round trip.
 
 Discard invalid cache entries and compile once. On fresh failure return a
-typed error with variant, stage, entry point and source diagnostics. Begin
+typed error with variant, stage, entry point and source diagnostics. Route
+optional workloads to their declared CPU fallback. Begin
 gameplay only after required pipelines are ready. Prepare a new quality
 profile in a loading transition and keep the previous one on failure.
 
