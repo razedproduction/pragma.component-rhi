@@ -178,6 +178,35 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 
 ## V5b part A entries (native textures)
 
+### L-20 Native creates textures, views and samplers
+
+- **Change.** On the native provider `create_texture`, `create_texture_view`,
+  `create_sampler`, texture and sampler bind group layouts and groups, and the three
+  texture copies work instead of returning `NativeUnsupported` (DECISIONS #57). Native
+  adapters report `TEXTURE_COMPRESSION_BC` and `_ASTC` when the device has them, and they
+  must be requested as on the other providers. A format, size or usage the device does not
+  support is `RhiError::Backend` at creation, where Null succeeds. Views and samplers share
+  the device with limits of 16384 views and 4000 samplers; textures count toward the
+  512 MiB budget and the allocation count shared with buffers. Render commands and passes
+  still return `NativeUnsupported`.
+- **Affects.** Code that relied on the error to pick a fallback; renderer, ui.
+- **Rework.** Query `Adapter::features` and handle `RhiError::Backend` from texture
+  creation; do not use a failed `create_sampler` as a "no graphics" probe.
+- **Verify.** `crates/pragma_rhi/tests/textures.rs`.
+- **Status.** open.
+
+### L-21 Native rejects two cases the reference accepts
+
+- **Change.** (a) A texture-to-texture copy between compressed mips whose real sizes
+  differ inside the last block (for example mip 2 of an 8 by 8 BC1 texture into its mip 1)
+  is `RhiError::Backend` on native; Vulkan cannot express it without reading past a mip.
+  (b) `multisampled` texture bindings are `NativeUnsupported`.
+- **Affects.** Consumers that copy the smallest mips of compressed textures between
+  textures, or sample multisampled textures.
+- **Rework.** Copy such mips through a buffer; resolve before sampling.
+- **Verify.** `native_leaf_rejection_keeps_tracked_state`.
+- **Status.** open.
+
 ### L-22 Leaf binding and group types carry textures and samplers
 
 - **Change.** In the unpublished `pragma_rhi_vk`, `LayoutBinding::kind` is now

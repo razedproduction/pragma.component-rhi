@@ -37,6 +37,34 @@ fn device(provider: Provider) -> Result<Device> {
     Ok(adapter.request_device(&DeviceDescriptor::default())?)
 }
 
+/// Render commands are not translated yet (V5b part B).
+fn render_is_unsupported(d: &mut Device) -> Result {
+    let target = d.create_texture(&TextureDescriptor {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        ..Default::default()
+    })?;
+    let view = d.create_texture_view(target, &TextureViewDescriptor::default())?;
+    let mut encoder = CommandEncoder::new(None);
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    assert!(matches!(
+        d.submit([encoder.finish()]),
+        Err(RhiError::NativeUnsupported(_))
+    ));
+    d.destroy_texture_view(view)?;
+    d.destroy_texture(target)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Slot {
     ReadOnly,
@@ -415,10 +443,7 @@ fn native_matches_the_cpu_oracle() -> Result {
     let mut d = device(Provider::Native)?;
     let kit = Kit::new(&mut d)?;
     // Compute-only startup: nothing but buffers, layouts, groups and pipelines exists.
-    assert!(matches!(
-        d.create_sampler(&SamplerDescriptor::default()),
-        Err(RhiError::NativeUnsupported(_))
-    ));
+    render_is_unsupported(&mut d)?;
     for n in sizes() {
         let data = pseudo(n, n as u32 | 5);
         let sum = data.iter().fold(0u32, |a, w| a.wrapping_add(*w));

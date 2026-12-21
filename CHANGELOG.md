@@ -14,6 +14,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added (V5a)
 
+- Native textures, views, samplers and texture copies with per-subresource layout tracking,
+  texture and sampler bindings, BC and ASTC features, and the reviewed `texsample` and
+  `texstore` kernels (V5b part A, DECISIONS #57; breaks in docs/migration-2.0.md L-20 to L-22).
 - Native compute translator in `pragma_rhi_vk` (`transfer/dispatch.rs`, one new
   unsafe file, 7 sites) and a trusted-module registry with reviewed `reduce`,
   `scanblock`, `scanadd` and `particle` kernels beside `integer`

@@ -8,6 +8,8 @@
 mod convert;
 #[cfg(feature = "wgpu")]
 mod gpu;
+#[cfg(feature = "native")]
+mod native;
 mod null;
 mod texel;
 
@@ -26,8 +28,6 @@ pub(crate) use null::NullDevice;
 use gpu::{GpuBinding, GpuContext};
 
 use crate::binding::BindGroupLayoutEntry;
-#[cfg(feature = "native")]
-use crate::binding::{BindingType, BufferBindingType};
 use crate::pipeline::{ComputeKey, RenderKey};
 use crate::{
     Backend, BufferInfo, Color, Extent3d, IndexFormat, Operations, Origin3d, RhiError, SamplerInfo,
@@ -477,7 +477,10 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_texture(label, info, bytes).map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture")),
+            Self::Native(d) => d
+                .create_texture(&native::texture(info))
+                .map(Obj::Native)
+                .map_err(native_error),
             Self::Null(device) => device.allocate(bytes).map(Obj::Null),
         }
     }
@@ -496,9 +499,29 @@ impl DeviceBackend {
         match (self, obj) {
             #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(texture)) => texture.destroy(),
+            #[cfg(feature = "native")]
+            (Self::Native(d), Obj::Native(id)) => d.release_texture(id),
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
             #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => {}
+        }
+    }
+
+    /// Releases a view's backend object; a native view outlives its last submission.
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn destroy_texture_view(&mut self, obj: TextureViewObj) {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), Obj::Native(id)) = (self, obj) {
+            d.release_texture_view(id);
+        }
+    }
+
+    /// Releases a sampler's backend object, as [`Self::destroy_texture_view`].
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn destroy_sampler(&mut self, obj: SamplerObj) {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), Obj::Native(id)) = (self, obj) {
+            d.release_sampler(id);
         }
     }
 
@@ -514,7 +537,10 @@ impl DeviceBackend {
                 .create_texture_view(label, wgpu_of(texture)?, info)
                 .map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture_view")),
+            Self::Native(d) => d
+                .create_texture_view(native_id(texture)?, &native::view(info))
+                .map(Obj::Native)
+                .map_err(native_error),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -528,7 +554,10 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_sampler(label, info).map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_sampler")),
+            Self::Native(d) => d
+                .create_sampler(&native::sampler(info))
+                .map(Obj::Native)
+                .map_err(native_error),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -568,32 +597,29 @@ impl DeviceBackend {
             Self::Native(d) => {
                 let mut bindings = smallvec::SmallVec::<[pragma_rhi_vk::LayoutBinding; 8]>::new();
                 for entry in entries {
-                    let BindingType::Buffer {
-                        ty,
-                        has_dynamic_offset,
-                        ..
-                    } = entry.ty
-                    else {
-                        return Err(RhiError::NativeUnsupported("texture and sampler bindings"));
-                    };
-                    let kind = match ty {
-                        BufferBindingType::Uniform => pragma_rhi_vk::BufferKind::Uniform,
-                        BufferBindingType::Storage { .. } => pragma_rhi_vk::BufferKind::Storage,
-                    };
+                    let (kind, dynamic) = native::binding(entry.ty)?;
+                    let stages = pragma_rhi_vk::Stages::new(
+                        entry.visibility.contains(ShaderStages::COMPUTE),
+                        entry.visibility.contains(ShaderStages::VERTEX),
+                        entry.visibility.contains(ShaderStages::FRAGMENT),
+                    );
                     bindings.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
                         bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
                             .unwrap_or(u64::MAX),
                     })?;
-                    bindings.push(pragma_rhi_vk::LayoutBinding::new(
-                        entry.binding,
-                        kind,
-                        has_dynamic_offset,
-                        pragma_rhi_vk::Stages::new(
-                            entry.visibility.contains(ShaderStages::COMPUTE),
-                            entry.visibility.contains(ShaderStages::VERTEX),
-                            entry.visibility.contains(ShaderStages::FRAGMENT),
-                        ),
-                    ));
+                    bindings.push(match kind {
+                        pragma_rhi_vk::BindingKind::Buffer(buffer) => {
+                            pragma_rhi_vk::LayoutBinding::new(
+                                entry.binding,
+                                buffer,
+                                dynamic,
+                                stages,
+                            )
+                        }
+                        other => {
+                            pragma_rhi_vk::LayoutBinding::resource(entry.binding, other, stages)
+                        }
+                    });
                 }
                 if bindings.is_empty() {
                     return Err(RhiError::NativeUnsupported("empty bind group layout"));
@@ -638,19 +664,24 @@ impl DeviceBackend {
             Self::Native(d) => {
                 let mut list = smallvec::SmallVec::<[pragma_rhi_vk::GroupEntry; 8]>::new();
                 for (binding, bound) in entries {
-                    let BoundObj::Buffer { obj, offset, size } = bound else {
-                        return Err(RhiError::NativeUnsupported("texture and sampler bindings"));
-                    };
                     list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
                         bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
                             .unwrap_or(u64::MAX),
                     })?;
-                    list.push(pragma_rhi_vk::GroupEntry::new(
-                        *binding,
-                        native_id(obj)?,
-                        *offset,
-                        size.get(),
-                    ));
+                    list.push(match *bound {
+                        BoundObj::Buffer { obj, offset, size } => pragma_rhi_vk::GroupEntry::new(
+                            *binding,
+                            native_id(obj)?,
+                            offset,
+                            size.get(),
+                        ),
+                        BoundObj::Sampler(obj) => {
+                            pragma_rhi_vk::GroupEntry::sampler(*binding, native_id(obj)?)
+                        }
+                        BoundObj::TextureView(obj) => {
+                            pragma_rhi_vk::GroupEntry::view(*binding, native_id(obj)?)
+                        }
+                    });
                 }
                 d.create_bind_group(native_id(layout)?, &list)
                     .map(Obj::Native)
@@ -1017,6 +1048,31 @@ fn native_execute(
     }
 }
 
+/// A texture copy's extent, or nothing when it moves nothing.
+#[cfg(feature = "native")]
+fn copy_size(size: crate::Extent3d) -> Option<[u32; 3]> {
+    let size = [size.width, size.height, size.depth_or_array_layers];
+    (!size.contains(&0)).then_some(size)
+}
+
+#[cfg(feature = "native")]
+fn buffer_layout(region: &BufRegion<'_>) -> pragma_rhi_vk::BufferLayout {
+    pragma_rhi_vk::BufferLayout::new(
+        region.layout.offset,
+        region.bytes_per_row,
+        region.rows_per_image,
+    )
+}
+
+#[cfg(feature = "native")]
+fn texture_point(region: &TexRegion<'_>) -> Result<pragma_rhi_vk::TexturePoint, RhiError> {
+    Ok(pragma_rhi_vk::TexturePoint::new(
+        native_id(region.obj)?,
+        region.mip,
+        [region.origin.x, region.origin.y, region.origin.z],
+    ))
+}
+
 /// Resolves the validated batches into the device's recorded stream.
 #[cfg(feature = "native")]
 fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
@@ -1068,7 +1124,48 @@ fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result
                     .map_err(native_error)?;
                 }
             }
-            _ => return Err(RhiError::NativeUnsupported("texture and render commands")),
+            Op::CopyBufferToTexture { src, dst, size } => {
+                if let Some(size) = copy_size(*size) {
+                    put(
+                        d,
+                        Command::ToTexture {
+                            src: native_id(src.obj)?,
+                            layout: buffer_layout(src),
+                            dst: texture_point(dst)?,
+                            size,
+                        },
+                    )
+                    .map_err(native_error)?;
+                }
+            }
+            Op::CopyTextureToBuffer { src, dst, size } => {
+                if let Some(size) = copy_size(*size) {
+                    put(
+                        d,
+                        Command::FromTexture {
+                            src: texture_point(src)?,
+                            dst: native_id(dst.obj)?,
+                            layout: buffer_layout(dst),
+                            size,
+                        },
+                    )
+                    .map_err(native_error)?;
+                }
+            }
+            Op::CopyTextureToTexture { src, dst, size } => {
+                if let Some(size) = copy_size(*size) {
+                    put(
+                        d,
+                        Command::CopyTexture {
+                            src: texture_point(src)?,
+                            dst: texture_point(dst)?,
+                            size,
+                        },
+                    )
+                    .map_err(native_error)?;
+                }
+            }
+            Op::RenderPass(_) => return Err(RhiError::NativeUnsupported("render commands")),
         }
     }
     Ok(())

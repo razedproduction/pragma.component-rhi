@@ -596,6 +596,7 @@ impl Device {
         self.alive()?;
         in_use(ResourceKind::TextureView, self.views.get(view)?.users)?;
         let entry = self.views.remove(view)?;
+        self.backend.destroy_texture_view(entry.obj);
         // A texture cannot be destroyed while it has views, so the parent is alive.
         let parent = self.textures.get_mut(entry.info.texture)?;
         parent.views = parent.views.saturating_sub(1);
@@ -639,7 +640,8 @@ impl Device {
     pub fn destroy_sampler(&mut self, sampler: Sampler) -> Result<(), RhiError> {
         self.alive()?;
         in_use(ResourceKind::Sampler, self.samplers.get(sampler)?.users)?;
-        self.samplers.remove(sampler)?;
+        let entry = self.samplers.remove(sampler)?;
+        self.backend.destroy_sampler(entry.obj);
         Ok(())
     }
 
