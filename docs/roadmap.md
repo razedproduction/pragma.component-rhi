@@ -623,6 +623,77 @@ Use a standalone consumer before integrating any solver.
   heaps are per process, not per allocation. No D3D12 timing run. The
   renderer FrameReport and profiler P3 integration remain consumer work.
 
+### V3 cost review fixes — 2026-12-21
+
+- Range `42ee1e0..HEAD` on `codex/rhi-v3`, decision #48 (amends #47).
+  42ee1e0 hardens the timing ring and pass identity, bc73c54 makes leaf
+  `graphics::Output` `#[non_exhaustive]`, 71e38cc fixes a meter flake
+  and adopts `PassTimingDescriptor::new`, cc40c1e records the decision.
+  42ee1e0 alone does not build the `golden_cost` test: it still used a
+  struct literal for the now non-exhaustive descriptor until 71e38cc.
+- Fixes. The readback is mapped only after the queue accepted the
+  submission. A rejected submission or failed readback resets the
+  backend slot, reports `Missed` and the ring continues. The backend
+  counts the passes it timed from the first caller buffer; a mismatch
+  with the facade's list makes every time `Missed`. Unwritten (0, 0)
+  pairs and intervals beyond half of 2^36 ticks are `Missed`; intervals
+  are taken modulo 2^36, the minimum valid bits wgpu requires for
+  `TIMESTAMP_QUERY`. Resolve and copy go into the last command buffer.
+  Skipped submissions count toward the next slotted report. The disabled
+  path reserves `len` again. `Missed` documents all its causes. Lint
+  exceptions are `expect` with reasons.
+- API: `PassTimingDescriptor` is `#[non_exhaustive]` with `new` and
+  `Default` before any release; semver-checks against origin/main still
+  pass 202 checks, no update required. `pragma_rhi_vk` is an unpublished
+  leaf of the workspace; `Output` is now `#[non_exhaustive]` so later
+  fields stay additive.
+- Tests. Ignored crate tests inject a failed readback with the buffer
+  mapped and with it idle, and a failed execute, then reuse the only slot
+  three times with measured results and re-enable timing. They passed on
+  GTX 650 and lavapipe with the existing wgpu and native timing tests.
+  The cost meter test and the process memory test are one test: the
+  latter released memory inside the meter's window on another thread.
+- Checks: fmt; clippy all targets with all features and each of none,
+  native, wgpu and both; workspace tests and the provider matrix, no wgpu
+  in the native tree; `rhi_sim --null`; rustdoc; MSRV 1.88 tests and
+  doctests; audit against the main layers (51 unsafe occurrences,
+  unchanged); cargo-deny; host Miri 11 leaf tests. The leaf suite was not
+  rerun under validation layers: the leaf change is one attribute with no
+  generated code or Vulkan call change.
+- Null bench gate, three rounds against b6b8362: every measurement ok;
+  `recording/encode_draws/1000` read 1.22 (7.40 to 9.05 µs) inside its
+  1.627 limit. The encode path (`commands.rs`, benches) is unchanged since
+  b6b8362. Alternating runs of the bench binaries built at b6b8362,
+  01495bc and HEAD, four rounds each: b6b8362 9.12–9.22 µs, 01495bc
+  7.45/9.07/13.73/13.84, HEAD 7.40/7.41/7.42/9.17. The same binary moves
+  between modes from process to process, and the base itself sat at the
+  higher mode, so the ratio is layout noise, not a code change.
+- Cost rerun, `tools/golden_cost.py` three matched runs per ICD plus one
+  process per provider, bytes equal and single-provider hashes matching.
+  Middle medians in µs:
+
+  | Adapter | Scene | wgpu submit | validate | record | queue | native queue | wgpu GPU pass | native GPU pass | native GPU all |
+  |---|---|---|---|---|---|---|---|---|---|
+  | GTX 650 | Triangles | 83.0 | 2.6 | 33.5 | 43.1 | 21.7 | 3.3 | 6.7 | 20.7 |
+  | GTX 650 | Blend | 85.6 | 2.7 | 34.1 | 43.2 | 21.9 | 3.4 | 7.0 | 21.1 |
+  | GTX 650 | sRGB | 85.1 | 2.6 | 34.7 | 43.8 | 21.5 | 3.4 | 4.2 | 13.2 |
+  | lavapipe | Triangles | 63.0 | 4.3 | 37.0 | 16.2 | 3.1 | 222.9 | 219.5 | 304.8 |
+  | lavapipe | Blend | 62.6 | 4.3 | 37.2 | 16.4 | 3.1 | 240.5 | 239.9 | 331.7 |
+  | lavapipe | sRGB | 63.7 | 4.4 | 37.2 | 16.8 | 3.1 | 262.5 | 261.3 | 353.4 |
+
+  With `PRAGMA_COST_TIMING=off`, three wgpu runs: GTX 650 70.0–71.2 µs,
+  lavapipe 40.7–48.3 µs, 126 allocations. Timing now costs about 14 µs
+  per submit on GTX 650 (was 23–30) and 18 allocations per round (144,
+  was 158). They are inside wgpu: timestamp writes in each pass, the
+  resolve and copy commands in wgpu-core's command list, and the boxed
+  `map_async` callback with its pending-map entry. The facade keeps no
+  per-submission storage once its slots exist. Memory is unchanged:
+  allocator 1.59–1.72 MB in 402653184 reserved bytes (GTX 650) and
+  1.59–1.62 MB in 67108864 (lavapipe). Process peaks, wgpu and native
+  alone: GTX 650 188.4 and 58.7 MiB working set, 437.0 and 53.7 MiB
+  private; lavapipe 65.7 and 63.2, 112.9 and 71.4.
+- Gaps: as in the closure record. Not rerun: leaf validation, see above.
+
 ## V4 — Presentation, device loss and driver cache
 
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,

@@ -11,6 +11,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   buffer and position, CPU phases and `PassTime::Measured`, `Unsupported` or
   `Missed`. wgpu measures with `DeviceFeatures::PASS_TIMESTAMPS`; Null and
   native report `Unsupported`, never a zero. Storage is fixed when enabled.
+  A failed readback or rejected submission reports `Missed` and frees its
+  slot; `PassTimingDescriptor` is non-exhaustive with `new`.
   `Device::memory_report` returns wgpu's allocator totals. The native golden
   profile also times the render pass alone, and `tools/golden_cost.py` runs
   matched cost comparisons with per-provider process memory.
