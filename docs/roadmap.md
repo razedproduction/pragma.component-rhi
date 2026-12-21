@@ -1102,6 +1102,42 @@ Use a standalone consumer before integrating any solver.
   280.6 µs against `43561df` and 292.9 µs with the separate walk, so the fold
   removes the 4% round 1 reported.
 
+### V5b part A local review: native textures and layout tracking — 2026-12-22
+
+- Range `1ffd269..HEAD` on `codex/rhi-v5b` (from `codex/rhi-v5a`): `6832d3c` (leaf, DECISIONS
+  #57), `b972eb8` (facade, ledger L-20, L-21) and this record. Not pushed; no PR.
+- Scope. Textures, views, samplers, texture and sampler bindings and the three texture copies
+  on native, with per-subresource layout tracking. No V5 checkbox is completed: render passes,
+  graphics pipelines, `render_job`, timestamps and shared compute and render buffers are
+  part B.
+- API impact. Facade: no signature change (semver-checks against `codex/rhi-v5a`: 229 pass);
+  behaviour breaks L-20 and L-21. Leaf: one intended major break reported by semver-checks
+  (`GroupEntry` fields replaced by `resource`), with the other leaf changes in L-22.
+- Unsafe. New `transfer/texture.rs` with 14 occurrences (#57); `dispatch.rs` stays at 7;
+  total 101 in 11 files. The audit against V5a's `layers.toml` passes.
+- Checks (Windows 10, exact CI flags): fmt; clippy `-D warnings` for the workspace, and for
+  the facade with none, native, wgpu and both; Linux-target clippy of the workspace; the four
+  facade feature sets (117, 130, 119, 133 passed); workspace tests (343 passed); rustdoc
+  `-D warnings`; MSRV 1.88 all targets (161) and doctests; cargo-deny; Miri on the leaf lib
+  (26 passed, 7 ignored); `package_slang.py`; `rhi_sim --null`.
+- Hardware. Workspace with `--include-ignored --test-threads=1` on the GTX 650: 393 passed.
+  Leaf lib, `dispatch`, `driver_cache`, `recovery`, `presentation` and facade `compute`,
+  `headless`, `textures`, `slang`, `scan` under synchronization validation on GTX 650 and
+  lavapipe (LLVM 23.1.7): all pass, `check_validation.py` clean. `rhi_golden
+  --compare-vulkan` on lavapipe: seven scenes, diff 0 (closed profile; not yet through the
+  facade).
+- Changed assertions. Native `create_sampler` is no longer `NativeUnsupported`
+  (`compute.rs`, `headless.rs` now assert it for a render pass); native adapters report
+  compression families (`slang.rs` now asserts that a tile implies its family).
+- Bench gate against `codex/rhi-v5a`, three rounds: all nine measurements ok (0.972 to
+  1.010 head/base), runner noise 0.3%. These are Null benches; native texture cost was not
+  measured.
+- Gaps. ASTC never ran natively: neither adapter offers it, so only Null covers the two
+  ASTC formats. `rhi_golden --adapter warp` differs on `textured` here, with the same hash on
+  the V5a base (DECISIONS #26). Hosted CI, including the new `textures` step, has not run;
+  Linux is compile-checked only. Multisampled textures can be created but not yet rendered or
+  bound.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
