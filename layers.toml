@@ -16,6 +16,8 @@ pragma_rhi = 1   # devices, resources, pipelines, command recording on the pragm
 # The `unsafe` budget: the exact number of occurrences of the keyword in a file's code and the
 # decisions that allowed them. Growth only with a new entry in DECISIONS.md.
 [unsafe_budget]
+"crates/pragma_rhi/tests/golden_cost.rs" = { count = 5, decisions = [46] }
+"crates/pragma_rhi_vk/src/transfer/graphics.rs" = { count = 8, decisions = [45] }
 "crates/pragma_rhi_vk/src/transfer/scan.rs" = { count = 5, decisions = [43] }
 "crates/pragma_rhi_vk/src/transfer/compute.rs" = { count = 5, decisions = [40] }
 "crates/pragma_rhi_vk/src/lib.rs" = { count = 2, decisions = [35] }

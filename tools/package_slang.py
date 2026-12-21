@@ -64,15 +64,15 @@ if (out / "integer.spv").read_bytes() != (source / "integer.spv").read_bytes():
 if (out / "integer.json").read_text() != (source / "integer.json").read_text():
     sys.exit("Unreviewed reflection")
 
-# Reproduce both scan references with the same arguments used on cache misses.
-for wave in (0, 1):
-    stem = f"scan{wave}"
+# Reproduce scan and graphics references with the same arguments used on cache misses.
+for stem in ("scan0","scan1","colorVS","colorPS","quadVS","quadPS","gradient"):
+    shader = "scan" if stem.startswith("scan") else stem.rstrip("VPS")
     args = (source / f"{stem}.args").read_text().split()
     subprocess.run([compiler, *args], cwd=out, check=True, timeout=30)
     deps = (out / "deps").read_text().replace("\\:", ":").replace("\\\\", "\\").replace("\\ ", " ")
-    if deps.strip() != f"{stem}.spv: {out / 'scan.slang'}":
-        sys.exit(f"Unexpected scan closure: {deps}")
+    if deps.strip() != f"{stem}.spv: {out / (shader + '.slang')}":
+        sys.exit(f"Unexpected shader closure: {deps}")
     if (out / f"{stem}.spv").read_bytes() != (source / f"{stem}.spv").read_bytes():
         sys.exit(f"Unreviewed {stem} SPIR-V")
-    if (out / f"{stem}.json").read_text() != (source / "scan.json").read_text():
+    if (out / f"{stem}.json").read_text() != (source / ("scan.json" if shader == "scan" else f"{stem}.json")).read_text():
         sys.exit(f"Unreviewed {stem} reflection")

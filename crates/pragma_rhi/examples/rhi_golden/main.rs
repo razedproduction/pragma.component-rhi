@@ -11,6 +11,7 @@
 //! fresh resources and must give the same bytes both times.
 //!
 //! ```text
+//! cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
 //! cargo run -p pragma_rhi --example rhi_golden                     # every software adapter found
 //! cargo run -p pragma_rhi --example rhi_golden -- --adapter warp   # WARP must be present
 //! cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --bless   # rewrite its hashes
@@ -45,6 +46,9 @@ use pragma_rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
+#[cfg(all(feature = "native", feature = "wgpu"))]
+mod parity;
+
 type Res<T> = Result<T, Box<dyn Error>>;
 
 /// The side of every scene image.
@@ -76,7 +80,7 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
-const fn extent(width: u32, height: u32) -> Extent3d {
+pub(crate) const fn extent(width: u32, height: u32) -> Extent3d {
     Extent3d {
         width,
         height,
@@ -130,7 +134,7 @@ fn read_image(device: &mut Device, texture: Texture) -> Res<Output> {
 }
 
 /// Vertices of colored triangles: a position (2 x f32) and a color (4 x unorm8).
-fn colored(triangles: &[([f32; 6], [[u8; 4]; 3])]) -> Vec<u8> {
+pub(crate) fn colored(triangles: &[([f32; 6], [[u8; 4]; 3])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (positions, colors) in triangles {
         for (vertex, color) in positions.chunks(2).zip(colors) {
@@ -141,6 +145,115 @@ fn colored(triangles: &[([f32; 6], [[u8; 4]; 3])]) -> Vec<u8> {
         }
     }
     bytes
+}
+
+pub(crate) fn triangles_data() -> &'static [([f32; 6], [[u8; 4]; 3])] {
+    &[
+        (
+            [-0.9, -0.9, 0.9, -0.7, -0.2, 0.9],
+            [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        ),
+        (
+            [0.1, 0.2, 0.95, 0.95, 0.3, 0.95],
+            [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255]],
+        ),
+        (
+            [-1.0, 1.0, -0.6, 0.3, -0.3, 1.0],
+            [[40, 80, 120, 255], [200, 160, 120, 255], [10, 250, 90, 255]],
+        ),
+    ]
+}
+pub(crate) fn blend_data() -> &'static [([f32; 6], [[u8; 4]; 3])] {
+    &[
+        (
+            [-0.8, -0.8, 0.8, -0.8, 0.0, 0.8],
+            [[255, 0, 0, 160], [255, 0, 0, 160], [255, 0, 0, 160]],
+        ),
+        (
+            [-0.8, 0.8, 0.8, 0.8, 0.0, -0.8],
+            [[0, 0, 255, 96], [0, 255, 0, 200], [0, 0, 255, 32]],
+        ),
+    ]
+}
+pub(crate) fn srgb_data() -> &'static [([f32; 6], [[u8; 4]; 3])] {
+    &[
+        (
+            [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0],
+            [[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]],
+        ),
+        (
+            [1.0, -1.0, 1.0, 1.0, -1.0, 1.0],
+            [[255, 255, 255, 255], [0, 0, 255, 255], [128, 128, 128, 255]],
+        ),
+    ]
+}
+fn msaa_resolve_data() -> &'static [([f32; 6], [[u8; 4]; 3])] {
+    &[
+        (
+            [-0.95, -0.9, 0.95, -0.75, 0.9, -0.6],
+            [
+                [255, 255, 255, 255],
+                [255, 255, 255, 255],
+                [255, 128, 0, 255],
+            ],
+        ),
+        (
+            [-0.9, -0.95, -0.7, 0.95, -0.85, 0.9],
+            [[0, 255, 128, 255], [0, 255, 128, 255], [0, 64, 255, 255]],
+        ),
+        (
+            [-0.5, 0.9, 0.9, -0.3, 0.6, 0.7],
+            [[255, 0, 80, 255], [80, 0, 255, 255], [255, 255, 0, 255]],
+        ),
+    ]
+}
+fn depth_cull_bytes() -> Vec<u8> {
+    let triangles: [([f32; 9], [u8; 4]); 4] = [
+        // Tilted in depth: from 0.1 on the left to 0.9 on the right.
+        (
+            [-0.9, -0.6, 0.1, 0.9, -0.6, 0.9, 0.0, 0.8, 0.5],
+            [255, 64, 0, 255],
+        ),
+        // Tilted the other way; the two cross in the middle.
+        (
+            [-0.9, 0.6, 0.9, 0.0, -0.8, 0.5, 0.9, 0.6, 0.1],
+            [0, 128, 255, 255],
+        ),
+        // Behind everything.
+        (
+            [-1.0, -1.0, 0.95, 1.0, -1.0, 0.95, 1.0, 1.0, 0.95],
+            [60, 60, 60, 255],
+        ),
+        // Clockwise: culled.
+        (
+            [-0.5, -0.5, 0.0, 0.0, 0.5, 0.0, 0.5, -0.5, 0.0],
+            [255, 255, 255, 255],
+        ),
+    ];
+    let mut bytes = Vec::new();
+    for (positions, color) in triangles {
+        for vertex in positions.chunks(3) {
+            for value in vertex {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(color);
+        }
+    }
+    bytes
+}
+fn textured_bytes() -> Vec<u8> {
+    let quad: [[f32; 4]; 4] = [
+        [-0.6, -0.6, 0.0, 1.0],
+        [0.6, -0.6, 1.0, 1.0],
+        [0.6, 0.6, 1.0, 0.0],
+        [-0.6, 0.6, 0.0, 0.0],
+    ];
+    let quad_bytes: Vec<u8> = quad
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    quad_bytes
 }
 
 const COLOR_SHADER: &str = r"
@@ -217,6 +330,18 @@ fn draw_colored(
     clear: Color,
     triangles: &[([f32; 6], [[u8; 4]; 3])],
 ) -> Res<Output> {
+    let (texture, commands) = prepare_colored(device, format, blend, clear, triangles)?;
+    device.submit([commands])?;
+    read_image(device, texture)
+}
+
+pub(crate) fn prepare_colored(
+    device: &mut Device,
+    format: TextureFormat,
+    blend: Option<BlendState>,
+    clear: Color,
+    triangles: &[([f32; 6], [[u8; 4]; 3])],
+) -> Res<(Texture, pragma_rhi::CommandBuffer)> {
     let pipeline = color_pipeline(device, format, blend, 1)?;
     let (texture, view) = target(device, format, 1)?;
     let geometry = vertices(device, BufferUsages::VERTEX, &colored(triangles))?;
@@ -231,8 +356,7 @@ fn draw_colored(
         pass.set_vertex_buffer(0, geometry, 0, None);
         pass.draw(0..3 * triangles.len() as u32, 0..1);
     }
-    device.submit([encoder.finish()])?;
-    read_image(device, texture)
+    Ok((texture, encoder.finish()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -245,20 +369,7 @@ fn triangles(device: &mut Device) -> Res<Output> {
         TextureFormat::Rgba8Unorm,
         None,
         Color::new(0.1, 0.1, 0.1, 1.0),
-        &[
-            (
-                [-0.9, -0.9, 0.9, -0.7, -0.2, 0.9],
-                [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
-            ),
-            (
-                [0.1, 0.2, 0.95, 0.95, 0.3, 0.95],
-                [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255]],
-            ),
-            (
-                [-1.0, 1.0, -0.6, 0.3, -0.3, 1.0],
-                [[40, 80, 120, 255], [200, 160, 120, 255], [10, 250, 90, 255]],
-            ),
-        ],
+        triangles_data(),
     )
 }
 
@@ -269,16 +380,7 @@ fn blend(device: &mut Device) -> Res<Output> {
         TextureFormat::Rgba8Unorm,
         Some(BlendState::ALPHA_BLENDING),
         Color::new(0.0, 0.0, 0.0, 1.0),
-        &[
-            (
-                [-0.8, -0.8, 0.8, -0.8, 0.0, 0.8],
-                [[255, 0, 0, 160], [255, 0, 0, 160], [255, 0, 0, 160]],
-            ),
-            (
-                [-0.8, 0.8, 0.8, 0.8, 0.0, -0.8],
-                [[0, 0, 255, 96], [0, 255, 0, 200], [0, 0, 255, 32]],
-            ),
-        ],
+        blend_data(),
     )
 }
 
@@ -337,37 +439,7 @@ fn depth_cull(device: &mut Device) -> Res<Output> {
         }),
     })?;
     // (x, y, depth) per vertex, counter-clockwise unless noted.
-    let triangles: [([f32; 9], [u8; 4]); 4] = [
-        // Tilted in depth: from 0.1 on the left to 0.9 on the right.
-        (
-            [-0.9, -0.6, 0.1, 0.9, -0.6, 0.9, 0.0, 0.8, 0.5],
-            [255, 64, 0, 255],
-        ),
-        // Tilted the other way; the two cross in the middle.
-        (
-            [-0.9, 0.6, 0.9, 0.0, -0.8, 0.5, 0.9, 0.6, 0.1],
-            [0, 128, 255, 255],
-        ),
-        // Behind everything.
-        (
-            [-1.0, -1.0, 0.95, 1.0, -1.0, 0.95, 1.0, 1.0, 0.95],
-            [60, 60, 60, 255],
-        ),
-        // Clockwise: culled.
-        (
-            [-0.5, -0.5, 0.0, 0.0, 0.5, 0.0, 0.5, -0.5, 0.0],
-            [255, 255, 255, 255],
-        ),
-    ];
-    let mut bytes = Vec::new();
-    for (positions, color) in triangles {
-        for vertex in positions.chunks(3) {
-            for value in vertex {
-                bytes.extend(value.to_le_bytes());
-            }
-            bytes.extend(color);
-        }
-    }
+    let bytes = depth_cull_bytes();
     let geometry = vertices(device, BufferUsages::VERTEX, &bytes)?;
     let (texture, view) = target(device, TextureFormat::Rgba8Unorm, 1)?;
     let depth = device.create_texture(&TextureDescriptor {
@@ -409,28 +481,7 @@ fn msaa_resolve(device: &mut Device) -> Res<Output> {
     let pipeline = color_pipeline(device, format, None, 4)?;
     let (_, multisampled) = target(device, format, 4)?;
     let (resolved, resolve_view) = target(device, format, 1)?;
-    let geometry = vertices(
-        device,
-        BufferUsages::VERTEX,
-        &colored(&[
-            (
-                [-0.95, -0.9, 0.95, -0.75, 0.9, -0.6],
-                [
-                    [255, 255, 255, 255],
-                    [255, 255, 255, 255],
-                    [255, 128, 0, 255],
-                ],
-            ),
-            (
-                [-0.9, -0.95, -0.7, 0.95, -0.85, 0.9],
-                [[0, 255, 128, 255], [0, 255, 128, 255], [0, 64, 255, 255]],
-            ),
-            (
-                [-0.5, 0.9, 0.9, -0.3, 0.6, 0.7],
-                [[255, 0, 80, 255], [80, 0, 255, 255], [255, 255, 0, 255]],
-            ),
-        ]),
-    )?;
+    let geometry = vertices(device, BufferUsages::VERTEX, &colored(msaa_resolve_data()))?;
     let mut encoder = CommandEncoder::new(Some("msaa"));
     {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -610,17 +661,7 @@ fn textured(device: &mut Device) -> Res<Output> {
     )?;
 
     // A quad of four vertices (position, uv) and six indices.
-    let quad: [[f32; 4]; 4] = [
-        [-0.6, -0.6, 0.0, 1.0],
-        [0.6, -0.6, 1.0, 1.0],
-        [0.6, 0.6, 1.0, 0.0],
-        [-0.6, 0.6, 0.0, 0.0],
-    ];
-    let quad_bytes: Vec<u8> = quad
-        .iter()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let quad_bytes = textured_bytes();
     let geometry = vertices(device, BufferUsages::VERTEX, &quad_bytes)?;
     let indices: Vec<u8> = [0_u16, 1, 2, 0, 2, 3]
         .iter()
@@ -658,16 +699,7 @@ fn srgb(device: &mut Device) -> Res<Output> {
         TextureFormat::Rgba8UnormSrgb,
         None,
         Color::new(0.5, 0.5, 0.5, 1.0),
-        &[
-            (
-                [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0],
-                [[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]],
-            ),
-            (
-                [1.0, -1.0, 1.0, 1.0, -1.0, 1.0],
-                [[255, 255, 255, 255], [0, 0, 255, 255], [128, 128, 128, 255]],
-            ),
-        ],
+        srgb_data(),
     )
 }
 
@@ -858,6 +890,7 @@ struct Options {
     adapter: Option<String>,
     bless: bool,
     dump: Option<PathBuf>,
+    compare: Option<PathBuf>,
 }
 
 fn options() -> Res<Options> {
@@ -865,15 +898,23 @@ fn options() -> Res<Options> {
         adapter: None,
         bless: false,
         dump: None,
+        compare: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--adapter" => options.adapter = Some(args.next().ok_or("--adapter needs a name")?),
+            #[cfg(all(feature = "native", feature = "wgpu"))]
+            "--compare-vulkan" => {
+                options.compare = Some(args.next().ok_or("missing Slang root")?.into())
+            }
             "--bless" => options.bless = true,
             "--dump" => options.dump = Some(args.next().ok_or("--dump needs a directory")?.into()),
             other => return Err(format!("unknown argument `{other}`").into()),
         }
+    }
+    if options.compare.is_some() && (options.bless || options.dump.is_some()) {
+        return Err("parity is separate from golden maintenance".into());
     }
     Ok(options)
 }
@@ -887,7 +928,11 @@ fn suite() -> Res<bool> {
     let golden = load(&golden_path)?;
     let mut blessed = golden.clone();
     let instance = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: if options.compare.is_some() {
+            Backends::VULKAN
+        } else {
+            Backends::VULKAN | Backends::DX12
+        },
         ..InstanceDescriptor::default()
     });
     let mut ok = true;
@@ -900,13 +945,19 @@ fn suite() -> Res<bool> {
         }
         let mut device = match adapter.request_device(&DeviceDescriptor::default()) {
             Ok(device) => device,
-            Err(err) if golden_name.is_none() => {
+            Err(err) if golden_name.is_none() && options.compare.is_none() => {
                 println!("{label}: skipped ({err})");
                 continue;
             }
             Err(err) => return Err(format!("{label}: {err}").into()),
         };
         let results = run_scenes(&mut device)?;
+        #[cfg(all(feature = "native", feature = "wgpu"))]
+        if let Some(root) = &options.compare {
+            found = true;
+            ok &= parity::compare(&adapter, root, &results)?;
+            continue;
+        }
         let Some(name) = golden_name else {
             println!("{label} (hardware, not compared):");
             for (scene, value, _) in &results {
@@ -942,6 +993,9 @@ fn suite() -> Res<bool> {
             );
         }
         ok &= adapter_ok || options.bless;
+    }
+    if options.compare.is_some() && !found {
+        return Err("no matching Vulkan adapter".into());
     }
     if let Some(name) = &options.adapter
         && !found

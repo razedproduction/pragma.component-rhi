@@ -1,6 +1,7 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
 use super::{Error, TileFeatures};
 pub(crate) mod compute;
+pub mod graphics;
 pub mod scan;
 use ash::vk;
 use std::{
@@ -57,6 +58,7 @@ pub struct Adapter {
     runtime: Arc<Runtime>,
     physical: vk::PhysicalDevice,
     compression: (bool, bool),
+    draw_parameters: bool,
     wave: bool,
     bits: u32,
     family: u32,
@@ -87,7 +89,10 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
     // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
     for physical in unsafe { i.enumerate_physical_devices() }? {
         let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+        let mut draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut draw)
+            .push_next(&mut timeline);
         let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
@@ -122,6 +127,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
         {
             out.push(Adapter {
                 compression,
+                draw_parameters: draw.shader_draw_parameters != 0,
                 wave: subgroup
                     .supported_stages
                     .contains(vk::ShaderStageFlags::COMPUTE)
@@ -165,8 +171,16 @@ impl Adapter {
         self.open_with_tiles(TileFeatures::default())
     }
     /// Enable exactly the requested compressed probe formats.
-    #[allow(unsafe_code)]
     pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
+        self.open_profile(tiles, false)
+    }
+    #[allow(unsafe_code)]
+    fn open_profile(&self, tiles: TileFeatures, draw: bool) -> Result<Device, Error> {
+        if draw && !self.draw_parameters {
+            return Err(Error::Unavailable);
+        }
+        let mut draw_features =
+            vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(draw);
         if tiles.bc1 {
             self.tile_profile(compute::Tile::Bc1)?;
         }
@@ -182,6 +196,7 @@ impl Adapter {
             .texture_compression_bc(tiles.bc1)
             .texture_compression_astc_ldr(tiles.astc_4x4);
         let info = vk::DeviceCreateInfo::default()
+            .push_next(&mut draw_features)
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
             .push_next(&mut timeline);
@@ -205,6 +220,7 @@ impl Adapter {
             allocated: 0,
             lost: false,
             tiles,
+            graphics: None,
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
@@ -287,6 +303,7 @@ pub struct Device {
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
     scan_builds: u32,
+    graphics: Option<graphics::Resources>,
     pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
@@ -319,9 +336,11 @@ impl Drop for Device {
             {
                 // Raw ash handles have no destructors. Keep the instance and loader
                 // live too if even the final drain cannot prove retirement.
+                std::mem::forget(self.graphics.take());
                 std::mem::forget(Arc::clone(&self.adapter.runtime));
                 return;
             }
+            drop(self.graphics.take());
             if let Some(h) = self.pending_probe.take() {
                 h.destroy(&self.raw);
             }
@@ -511,12 +530,21 @@ impl Device {
         self.allocate_with(size, false, false).map(|(id, _)| id)
     }
 
-    #[allow(unsafe_code)]
     fn allocate_with(
         &mut self,
         size: u64,
         non_coherent: bool,
         storage: bool,
+    ) -> Result<(u64, u32), Error> {
+        self.allocate_profile(size, non_coherent, storage, false)
+    }
+    #[allow(unsafe_code)]
+    fn allocate_profile(
+        &mut self,
+        size: u64,
+        non_coherent: bool,
+        storage: bool,
+        graphics: bool,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
@@ -529,6 +557,9 @@ impl Device {
             if storage {
                 usage |=
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            }
+            if graphics {
+                usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
             }
             let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.

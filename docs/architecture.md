@@ -339,7 +339,8 @@ generated manifest and reviewed pair. The runtime embeds the sources and
 manifest, uses a caller-supplied trusted compiler root and separate per-user
 cache, and starts no process on a hit. It serializes misses on a core blocking
 worker, polls output sizes every 10 ms and reaps timed-out children after
-30 seconds. Each accepted file is at most 16 KiB. Temporary files can grow
+30 seconds. Each compiler output is at most 16 KiB. A cache entry can hold
+two such outputs, their four-byte split point and the exact trusted key. Temporary files can grow
 between polls. The single entry contains its full input key and both outputs.
 Atomic replacement is best effort. A concurrent process may duplicate cold
 work. No engine loading or driver cache policy is implemented here.
@@ -353,6 +354,55 @@ typed error with variant, stage, entry point and source diagnostics. Route
 optional workloads to their declared CPU fallback. Begin
 gameplay only after required pipelines are ready. Prepare a new quality
 profile in a loading transition and keep the previous one on failure.
+
+## V3 headless graphics
+
+Run from the repository root after staging Slang with
+`python tools/package_slang.py`:
+
+```text
+cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
+cargo test -p pragma_rhi --all-features --test golden_cost -- --ignored --nocapture
+```
+
+The example matches Vulkan adapters by name and PCI IDs. Select a single
+ICD when these are ambiguous. The comparison uses full bytes from the live
+WGSL path, two independent native preparations and resident replay. It
+does not bless hashes. Keep the existing software golden jobs separate.
+
+The leaf exposes a closed profile (decision #45). Five Slang stages use
+the same binary and reflection admission as #39. The trusted startup
+caller loads them before preparing a scene. Each prepared scene owns a
+headless logical device, pipeline, command pool, immutable recorded batch,
+fence, optional query pair and a bounded arena. This deliberately isolates
+the probe from other device work. The general RHI command translator,
+renderer bundles and shared device integration are still pending.
+
+- The 64 KiB arena holds tight RGBA8 output at 0, optional 4096 storage
+  words at 16384, vertices at 32768, indices at 33792, a single private
+  indirect command at 34048 and padded texels at 34560. A scene fixes the
+  stride and exact length. Quad indices address vertices 0 through 3.
+  The compute grid is 8 by 8 groups of 8 by 8 threads, one store per pixel
+  and word. Bindings 3 and 4 are the storage image and word buffer.
+- Color input is XY or XYZ and normalized RGBA8. The 80-byte push block
+  in `transform.bin` comes from pragma_math c026e84. Concatenate the
+  `write_le_bytes` outputs of
+  `Mat4::from_cols_array([0.,2.,0.,0., -4.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])`
+  and `Vec4::new(0.25,0.5,1.,1.)`. Column-major multiplication of
+  (y, −x, z, 1) and component scaling reconstruct the input. Transposing
+  the matrix changes the asymmetric geometry. A negative viewport height
+  performs the only Y conversion. Depth stays in 0..1. Depth uses a
+  stencil clear and dynamic equality reference 7. Alpha blending uses
+  dynamic constant alpha 1. Four-sample resolve uses a subpass attachment.
+- Quad input is XY and UV. Binding 0 is an 8 by 8 top-left image with
+  12-texel row pitch. Bindings 1 and 2 are nearest and linear samplers.
+  Instance ID requires negotiated shaderDrawParameters. The fragment
+  shader samples both before selection. No untrusted descriptor indices.
+- One slot stays occupied through collection. Poll checks fence status
+  before reading queries or host bytes. Results preserve frame and pass IDs
+  and distinguish unavailable timestamps from zero. The timestamp interval
+  includes the copy. A failed wait poisons replay. Drop uses #42, including
+  retention of the graphics owner if both final drains are inconclusive.
 
 ## Presentation and recovery
 

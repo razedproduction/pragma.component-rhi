@@ -1,0 +1,1 @@
+color.slang -entry colorPS -target spirv -profile spirv_1_5 -o colorPS.spv -reflection-json colorPS.json -depfile deps

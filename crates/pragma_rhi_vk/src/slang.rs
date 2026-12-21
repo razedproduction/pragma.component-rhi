@@ -20,9 +20,15 @@ const SOURCES: [(&str, &str); 2] = [
 static STARTUP: Mutex<()> = Mutex::new(());
 
 fn bounded(path: &Path) -> io::Result<Vec<u8>> {
+    read_limit(path, 16384)
+}
+
+fn read_limit(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(16385).read_to_end(&mut bytes)?;
-    if bytes.len() > 16384 {
+    fs::File::open(path)?
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(io::Error::other("oversize shader artifact"));
     }
     Ok(bytes)
@@ -159,7 +165,9 @@ fn load<T>(
     let spv_name = format!("{stem}.spv");
     let json_name = format!("{stem}.json");
     let entry = cache.join(format!("{stem}-v1.bin"));
-    if let Ok(k) = bounded(&entry).and_then(|b| decode(&b, key.as_bytes(), &check)) {
+    // The cache envelope holds two separately bounded compiler outputs and a trusted key.
+    let limit = key.len().saturating_add(32772);
+    if let Ok(k) = read_limit(&entry, limit).and_then(|b| decode(&b, key.as_bytes(), &check)) {
         return Ok((k, 0));
     }
     let compiler = install
@@ -307,4 +315,64 @@ mod tests {
             assert!(IntegerKernel::check(&bad, JSON, 0).is_err());
         }
     }
+}
+
+/// Five checked entry points for the seven headless reference scenes.
+#[derive(Debug)]
+pub struct GoldenShaders(pub(crate) [Vec<u32>; 5]);
+
+/// Compile missing variants once at startup. Returns the actual number of compiler launches.
+/// ```no_run
+/// # fn start() -> std::io::Result<()> {
+/// let (shaders, launches) = pragma_rhi_vk::load_golden("target/slang".as_ref(), "target/golden-cache".as_ref())?;
+/// # Ok(()) }
+/// ```
+pub fn load_golden(install: &Path, cache: &Path) -> io::Result<(GoldenShaders, u32)> {
+    let mut launches = 0u32;
+    macro_rules! stage {
+        ($stem:literal,$file:literal) => {{
+            let flags = include_str!(concat!("../shaders/", $stem, ".args"));
+            let sources = [($file, include_str!(concat!("../shaders/", $file)))];
+            let key = format!(
+                "v1 2026.24.2 golden {} x86_64 {flags:?} {sources:?}\0",
+                std::env::consts::OS
+            );
+            let (words, n) = load(
+                install,
+                cache,
+                Variant {
+                    stem: $stem,
+                    flags,
+                    sources: &sources,
+                    key,
+                },
+                |code, json| {
+                    if code != include_bytes!(concat!("../shaders/", $stem, ".spv"))
+                        || json.replace("\r\n", "\n")
+                            != include_str!(concat!("../shaders/", $stem, ".json"))
+                                .replace("\r\n", "\n")
+                    {
+                        return Err(crate::Error::Invalid);
+                    }
+                    Ok(code
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes)
+                        .collect())
+                },
+            )?;
+            launches = launches.saturating_add(n);
+            words
+        }};
+    }
+    let modules = GoldenShaders([
+        stage!("colorVS", "color.slang"),
+        stage!("colorPS", "color.slang"),
+        stage!("quadVS", "quad.slang"),
+        stage!("quadPS", "quad.slang"),
+        stage!("gradient", "gradient.slang"),
+    ]);
+    Ok((modules, launches))
 }

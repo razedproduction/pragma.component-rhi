@@ -6,10 +6,11 @@
 use std::sync::Arc;
 mod slang;
 mod transfer;
+pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
-pub use transfer::scan;
 pub use transfer::{Adapter, Device, Transfer};
+pub use transfer::{graphics, scan};
 
 /// Native startup and transfer failures.
 /// ```

@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Add a native Vulkan 1.2 headless profile for the seven golden scenes.
+  Compare Slang and WGSL readbacks with `rhi_golden --compare-vulkan`.
+  Reuse pipelines and recorded passes, with optional GPU timestamps and
+  fenced collection. The default provider and golden hashes are unchanged.
+
 - Add a native headless scan and stable compaction profile for up to 256
   words with optional subgroup counting and timestamps. Poll or cancel
   individual submissions in a bounded two-slot ring. Prepare selected
