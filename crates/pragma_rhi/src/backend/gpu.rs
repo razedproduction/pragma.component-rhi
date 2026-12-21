@@ -165,6 +165,45 @@ pub(crate) struct GpuDevice {
     completed: Arc<AtomicU64>,
     /// Our submission index and wgpu's, for every submission not known to be complete.
     pending: VecDeque<(u64, wgpu::SubmissionIndex)>,
+    /// Pass timestamp storage, once enabled (DECISIONS.md #47).
+    timing: Option<GpuTiming>,
+}
+
+/// Query sets and readback buffers for a fixed ring of timed submissions.
+struct GpuTiming {
+    period_ns: f32,
+    max_passes: u32,
+    slots: Vec<GpuSlot>,
+}
+
+/// One timed submission's timestamps: two per pass, resolved and copied to a mappable buffer.
+struct GpuSlot {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    flag: MapFlag,
+    /// Passes timed in the last submission using this slot.
+    used: u32,
+}
+
+/// Hands out timestamp query pairs to passes in recording order.
+struct PassTimer<'a> {
+    queries: Option<&'a wgpu::QuerySet>,
+    next: u32,
+    max: u32,
+}
+
+impl PassTimer<'_> {
+    /// The query pair of the next pass, while queries remain.
+    fn next(&mut self) -> Option<(&wgpu::QuerySet, u32, u32)> {
+        let queries = self.queries?;
+        if self.next >= self.max {
+            return None;
+        }
+        let begin = self.next.checked_mul(2)?;
+        self.next = self.next.checked_add(1)?;
+        Some((queries, begin, begin.checked_add(1)?))
+    }
 }
 
 impl core::fmt::Debug for GpuDevice {
@@ -230,6 +269,7 @@ impl GpuDevice {
             backend,
             completed: Arc::new(AtomicU64::new(0)),
             pending: VecDeque::new(),
+            timing: None,
         })
     }
 
@@ -418,35 +458,227 @@ impl GpuDevice {
     // -- queue ----------------------------------------------------------------------------
 
     /// Encodes every validated command buffer and submits them in order, inside error scopes,
-    /// as our submission `index`.
-    pub(crate) fn execute(&mut self, batches: &[Batch<'_>], index: u64) -> Result<(), RhiError> {
+    /// as our submission `index`. A probe receives the recording and queue submission times;
+    /// with a slot, every pass up to the slot's capacity writes timestamps, which are resolved,
+    /// copied and mapped for [`Self::read_timestamps`].
+    pub(crate) fn execute(
+        &mut self,
+        batches: &[Batch<'_>],
+        index: u64,
+        mut probe: Option<&mut crate::timing::Probe>,
+    ) -> Result<(), RhiError> {
         self.pending
             .try_reserve(1)
             .map_err(|_| RhiError::OutOfMemory { bytes: 16 })?;
-        let submission = self.context.scoped(0, |device| {
+        let timed = probe
+            .as_ref()
+            .and_then(|probe| probe.slot)
+            .and_then(|slot| {
+                let timing = self.timing.as_ref()?;
+                Some((timing.slots.get(slot)?, timing.max_passes))
+            });
+        let measure = probe.is_some();
+        let queue = &self.queue;
+        let completed = &self.completed;
+        let (submission, used, record, submit) = self.context.scoped(0, |device| {
+            let start = measure.then(std::time::Instant::now);
             let mut buffers = Vec::new();
             buffers
-                .try_reserve_exact(batches.len())
+                .try_reserve_exact(batches.len().saturating_add(1))
                 .map_err(|_| RhiError::OutOfMemory {
                     bytes: batches.len() as u64,
                 })?;
+            let mut timer = PassTimer {
+                queries: timed.map(|(slot, _)| &slot.queries),
+                next: 0,
+                max: timed.map_or(0, |(_, max)| max),
+            };
             for batch in batches {
                 let mut encoder = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: batch.label });
                 for op in &batch.ops {
-                    encode(&mut encoder, op)?;
+                    encode(&mut encoder, op, &mut timer)?;
                 }
                 buffers.push(encoder.finish());
             }
-            let submission = self.queue.submit(buffers);
-            let completed = Arc::clone(&self.completed);
-            self.queue.on_submitted_work_done(move || {
+            let used = timer.next;
+            if let Some((slot, _)) = timed.filter(|_| used > 0) {
+                let bytes = u64::from(used).saturating_mul(16);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pass timestamps"),
+                });
+                encoder.resolve_query_set(
+                    &slot.queries,
+                    0..used.saturating_mul(2),
+                    &slot.resolve,
+                    0,
+                );
+                encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, Some(bytes));
+                buffers.push(encoder.finish());
+            }
+            let recorded = measure.then(std::time::Instant::now);
+            let submission = queue.submit(buffers);
+            let submitted = measure.then(std::time::Instant::now);
+            if let Some((slot, _)) = timed.filter(|_| used > 0) {
+                slot.flag.reset();
+                let flag = slot.flag.clone();
+                slot.read
+                    .slice(..u64::from(used).saturating_mul(16))
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        flag.resolve(result.is_ok())
+                    });
+            }
+            let completed = Arc::clone(completed);
+            queue.on_submitted_work_done(move || {
                 completed.fetch_max(index, Ordering::AcqRel);
             });
-            Ok::<_, RhiError>(submission)
+            let span = |from: Option<std::time::Instant>, to: Option<std::time::Instant>| {
+                from.zip(to)
+                    .map(|(from, to)| to.saturating_duration_since(from))
+            };
+            Ok::<_, RhiError>((
+                submission,
+                used,
+                span(start, recorded),
+                span(recorded, submitted),
+            ))
         })??;
+        if let Some(probe) = probe.as_deref_mut() {
+            probe.record = record;
+            probe.queue = submit;
+        }
+        if let (Some(slot), Some(timing)) =
+            (probe.and_then(|probe| probe.slot), self.timing.as_mut())
+            && let Some(slot) = timing.slots.get_mut(slot)
+        {
+            slot.used = used;
+        }
         self.pending.push_back((index, submission));
         Ok(())
+    }
+
+    /// What this device measures, given that it was created with timestamp queries.
+    pub(crate) fn timestamp_support(&self) -> crate::TimestampSupport {
+        if self
+            .context
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            crate::TimestampSupport::Measured {
+                period_ns: self.queue.get_timestamp_period(),
+            }
+        } else {
+            crate::TimestampSupport::Unsupported
+        }
+    }
+
+    /// Creates `slots` query sets of `2 * max_passes` timestamps with their resolve and
+    /// readback buffers, replacing earlier ones.
+    pub(crate) fn enable_timestamps(
+        &mut self,
+        max_passes: u32,
+        slots: u32,
+    ) -> Result<(), RhiError> {
+        let crate::TimestampSupport::Measured { period_ns } = self.timestamp_support() else {
+            return Err(RhiError::backend("the device has no timestamp queries"));
+        };
+        let queries = max_passes.saturating_mul(2);
+        let bytes = u64::from(queries).saturating_mul(8);
+        let mut ring = Vec::new();
+        ring.try_reserve_exact(slots as usize)
+            .map_err(|_| RhiError::OutOfMemory {
+                bytes: u64::from(slots),
+            })?;
+        for _ in 0..slots {
+            let set = self.context.scoped(0, |device| {
+                device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("pass timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: queries,
+                })
+            })?;
+            let buffer = |usage| {
+                self.context.scoped(bytes, |device| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("pass timestamps"),
+                        size: bytes,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                })
+            };
+            ring.push(GpuSlot {
+                queries: set,
+                resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC)?,
+                read: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)?,
+                flag: MapFlag::default(),
+                used: 0,
+            });
+        }
+        self.timing = Some(GpuTiming {
+            period_ns,
+            max_passes,
+            slots: ring,
+        });
+        Ok(())
+    }
+
+    /// Converts a finished slot's timestamps into pass times; `Ok(false)` while the readback
+    /// is still mapping. `passes` lists the timed passes first, in recording order.
+    pub(crate) fn read_timestamps(
+        &mut self,
+        slot: usize,
+        passes: &mut [crate::PassTiming],
+    ) -> Result<bool, RhiError> {
+        let timing = self
+            .timing
+            .as_ref()
+            .ok_or_else(|| RhiError::backend("timestamps are not enabled"))?;
+        let entry = timing
+            .slots
+            .get(slot)
+            .ok_or_else(|| RhiError::backend("unknown timestamp slot"))?;
+        if entry.used == 0 {
+            return Ok(true);
+        }
+        match entry.flag.state() {
+            super::MapState::Pending => return Ok(false),
+            super::MapState::Failed => {
+                return Err(RhiError::backend("the pass timestamp readback failed"));
+            }
+            super::MapState::Ready => {}
+        }
+        let bytes = u64::from(entry.used).saturating_mul(16);
+        {
+            let view = entry
+                .read
+                .get_mapped_range(..bytes)
+                .map_err(|err| RhiError::backend(err.to_string()))?;
+            let tick = |chunk: &[u8]| {
+                <[u8; 8]>::try_from(chunk)
+                    .map(u64::from_le_bytes)
+                    .unwrap_or_default()
+            };
+            for (pass, pair) in passes.iter_mut().zip(view.as_chunks::<16>().0) {
+                let (begin, end) = pair.split_at(8);
+                pass.time = crate::timing::pass_time(tick(begin), tick(end), timing.period_ns);
+            }
+        }
+        entry.read.unmap();
+        entry.flag.reset();
+        Ok(true)
+    }
+
+    /// The allocator's view of device memory, where wgpu sub-allocates.
+    pub(crate) fn memory_report(&self) -> Option<crate::MemoryReport> {
+        let report = self.context.device.generate_allocator_report()?;
+        Some(crate::MemoryReport {
+            allocated: report.total_allocated_bytes,
+            reserved: report.total_reserved_bytes,
+            allocations: report.allocations.len() as u64,
+            blocks: report.blocks.len() as u64,
+        })
     }
 
     /// Learns what the GPU finished; with `wait`, first blocks until our submission `wait` (or
@@ -719,7 +951,11 @@ fn buffer_copy<'a>(region: &BufRegion<'a>) -> Result<wgpu::TexelCopyBufferInfo<'
 }
 
 /// Records one validated command into a wgpu encoder.
-fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiError> {
+fn encode(
+    encoder: &mut wgpu::CommandEncoder,
+    op: &Op<'_>,
+    timer: &mut PassTimer<'_>,
+) -> Result<(), RhiError> {
     match op {
         Op::CopyBufferToBuffer {
             src,
@@ -788,7 +1024,13 @@ fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiErro
                 label: pass.label,
                 color_attachments: &colors,
                 depth_stencil_attachment,
-                timestamp_writes: None,
+                timestamp_writes: timer.next().map(|(query_set, begin, end)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(begin),
+                        end_of_pass_write_index: Some(end),
+                    }
+                }),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -826,7 +1068,13 @@ fn encode(encoder: &mut wgpu::CommandEncoder, op: &Op<'_>) -> Result<(), RhiErro
         Op::ComputePass(pass) => {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: pass.label,
-                timestamp_writes: None,
+                timestamp_writes: timer.next().map(|(query_set, begin, end)| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(begin),
+                        end_of_pass_write_index: Some(end),
+                    }
+                }),
             });
             for op in &pass.ops {
                 match op {

@@ -498,6 +498,10 @@ bitflags::bitflags! {
         const TEXTURE_COMPRESSION_BC = 1;
         /// ASTC low dynamic range block compression.
         const TEXTURE_COMPRESSION_ASTC = 2;
+        /// GPU timestamps around render and compute passes for
+        /// [`Device::enable_pass_timing`](crate::Device::enable_pass_timing). Null accepts it
+        /// for portable tests and reports [`PassTime::Unsupported`](crate::PassTime::Unsupported).
+        const PASS_TIMESTAMPS = 16;
         /// BC1 RGBA UNORM for the integer probe only. No general BC support.
         #[cfg(feature="native")]
         const TILE_BC1 = 4;
@@ -509,8 +513,9 @@ bitflags::bitflags! {
 
 #[cfg(feature = "wgpu")]
 impl DeviceFeatures {
-    fn flags() -> [(Self, wgpu::Features); 2] {
+    fn flags() -> [(Self, wgpu::Features); 3] {
         [
+            (Self::PASS_TIMESTAMPS, wgpu::Features::TIMESTAMP_QUERY),
             (
                 Self::TEXTURE_COMPRESSION_BC,
                 wgpu::Features::TEXTURE_COMPRESSION_BC,

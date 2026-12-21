@@ -272,6 +272,8 @@ pub struct Device {
     pub(crate) timeline: Timeline,
     pub(crate) belt: Belt,
     pub(crate) readbacks: Readbacks,
+    /// Pass timing reports, once enabled.
+    pub(crate) timing: Option<crate::timing::Timing>,
 }
 
 impl Device {
@@ -297,6 +299,7 @@ impl Device {
             timeline,
             belt,
             readbacks: Readbacks::default(),
+            timing: None,
             next_serial: 0,
             buffers: Table::new(id),
             textures: Table::new(id),

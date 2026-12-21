@@ -363,6 +363,7 @@ Run from the repository root after staging Slang with
 ```text
 cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
 cargo test -p pragma_rhi --all-features --test golden_cost -- --ignored --nocapture
+python tools/golden_cost.py [--lavapipe]
 ```
 
 The example matches Vulkan adapters by name and PCI IDs. Select a single
@@ -374,7 +375,7 @@ The leaf exposes a closed profile (decision #45). Five Slang stages use
 the same binary and reflection admission as #39. The trusted startup
 caller loads them before preparing a scene. Each prepared scene owns a
 headless logical device, pipeline, command pool, immutable recorded batch,
-fence, optional query pair and a bounded arena. This deliberately isolates
+fence, optional timestamp queries and a bounded arena. This deliberately isolates
 the probe from other device work. The general RHI command translator,
 renderer bundles and shared device integration are still pending.
 
@@ -400,9 +401,35 @@ renderer bundles and shared device integration are still pending.
   shader samples both before selection. No untrusted descriptor indices.
 - One slot stays occupied through collection. Poll checks fence status
   before reading queries or host bytes. Results preserve frame and pass IDs
-  and distinguish unavailable timestamps from zero. The timestamp interval
-  includes the copy. A failed wait poisons replay. Drop uses #42, including
+  and distinguish unavailable timestamps from zero. `gpu_ns` spans the
+  whole batch including the copy. Graphics scenes also write a pair around
+  the render pass alone (`pass_ns`), at the stages wgpu uses for its
+  beginning- and end-of-pass writes (#47). A failed wait poisons replay. Drop uses #42, including
   retention of the graphics owner if both final drains are inconclusive.
+
+## Pass timing and memory reports
+
+Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
+requests wgpu timestamp queries; Null accepts it and native adapters do not
+advertise it. `Device::enable_pass_timing` allocates a fixed ring of report
+slots and, on a measuring device, one query set with resolve and readback
+buffers per slot. Each later submission that finds a free slot records the
+open frame, every render and compute pass by command buffer and position,
+and CPU phases: validation and translation, backend execution, backend
+recording and the queue call alone. wgpu writes beginning- and end-of-pass
+timestamps for the first `max_passes` passes, resolves and copies them in an
+extra command buffer and maps the copy after submission.
+`Device::poll_pass_times` delivers the oldest finished report without
+blocking and swaps storage with the caller's report, so steady-state delivery
+does not allocate. A full ring counts skipped submissions instead of growing.
+Pass times are `Measured` (zero is valid), `Unsupported` (Null, native,
+adapters without timestamps or devices without the feature) or `Missed`.
+Null never synthesizes a zero. The clock is read only while timing is on.
+
+`Device::memory_report` returns wgpu's allocator totals (live
+sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and
+`None` on Null and native devices. Null keeps `allocated_bytes`. Driver
+heaps outside the allocator are measured per process by the cost harness.
 
 ## Presentation and recovery
 

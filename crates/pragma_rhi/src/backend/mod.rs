@@ -612,10 +612,17 @@ impl DeviceBackend {
     // -- queue ----------------------------------------------------------------------------
 
     /// Runs validated command buffers, in order, as our submission `index`.
-    pub(crate) fn execute(&mut self, batches: &[Batch<'_>], index: u64) -> Result<(), RhiError> {
+    /// With a probe, also measures the backend's recording and queue submission and writes
+    /// pass timestamps into the probe's slot.
+    pub(crate) fn execute(
+        &mut self,
+        batches: &[Batch<'_>],
+        index: u64,
+        probe: Option<&mut crate::timing::Probe>,
+    ) -> Result<(), RhiError> {
         match self {
             #[cfg(feature = "wgpu")]
-            Self::Wgpu(device) => device.execute(batches, index),
+            Self::Wgpu(device) => device.execute(batches, index, probe),
             #[cfg(feature = "native")]
             Self::Native(d) => native_execute(d, batches, index),
             Self::Null(device) => device.execute(batches, index),
@@ -775,7 +782,53 @@ impl DeviceBackend {
         }
     }
 }
+#[cfg_attr(not(feature = "wgpu"), allow(unused_variables))]
 impl DeviceBackend {
+    /// Whether the backend can time passes once the device has the feature (DECISIONS.md #47).
+    pub(crate) fn timestamp_support(&self) -> crate::TimestampSupport {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.timestamp_support(),
+            _ => crate::TimestampSupport::Unsupported,
+        }
+    }
+
+    /// Creates the query sets and readback buffers of `slots` timed submissions.
+    pub(crate) fn enable_timestamps(
+        &mut self,
+        max_passes: u32,
+        slots: u32,
+    ) -> Result<(), RhiError> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.enable_timestamps(max_passes, slots),
+            _ => Err(RhiError::backend("this backend has no timestamps")),
+        }
+    }
+
+    /// Fills the times of a finished timed submission; `Ok(false)` while its readback is
+    /// still mapping.
+    pub(crate) fn read_timestamps(
+        &mut self,
+        slot: usize,
+        passes: &mut [crate::PassTiming],
+    ) -> Result<bool, RhiError> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.read_timestamps(slot, passes),
+            _ => Err(RhiError::backend("this backend has no timestamps")),
+        }
+    }
+
+    /// The device memory allocator's report, where the backend keeps one.
+    pub(crate) fn memory_report(&self) -> Option<crate::MemoryReport> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.memory_report(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn native(&self) -> bool {
         #[cfg(feature = "native")]
         if matches!(self, Self::Native(_)) {

@@ -1274,6 +1274,26 @@ impl Device {
         buffers: &[CommandBuffer],
     ) -> Result<SubmissionIndex, (RhiError, bool)> {
         let index = self.timeline.next_submission().map_err(|err| (err, true))?;
+        // Pass timing (DECISIONS.md #47) reads the clock only when enabled.
+        let started = self.timing.as_mut().map(crate::timing::Timing::start);
+        if let Err(err) = self.submit_timed(uploads, buffers, index, started) {
+            if let (Some(started), Some(timing)) = (started, self.timing.as_mut()) {
+                timing.abandon(started);
+            }
+            return Err(err);
+        }
+        self.submitted(index);
+        Ok(SubmissionIndex(index))
+    }
+
+    fn submit_timed(
+        &mut self,
+        uploads: Option<&CommandBuffer>,
+        buffers: &[CommandBuffer],
+        index: u64,
+        started: Option<crate::timing::Started>,
+    ) -> Result<(), (RhiError, bool)> {
+        let frame = self.open_frame();
         let ctx = Ctx {
             limits: &self.limits,
             buffers: &self.buffers,
@@ -1301,20 +1321,32 @@ impl Device {
         for buffer in buffers {
             batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
         }
+        let mut probe = match (started, self.timing.as_ref()) {
+            (Some(started), Some(timing)) => {
+                Some((started, std::time::Instant::now(), timing.probe(&started)))
+            }
+            _ => None,
+        };
         if uploads.is_some() && !native {
             self.belt
                 .unmap_pending(&mut self.backend, &self.buffers, index);
         }
         self.backend
-            .execute(&batches, index)
+            .execute(&batches, index, probe.as_mut().map(|(_, _, probe)| probe))
             .map_err(|err| (err, native))?;
+        if let (Some((started, validated, probe)), Some(timing)) = (probe, self.timing.as_mut()) {
+            let executed = std::time::Instant::now();
+            let first = usize::from(uploads.is_some());
+            timing.finish(
+                started, validated, executed, &probe, &batches, first, index, frame,
+            );
+        }
         if native && uploads.is_some() {
             self.belt
                 .unmap_pending(&mut self.backend, &self.buffers, index);
         }
         drop(batches);
-        self.submitted(index);
-        Ok(SubmissionIndex(index))
+        Ok(())
     }
 
     /// Settles the timeline after a blocking read: everything submitted has finished.

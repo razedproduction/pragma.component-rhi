@@ -398,6 +398,15 @@ impl Device {
         self.timeline.open
     }
 
+    /// The index of the open frame, if one is open.
+    pub(crate) const fn open_frame(&self) -> Option<u64> {
+        if self.timeline.open {
+            self.timeline.next_frame.checked_sub(1)
+        } else {
+            None
+        }
+    }
+
     /// Records that submission `index` was made.
     pub(crate) const fn submitted(&mut self, index: u64) {
         self.timeline.submitted = index;

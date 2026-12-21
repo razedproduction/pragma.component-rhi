@@ -6,6 +6,15 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from
+  `Device::poll_pass_times` carry the submission, open frame, each pass's
+  buffer and position, CPU phases and `PassTime::Measured`, `Unsupported` or
+  `Missed`. wgpu measures with `DeviceFeatures::PASS_TIMESTAMPS`; Null and
+  native report `Unsupported`, never a zero. Storage is fixed when enabled.
+  `Device::memory_report` returns wgpu's allocator totals. The native golden
+  profile also times the render pass alone, and `tools/golden_cost.py` runs
+  matched cost comparisons with per-provider process memory.
+
 - Add a native Vulkan 1.2 headless profile for the seven golden scenes.
   Compare Slang and WGSL readbacks with `rhi_golden --compare-vulkan`.
   Reuse pipelines and recorded passes, with optional GPU timestamps and

@@ -282,6 +282,7 @@ mod resource;
 mod shader;
 mod submit;
 mod surface;
+mod timing;
 mod upload;
 
 pub use binding::{
@@ -331,6 +332,10 @@ pub use shader::{
 pub use surface::{
     CompositeAlphaMode, PresentMode, Surface, SurfaceCapabilities, SurfaceConfiguration,
     SurfaceError, SurfaceFrame,
+};
+pub use timing::{
+    MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryReport, PassKind, PassTime, PassTimes, PassTiming,
+    PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
 };
 pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, UploadTarget};
 
