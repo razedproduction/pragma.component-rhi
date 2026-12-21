@@ -6,6 +6,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Fixed
 
+- Report `ProviderError::Unavailable(Provider::Native)` instead of an opaque
+  initialization error when the Vulkan loader finds no compatible driver.
+
+- Restore Linux copy recording speed: encoder commands that own nothing are
+  written straight into the command list instead of through the stack
+  (`encode_copies/1000` was 2.4 to 2.7 times slower than 1.1.0 in CI).
+
 - Restore Null copy submission speed lost in 1.1.0: render passes sit
   beside the validated operations instead of inside each one
   (`submit_copies/1000` 384 to 284 µs), without a heap call per pass.
