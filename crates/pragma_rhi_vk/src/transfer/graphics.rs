@@ -72,6 +72,7 @@ pub struct Prepared {
 }
 /// Completed readback and separate queue and GPU measurements.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Output {
     /// Caller frame identity (zero for synchronous replay).
     pub frame: u64,
