@@ -4,6 +4,33 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed (breaking toward 2.0; see docs/migration-2.0.md)
+
+- Native provider: `create_shader_module` accepts only reviewed registry
+  modules (`RhiError::UntrustedShader` otherwise, WGSL included). The native
+  device now creates buffers, bind group layouts, bind groups, pipeline layouts
+  and compute pipelines and runs compute passes, copies and clears; textures,
+  samplers and render commands stay `NativeUnsupported` (DECISIONS.md #53, #54).
+
+### Added (V5a)
+
+- Native compute translator in `pragma_rhi_vk` (`transfer/dispatch.rs`, one new
+  unsafe file, 7 sites) and a trusted-module registry with reviewed `reduce`,
+  `scanblock`, `scanadd` and `particle` kernels beside `integer`
+  (`TrustedModule`, `Interface`, `Slot`, `Access`; facade re-exports under
+  `native`). `ComputePass::dispatch_workgroups_indirect`,
+  `RhiError::UntrustedShader`. Compute-only facade test against a CPU oracle at
+  2^8 to 2^20 words. `docs/migration-2.0.md` is the consumer rework ledger.
+- Indirect dispatch is bounded on the device: counts above 65535 dispatch nothing
+  (reviewed `clampargs` kernel, private scratch, at most 256 indirect dispatches
+  per submission, same rule on every provider). Layouts are checked against the
+  device's descriptor limits (`Error::Layout`). The leaf records command streams
+  in device-owned, reused storage (`record`, `submit_recorded`). The registry
+  test reads the reviewed reflection and SPIR-V per binding (DECISIONS.md #55).
+  The count of indirect dispatches per submission is taken while validating
+  each command buffer (no second walk), and `release_group` leaves the private
+  indirect scratch group alone, as `release` does the scratch buffer.
+
 ### Fixed
 
 - Report `ProviderError::Unavailable(Provider::Native)` instead of an opaque

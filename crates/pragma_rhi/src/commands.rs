@@ -577,6 +577,10 @@ pub(crate) enum ComputeCommand {
         y: u32,
         z: u32,
     },
+    DispatchIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
 }
 
 impl ComputeCommand {
@@ -585,6 +589,7 @@ impl ComputeCommand {
             Self::SetPipeline(_) => "set_pipeline",
             Self::SetBindGroup { .. } => "set_bind_group",
             Self::Dispatch { .. } => "dispatch_workgroups",
+            Self::DispatchIndirect { .. } => "dispatch_workgroups_indirect",
         }
     }
 }
@@ -1151,6 +1156,23 @@ impl ComputePass<'_> {
     /// [`Limits::max_compute_workgroups_per_dimension`](crate::Limits::max_compute_workgroups_per_dimension).
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
         self.push(ComputeCommand::Dispatch { x, y, z });
+    }
+
+    /// Dispatches with the workgroup counts read from `buffer` at `offset`: three `u32`
+    /// words (x, y, z). The buffer needs [`BufferUsages::INDIRECT`](crate::BufferUsages::INDIRECT),
+    /// `offset` is a multiple of 4 and the three words lie inside it. The buffer may be
+    /// written by an earlier dispatch of the same submission, but not by this one
+    /// (a writable binding of the buffer in the same dispatch is a usage conflict).
+    ///
+    /// The counts are produced on the GPU, so they are checked there: when any count is
+    /// above [`Limits::max_compute_workgroups_per_dimension`](crate::Limits::max_compute_workgroups_per_dimension)
+    /// the whole dispatch does nothing (as if all three were zero); it is never an error and
+    /// never reaches the driver. The native provider enforces this with a reviewed kernel
+    /// (DECISIONS.md #53) and so does wgpu's indirect validation (not measured here); the
+    /// null backend runs no dispatches. A submission holds at most 256 indirect dispatches
+    /// ([`InvalidCommand`](crate::RhiError::InvalidCommand) otherwise).
+    pub fn dispatch_workgroups_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(ComputeCommand::DispatchIndirect { buffer, offset });
     }
 
     /// Ends the pass (as dropping it does).

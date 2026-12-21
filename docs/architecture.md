@@ -407,6 +407,48 @@ renderer bundles and shared device integration are still pending.
   beginning- and end-of-pass writes (#47). A failed wait poisons replay. Drop uses #42, including
   retention of the graphics owner if both final drains are inconclusive.
 
+## V5a trusted modules and the native compute translator
+
+**Decision #53.** The registry (`pragma_rhi_vk/src/registry.rs`) is a fixed table of
+reviewed Slang 2026.24.2 binaries, each with reflection and a host interface (workgroup
+size and, per binding, set, binding, access and minimum range). `TrustedModule::find`
+compares whole words, so a changed word, a truncation or an extension is not a module, and
+Vulkan always reads the embedded words. The table generalises the single-binary token of
+#39 and #44; there is still no general Slang, user SPIR-V or WGSL on native (V5b).
+
+Review of the four added kernels (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`;
+reproduced byte for byte by `tools/package_slang.py`):
+
+- `reduce` (256 threads): reads `input[i]` only when `i < params.n && i < length(input)` (`GetDimensions`
+  for the runtime array), sums in workgroup memory behind barriers, writes `partials[group]`
+  from lane 0 only when `group < length(partials)`.
+- `scanblock` (256): inclusive Hillis-Steele scan in workgroup memory; loads and stores are
+  guarded by `i < params.n && i < length`; the block total (`shared[255]`, dead lanes hold 0) goes to
+  `sums[group]` from lane 255 only when `group < length(sums)`.
+- `scanadd` (256): adds `sums[group - 1]` (read only for `group >= 1`, `group - 1 < length`)
+  to each guarded element.
+- `particle` (64): returns at once when `i >= params.n` or `i >= length(particles)`; other
+  accesses touch `particles[i]` only. Integer fixed-point arithmetic is wrapping, so results
+  are deterministic and equal to the CPU oracle in the test.
+
+`clampargs` (64 threads) is the translator's own kernel: it treats the scratch buffer as
+triples and replaces every triple with a count above 65535 in any dimension by (0, 0, 0);
+thread `i` touches only words `3i..3i+2` and only when `i < length / 3`.
+
+Every storage access is therefore bounded by `i < n` and by the bound range, independent of
+the dispatch size, and `robustBufferAccess` is enabled where available as a second layer.
+
+The translator (`transfer/dispatch.rs`) validates the whole command stream against the
+device's objects before recording: ids and owners, layout equality per set, dynamic offsets
+(count, alignment, range), the module's minimum range per binding, workgroup limits, indirect
+usage and bounds. It then records one command buffer with a global memory dependency before
+each data-moving command and a host barrier at the end, and submits on the timeline.
+Layouts and pipelines are structural and device-lifetime; bind groups own one descriptor
+pool each and retire after their last submission. Known tradeoffs: no per-range barriers,
+indirect counts are copied into private scratch and clamped on the device before the
+indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
+synchronously on native.
+
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`

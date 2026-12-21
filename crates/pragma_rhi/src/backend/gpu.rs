@@ -1162,6 +1162,9 @@ fn encode(
                         compute.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
                     ComputeOp::Dispatch([x, y, z]) => compute.dispatch_workgroups(*x, *y, *z),
+                    ComputeOp::DispatchIndirect(buffer, offset) => {
+                        compute.dispatch_workgroups_indirect(wgpu_of(buffer)?, *offset);
+                    }
                 }
             }
         }

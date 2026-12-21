@@ -1,0 +1,1 @@
+scanadd.slang -entry main -target spirv -profile spirv_1_5 -o scanadd.spv -reflection-json scanadd.json -depfile deps

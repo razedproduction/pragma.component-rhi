@@ -2,6 +2,7 @@
 use super::{Error, TileFeatures};
 pub mod cache;
 pub(crate) mod compute;
+pub mod dispatch;
 pub mod graphics;
 pub mod present;
 pub mod scan;
@@ -78,6 +79,7 @@ pub struct Adapter {
     compression: (bool, bool),
     draw_parameters: bool,
     wave: bool,
+    robust: bool,
     bits: u32,
     family: u32,
     props: vk::PhysicalDeviceProperties,
@@ -154,6 +156,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
             features.features.texture_compression_bc != 0,
             features.features.texture_compression_astc_ldr != 0,
         );
+        let robust = features.features.robust_buffer_access != 0;
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -162,6 +165,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
             out.push(Adapter {
                 compression,
                 draw_parameters: draw.shader_draw_parameters != 0,
+                robust,
                 wave: subgroup
                     .supported_stages
                     .contains(vk::ShaderStageFlags::COMPUTE)
@@ -234,7 +238,9 @@ impl Adapter {
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let enabled = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(tiles.bc1)
-            .texture_compression_astc_ldr(tiles.astc_4x4);
+            .texture_compression_astc_ldr(tiles.astc_4x4)
+            // Defense in depth for the reviewed kernels' own bounds guards (#53).
+            .robust_buffer_access(self.robust);
         let extensions = [ash::khr::swapchain::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(if presenting { &extensions } else { &[] })
@@ -269,6 +275,7 @@ impl Adapter {
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
+            dispatch: Default::default(),
         };
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -316,6 +323,7 @@ struct Buffer {
     bytes: u64,
     last: u64,
     dead: bool,
+    usage: vk::BufferUsageFlags,
 }
 
 /// A four-byte aligned copy or zero fill. IDs come from [Device::allocate].
@@ -355,6 +363,7 @@ pub struct Device {
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
     scan_builds: u32,
+    dispatch: dispatch::State,
     graphics: Option<graphics::Resources>,
     cache: cache::Live,
     epoch: u64,
@@ -411,6 +420,7 @@ impl Drop for Device {
             for slot in &mut self.scans {
                 slot.destroy(&self.raw);
             }
+            self.dispatch.destroy(&self.raw);
             for slot in &self.slots {
                 self.raw.destroy_command_pool(slot.pool, None)
             }
@@ -604,13 +614,28 @@ impl Device {
     ) -> Result<(u64, u32), Error> {
         self.allocate_profile(size, non_coherent, storage, false)
     }
-    #[allow(unsafe_code)]
     fn allocate_profile(
         &mut self,
         size: u64,
         non_coherent: bool,
         storage: bool,
         graphics: bool,
+    ) -> Result<(u64, u32), Error> {
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if storage {
+            usage |= vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
+        if graphics {
+            usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+        }
+        self.allocate_flags(size, non_coherent, usage)
+    }
+    #[allow(unsafe_code)]
+    fn allocate_flags(
+        &mut self,
+        size: u64,
+        non_coherent: bool,
+        usage: vk::BufferUsageFlags,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
@@ -619,14 +644,6 @@ impl Device {
             }
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             let id = next_id(&NEXT)?;
-            let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-            if storage {
-                usage |=
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-            }
-            if graphics {
-                usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
-            }
             let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
             let raw = unsafe { d.raw.create_buffer(&info, None) }?;
@@ -637,6 +654,7 @@ impl Device {
                 bytes: 0,
                 last: 0,
                 dead: false,
+                usage,
             };
             let init = (|| {
                 // SAFETY: newly created unbound buffer from this device.
@@ -681,6 +699,10 @@ impl Device {
     }
     /// Invalidate immediately and free after the last submission.
     pub fn release(&mut self, id: u64) {
+        // The indirect scratch belongs to the translator.
+        if self.dispatch.is_scratch(id) {
+            return;
+        }
         if let Some(b) = self.buffers.get_mut(&id) {
             b.dead = true
         }
@@ -754,6 +776,7 @@ impl Device {
             // SAFETY: private timeline, signaled only by this queue.
             d.completed = unsafe { d.raw.get_semaphore_counter_value(d.semaphore) }?;
             d.retire();
+            d.retire_groups();
             Ok(d.completed)
         })
     }
@@ -1101,6 +1124,7 @@ mod tests {
             bytes: 64,
             last: 0,
             dead: false,
+            usage: vk::BufferUsageFlags::empty(),
         };
         // Even a partial access uses whole atoms, including the final short one.
         let range = b.mapped_range();

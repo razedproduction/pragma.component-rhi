@@ -220,14 +220,24 @@ impl<'d> Ctx<'d> {
                 bytes: buffer.commands.len() as u64,
             })?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
+        let mut indirect = 0usize;
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
-            ops.push(self.command(site, command, &mut passes)?);
+            let op = self.command(site, command, &mut passes)?;
+            if let Op::ComputePass(pass) = &op {
+                indirect = indirect.saturating_add(pass.indirect);
+            }
+            ops.push(op);
         }
-        Ok(Batch { label, ops, passes })
+        Ok(Batch {
+            label,
+            ops,
+            passes,
+            indirect,
+        })
     }
 
     fn command(
@@ -1175,12 +1185,43 @@ impl<'d> Ctx<'d> {
                     }
                     ComputeOp::Dispatch([*x, *y, *z])
                 }
+                ComputeCommand::DispatchIndirect { buffer, offset } => {
+                    let entry = pipeline.ok_or_else(|| site.fail("no pipeline is set"))?;
+                    self.check_groups(site, entry.info.layout, &entry.meta, &groups)?;
+                    let target = self.buffer(*buffer)?;
+                    site.check(target.info.usage.contains(BufferUsages::INDIRECT), || {
+                        "the indirect buffer lacks INDIRECT usage".to_owned()
+                    })?;
+                    site.check(offset.is_multiple_of(4), || {
+                        format!("the indirect offset {offset} is not a multiple of 4")
+                    })?;
+                    site.check(within(*offset, 12, target.info.size), || {
+                        "the indirect arguments are out of bounds".to_owned()
+                    })?;
+                    let used = self
+                        .pipeline_layouts
+                        .get(entry.info.layout)?
+                        .info
+                        .bind_group_layouts
+                        .len();
+                    let mut scope = Scope::default();
+                    for bound in groups.iter().take(used).flatten() {
+                        self.scope_group(site, &mut scope, *bound)?;
+                    }
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    ComputeOp::DispatchIndirect(&target.obj, *offset)
+                }
             };
             ops.push(op);
         }
+        let indirect = ops
+            .iter()
+            .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
+            .count();
         Ok(ComputePassOp {
             label: pass.label.as_deref(),
             ops,
+            indirect,
         })
     }
 }
@@ -1194,6 +1235,9 @@ const fn index_size(format: IndexFormat) -> u64 {
 
 // ---------------------------------------------------------------------------------------------
 // The device's queue
+
+/// The most indirect dispatches one submission may hold (DECISIONS.md #53).
+pub(crate) const MAX_INDIRECT_DISPATCHES: usize = 256;
 
 impl Device {
     /// Validates a command buffer against the live tables without submitting it.
@@ -1340,6 +1384,23 @@ impl Device {
         }
         for buffer in buffers {
             batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
+        }
+        // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
+        // the first to refuse a stream.
+        let indirect = batches
+            .iter()
+            .fold(0usize, |sum, batch| sum.saturating_add(batch.indirect));
+        if indirect > MAX_INDIRECT_DISPATCHES {
+            return Err((
+                RhiError::InvalidCommand {
+                    label: None,
+                    command: "dispatch_workgroups_indirect",
+                    reason: format!(
+                        "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
+                    ),
+                },
+                true,
+            ));
         }
         let mut probe = match (started, self.timing.as_ref()) {
             (Some(started), Some(timing)) => {

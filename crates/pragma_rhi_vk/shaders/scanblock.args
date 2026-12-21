@@ -1,0 +1,1 @@
+scanblock.slang -entry main -target spirv -profile spirv_1_5 -o scanblock.spv -reflection-json scanblock.json -depfile deps

@@ -29,6 +29,10 @@ pub enum RhiError {
     /// The selected native provider does not implement this operation yet.
     #[error("unsupported native operation: {0}")]
     NativeUnsupported(&'static str),
+    /// The native provider only admits the reviewed modules of its registry; this module is
+    /// not one of them (DECISIONS.md #53).
+    #[error("shader module is not in the native trusted-module registry")]
+    UntrustedShader,
     /// The native queue wait failed with this Vulkan result. Recreate the device.
     #[error("native queue wait failed ({0}), device epoch closed")]
     NativeQueueWait(i32),
