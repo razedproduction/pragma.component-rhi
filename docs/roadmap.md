@@ -1076,6 +1076,23 @@ Use a standalone consumer before integrating any solver.
   private clamp group's id as `release` ignores the scratch buffer; test
   `the_indirect_scratch_survives_release_attempts` releases every foreign id
   and still runs an indirect dispatch (it fails with the guard removed).
+- Round 2 checks, with the exact CI flags: fmt; clippy `-D warnings` for the
+  whole workspace, all targets and features, on Windows and with
+  `--target x86_64-unknown-linux-gnu` (stub `cc` and `ar` outside the
+  repository for criterion's `alloca`); MSRV 1.88 with
+  `RUSTFLAGS="-D warnings"`, all targets (152 passed) and doctests; rustdoc
+  `-D warnings`; cargo-deny ok; audit against `codex/rhi-v4`'s `layers.toml`
+  (87, passed); workspace tests with `--include-ignored` on the GTX 650, one
+  thread (374 passed, 0 failed); the four facade feature combinations (117,
+  123, 119, 126 passed); the native executables under synchronization
+  validation on GTX 650 and lavapipe (all exit 0, validation clean); Miri on
+  the leaf lib (24 passed, 6 ignored). Null bench gate, three rounds, base
+  `f35824c` (before the fold) against head: `submission/submit_copies/1000`
+  288.06 to 287.19 µs (0.997), all measurements ok, runner noise 0.2%
+  (`encode_draws` reads 0.614 against that base's 12.00 µs outlier; against
+  `43561df` it was 1.010 in round 1). Round 1 measured `submit_copies` at
+  280.6 µs against `43561df` and 292.9 µs with the separate walk, so the fold
+  removes the 4% round 1 reported.
 
 ## V6 — Vulkan-only release
 
