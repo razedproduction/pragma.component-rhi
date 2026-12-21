@@ -462,15 +462,61 @@ Use a standalone consumer before integrating any solver.
 
 ## V3 — Graphics parity
 
-- [ ] Use traditional render passes and framebuffers. Port the seven golden
+- [x] Use traditional render passes and framebuffers. Port the seven golden
       scenes to Slang alongside the WGSL references. Exercise matrix layout,
       winding, depth, blending, MSAA, sampling, coordinate conventions and sRGB.
-- [ ] Compare both Vulkan providers on the same lavapipe runner. Repeat on
+- [x] Compare both Vulkan providers on the same lavapipe runner. Repeat on
       fresh resources. Investigate every difference before changing hashes.
       Use reviewed CI artifacts per decision #26. Keep WARP results separate.
 - [ ] Compare CPU submission, GPU time where available, allocations and peak
       memory on matched hardware and workloads. Retain the Null benchmark
       gate and report driver costs separately.
+
+### V3 local review — 2026-12-21
+
+- Implementation `8616060..413150a` on `codex/rhi-v3`. Added the closed
+  `pragma_rhi_vk` graphics profile, checked Slang startup, resident passes,
+  frame/pass collection and a comparison mode for the golden example.
+  No facade API, default provider, dependency, WGSL or golden hash change.
+  See [architecture](architecture.md#v3-headless-graphics) and #45–46.
+- Compared wgpu Vulkan and native Vulkan 1.2 on Windows x86-64, GTX 650
+  (30.0.14.7514) and Mesa lavapipe 26.3.2 (LLVM 23.1.7). All seven
+  outputs matched byte for byte per adapter on fresh resources and
+  resident replay. Includes compute image and hash words. Verified active
+  synchronization validation for both runs, occupied-slot rejection,
+  delayed collection with IDs (42, 3), duplicate collection rejection and
+  drop with work pending. All 15 leaf tests passed on each ICD with layers.
+  Neither exposed an eligible non-coherent host type.
+- Rechecked renderer 2f32c5d §13 and math c026e84. Used Mat4 and Vec4
+  writers for the 80-byte transform. Checked depth, culling, viewport,
+  dynamic stencil reference, blend constant, MSAA, sampling, sRGB and
+  both forms of indirect draw. An initial validation error identified
+  DrawParameters in quadVS. Query and enable it for that scene only.
+  V2a still owns indirect dispatch. Draw arguments are private constants.
+- The separate stored-hash runs differ for lavapipe sRGB
+  (`3c2498a5a8aa4d61` vs `5d9a5b26c062f17f`) and WARP textured
+  (`3bd4194f04d5e1fe` vs `c444e5d6d946a6f1`). Built the unchanged
+  8616060 archive and reproduced both exact differences with wgpu alone.
+  Each other software hash matched. This isolates both differences from
+  V3. Pixel attribution against the original CI images remains open.
+  No reviewed replacement artifact was available (#26).
+- Packaged Slang 2026.24.2 reproduced all five pairs. Each passed
+  spirv-val for Vulkan 1.2. A 16619-byte colorVS cache entry exposed a
+  previous whole-entry limit. Bound each compiler output separately and
+  the envelope by their combined maximum plus header and trusted key.
+  Five launches cold, zero warm and zero after restart with no compiler.
+  A truncated colorVS entry failed offline. Restoring slangc repaired
+  just that entry with one launch.
+- Eight new ash blocks and five test allocator occurrences. Audit against
+  8616060 passed with 51 total. No editor shortcuts. Host Miri passed
+  11 leaf tests, excluding four Vulkan tests. The isolated meter passed
+  Linux-target Miri and a Windows Miri standalone run. Windows Miri
+  test harness teardown reported a Stacked Borrows violation in
+  std/sys/alloc/windows.rs:189, reproduced with System alone and a
+  trivial test. No Vulkan execution under Miri.
+- Gaps include Linux GPU and hosted CI runs, renderer FrameReport delivery,
+  arbitrary draw streams, validated bundles and cross-component asset and
+  pose tests. No presentation, recovery or shared-device integration here.
 
 ## V4 — Presentation, device loss and driver cache
 
