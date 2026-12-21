@@ -67,7 +67,68 @@ jobs:
       # required, so a runner without it fails instead of passing silently.
       - name: lavapipe
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+      - name: Verify the packaged Slang distribution and compiler import closure
+        run: python tools/package_slang.py
+      - name: Validate Slang output with SPIRV-Tools v2026.5
+        if: runner.os == 'Linux'
+        run: |
+          set -eo pipefail
+          mkdir -p target/spirv/external/spirv-headers
+          curl -fsSL https://github.com/KhronosGroup/SPIRV-Tools/archive/340b4c41f92610d914abbf3754ba2354856a580f.tar.gz | tar xz --strip-components=1 -C target/spirv
+          curl -fsSL https://github.com/KhronosGroup/SPIRV-Headers/archive/fb1379425b16e58dcbdda7be0f8604a7f5cdce78.tar.gz | tar xz --strip-components=1 -C target/spirv/external/spirv-headers
+          test -f target/spirv/external/spirv-headers/include/spirv/unified1/spirv.core.grammar.json
+          grep -F fb1379425b16e58dcbdda7be0f8604a7f5cdce78 target/spirv/DEPS
+          cmake -S target/spirv -B target/validator -DSPIRV-Headers_SOURCE_DIR="$PWD/target/spirv/external/spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
+          cmake --build target/validator --target spirv-val --parallel 3
+          target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
+          for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient; do
+            target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
+          done
+      - name: Native headless transfers and compute with synchronization validation
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LOADER_DEBUG: layer
+        run: |
+          set -eo pipefail
+          export VK_LAYER_SETTINGS_PATH="$PWD/target"
+          cat > target/vk_layer_settings.txt <<'EOF'
+          khronos_validation.validate_sync = true
+          khronos_validation.report_flags = info,warn,error
+          khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+          khronos_validation.log_filename = stdout
+          EOF
+          VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$VK_DRIVER_FILES"
+          export VK_DRIVER_FILES
+          cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/native.log
+          cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee target/headless.log
+          cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture 2>&1 | tee target/slang.log
+          cargo test -p pragma_rhi --no-default-features --features native --test scan -- --ignored --nocapture 2>&1 | tee target/scan.log
+          grep -i llvmpipe target/scan.log
+          grep -F 'scan restart: zero compiler starts' target/scan.log
+          grep -F 'scan cold=1 warm=0 repaired=1 builds=8 alternating=8' target/scan.log
+          grep -i llvmpipe target/slang.log
+          grep -F 'Bc1 exact' target/slang.log
+          cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
+          grep -F 'Native llvmpipe' target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/parity.log
+      - name: Reference headless transfers
+        if: runner.os == 'Linux'
+        run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
+      - if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-validation
+          path: |
+            target/native.log
+            target/headless.log
+            target/slang.log
+            target/scan.log
+            target/parity.log
+          if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})
         run: cargo run -p pragma_rhi --example rhi_golden -- --adapter ${{ matrix.adapter }} --dump target/golden
       # On a mismatch: every scene image (PPM) and the golden.txt the run would bless.
@@ -127,6 +188,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  providers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Null, native, reference and combined facade
+        shell: bash
+        run: |
+          set -euo pipefail
+          for features in "" native wgpu native,wgpu; do
+            cargo test -p pragma_rhi --no-default-features --features "$features" --lib --tests
+          done
+          tree=$(cargo tree -p pragma_rhi --no-default-features --features native -e normal --prefix none)
+          if grep -E '^(wgpu(-[^ ]+)?|pollster) ' <<< "$tree"; then
+            exit 1
+          fi
+      - run: rustup toolchain install nightly --profile minimal --component miri
+      - run: cargo +nightly miri test -p pragma_rhi_vk --lib
+
   audit:
     name: Purity, layers & unsafe budget
     runs-on: ubuntu-latest
@@ -145,9 +225,9 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             git show "${{ github.event.pull_request.base.sha }}:layers.toml" > "$RUNNER_TEMP/base-layers.toml"
-            python tools/audit_workspace.py . "--unsafe-baseline=$RUNNER_TEMP/base-layers.toml"
+            python tools/audit_workspace.py . --all-features "--unsafe-baseline=$RUNNER_TEMP/base-layers.toml"
           else
-            python tools/audit_workspace.py .
+            python tools/audit_workspace.py . --all-features
           fi
 
   semver:

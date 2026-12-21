@@ -326,14 +326,14 @@ pub struct Origin3d {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TexelCopyBufferLayout {
-    /// The first byte of the first texel; a multiple of the format's texel size.
+    /// The first byte of the first block, a multiple of the format's block size.
     pub offset: u64,
-    /// The bytes from the start of one row to the next; a multiple of
+    /// The bytes from the start of one block row to the next; a multiple of
     /// [`COPY_BYTES_PER_ROW_ALIGNMENT`] and at least a row's bytes. Required when the copy has
     /// more than one row.
     pub bytes_per_row: Option<u32>,
-    /// The rows from the start of one image (layer or slice) to the next; at least the copy's
-    /// height. Required when the copy has more than one image.
+    /// The block rows from the start of one image to the next, at least the copy's
+    /// height in blocks. Required when the copy has more than one image.
     pub rows_per_image: Option<u32>,
 }
 
@@ -640,6 +640,7 @@ fn try_copy<T: Clone>(items: &[T], out_of_memory: &mut bool) -> Vec<T> {
 /// ```
 #[derive(Debug, Default)]
 pub struct CommandEncoder {
+    spare_render: Option<RenderPassData>,
     label: Option<String>,
     commands: Vec<Command>,
     out_of_memory: bool,
@@ -650,6 +651,7 @@ impl CommandEncoder {
     #[must_use]
     pub fn new(label: Option<&str>) -> Self {
         Self {
+            spare_render: None,
             label: label.map(str::to_owned),
             commands: Vec::new(),
             out_of_memory: false,
@@ -666,6 +668,16 @@ impl CommandEncoder {
         try_push(&mut self.commands, command, &mut self.out_of_memory);
     }
 
+    /// Room for one more command. Commands that own nothing are built only after this check: a
+    /// command built first has to be dropped when it fails, which keeps a temporary in the
+    /// caller's loop and moves every command through the stack (DECISIONS.md #56).
+    #[inline]
+    fn reserve(&mut self) -> bool {
+        let reserved = self.commands.try_reserve(1).is_ok();
+        self.out_of_memory |= !reserved;
+        reserved
+    }
+
     /// Copies `size` bytes between two different buffers. The source needs
     /// [`BufferUsages::COPY_SRC`](crate::BufferUsages::COPY_SRC), the destination
     /// [`BufferUsages::COPY_DST`](crate::BufferUsages::COPY_DST); offsets and size are multiples
@@ -678,13 +690,15 @@ impl CommandEncoder {
         dst_offset: u64,
         size: u64,
     ) {
-        self.push(Command::CopyBufferToBuffer {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            size,
-        });
+        if self.reserve() {
+            self.commands.push(Command::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            });
+        }
     }
 
     /// Fills a range of a buffer with zeros (`size: None` clears to the end). The buffer needs
@@ -705,11 +719,13 @@ impl CommandEncoder {
     /// # Ok::<(), RhiError>(())
     /// ```
     pub fn clear_buffer(&mut self, buffer: Buffer, offset: u64, size: Option<u64>) {
-        self.push(Command::ClearBuffer {
-            buffer,
-            offset,
-            size,
-        });
+        if self.reserve() {
+            self.commands.push(Command::ClearBuffer {
+                buffer,
+                offset,
+                size,
+            });
+        }
     }
 
     /// Copies texels from a buffer with
@@ -752,7 +768,10 @@ impl CommandEncoder {
         dst: TexelCopyTextureInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyBufferToTexture { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyBufferToTexture { src, dst, size });
+        }
     }
 
     /// Copies a region of a texture with
@@ -764,7 +783,10 @@ impl CommandEncoder {
         dst: TexelCopyBufferInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyTextureToBuffer { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyTextureToBuffer { src, dst, size });
+        }
     }
 
     /// Copies a region between two textures of the same format; within one texture the
@@ -775,21 +797,48 @@ impl CommandEncoder {
         dst: TexelCopyTextureInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyTextureToTexture { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyTextureToTexture { src, dst, size });
+        }
     }
 
     /// Begins a render pass; it ends when the returned [`RenderPass`] is dropped.
     pub fn begin_render_pass(&mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'_> {
-        let colors = try_copy(desc.color_attachments, &mut self.out_of_memory);
+        let mut data = self.spare_render.take().unwrap_or_default();
+        if data.label.as_deref() != desc.label {
+            data.label = desc.label.map(str::to_owned);
+        }
+        data.colors.clear();
+        if data
+            .colors
+            .try_reserve_exact(desc.color_attachments.len())
+            .is_ok()
+        {
+            data.colors.extend_from_slice(desc.color_attachments);
+        } else {
+            self.out_of_memory = true;
+        }
+        data.depth_stencil = desc.depth_stencil_attachment;
+        data.commands.clear();
         RenderPass {
-            data: RenderPassData {
-                label: desc.label.map(str::to_owned),
-                colors,
-                depth_stencil: desc.depth_stencil_attachment,
-                commands: Vec::new(),
-            },
+            data,
             encoder: self,
         }
+    }
+
+    /// Reclaims a recording task's storage without retaining any commands.
+    pub(crate) fn recycle(buffer: CommandBuffer) -> Self {
+        let mut encoder = Self::from_buffer(buffer);
+        encoder.out_of_memory = false;
+        encoder.spare_render = encoder
+            .commands
+            .drain(..)
+            .find_map(|command| match command {
+                Command::RenderPass(pass) => Some(pass),
+                _ => None,
+            });
+        encoder
     }
 
     /// Begins a compute pass; it ends when the returned [`ComputePass`] is dropped.
@@ -825,6 +874,7 @@ impl CommandEncoder {
     /// submission).
     pub(crate) fn from_buffer(buffer: CommandBuffer) -> Self {
         Self {
+            spare_render: None,
             label: buffer.label,
             commands: buffer.commands,
             out_of_memory: buffer.out_of_memory,

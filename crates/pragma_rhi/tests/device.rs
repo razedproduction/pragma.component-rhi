@@ -230,3 +230,98 @@ fn limits_with_max_buffer_size(bytes: u64) -> Limits {
     limits.max_buffer_size = bytes;
     limits
 }
+
+#[test]
+fn compression_is_opt_in_and_copies_physical_blocks() -> Result<(), RhiError> {
+    use pragma_rhi::{DeviceFeatures, TexelCopyTextureInfo};
+    let null = Instance::new(&InstanceDescriptor::null());
+    let gpu = Instance::new(&InstanceDescriptor::default());
+    let adapter = null.adapters().remove(0);
+    assert_eq!(adapter.features(), DeviceFeatures::all());
+    assert!(matches!(
+        adapter.request_device_with_features(
+            &DeviceDescriptor::default(),
+            DeviceFeatures::from_bits_retain(128)
+        ),
+        Err(RhiError::UnsupportedFeatures(_))
+    ));
+    for adapter in null.adapters().into_iter().chain(gpu.adapters()) {
+        let mut baseline = adapter.request_device(&DeviceDescriptor::default())?;
+        let mut device = adapter
+            .request_device_with_features(&DeviceDescriptor::default(), adapter.features())?;
+        for format in [
+            TextureFormat::Bc1RgbaUnorm,
+            TextureFormat::Bc7RgbaUnormSrgb,
+            TextureFormat::Astc4x4Unorm,
+        ] {
+            let size = Extent3d {
+                width: 12,
+                height: 8,
+                depth_or_array_layers: 2,
+            };
+            let desc = TextureDescriptor {
+                size,
+                format,
+                mip_level_count: 4,
+                usage: TextureUsages::COPY_SRC
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::TEXTURE_BINDING,
+                ..Default::default()
+            };
+            assert!(matches!(
+                baseline.create_texture(&desc),
+                Err(RhiError::UnsupportedFeatures(_))
+            ));
+            if !device.features().contains(format.required_features()) {
+                continue;
+            }
+            assert!(
+                device
+                    .create_texture(&TextureDescriptor {
+                        size: Extent3d { width: 11, ..size },
+                        ..desc
+                    })
+                    .is_err()
+            );
+            assert!(
+                device
+                    .create_texture(&TextureDescriptor {
+                        usage: TextureUsages::RENDER_ATTACHMENT,
+                        ..desc
+                    })
+                    .is_err()
+            );
+            let texture = device.create_texture(&desc)?;
+            let mut copy = TexelCopyTextureInfo::new(texture);
+            for (mip, width, height, blocks) in
+                [(0, 12, 8, 12), (1, 8, 4, 4), (2, 4, 4, 2), (3, 4, 4, 2)]
+            {
+                copy.mip_level = mip;
+                let extent = Extent3d {
+                    width,
+                    height,
+                    ..size
+                };
+                let data: Vec<_> = (0..format.block_size().saturating_mul(blocks))
+                    .map(|i| i.wrapping_add(mip).to_le_bytes()[0])
+                    .collect();
+                device.upload_texture(copy, &data, Default::default(), extent)?;
+                assert_eq!(device.read_texture(copy, extent)?, data);
+            }
+            copy.origin.x = 1;
+            assert!(
+                device
+                    .read_texture(
+                        copy,
+                        Extent3d {
+                            width: 4,
+                            height: 4,
+                            ..size
+                        }
+                    )
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}

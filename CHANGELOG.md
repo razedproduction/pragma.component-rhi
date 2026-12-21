@@ -4,6 +4,81 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Fixed
+
+- Report `ProviderError::Unavailable(Provider::Native)` instead of an opaque
+  initialization error when the Vulkan loader finds no compatible driver.
+
+- Restore Linux copy recording speed: encoder commands that own nothing are
+  written straight into the command list instead of through the stack
+  (`encode_copies/1000` was 2.4 to 2.7 times slower than 1.1.0 in CI).
+
+- Restore Null copy submission speed lost in 1.1.0: render passes sit
+  beside the validated operations instead of inside each one
+  (`submit_copies/1000` 384 to 284 µs), without a heap call per pass.
+
+### Added
+
+- Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from
+  `Device::poll_pass_times` carry the submission, open frame, each pass's
+  buffer and position, CPU phases and `PassTime::Measured`, `Unsupported` or
+  `Missed`. wgpu measures with `DeviceFeatures::PASS_TIMESTAMPS`; Null and
+  native report `Unsupported`, never a zero. Storage is fixed when enabled.
+  A failed readback or rejected submission reports `Missed` and frees its
+  slot; `PassTimingDescriptor` is non-exhaustive with `new`.
+  `Device::memory_report` returns wgpu's allocator totals. The native golden
+  profile also times the render pass alone, and `tools/golden_cost.py` runs
+  matched cost comparisons with per-provider process memory.
+
+- Add a native Vulkan 1.2 headless profile for the seven golden scenes.
+  Compare Slang and WGSL readbacks with `rhi_golden --compare-vulkan`.
+  Reuse pipelines and recorded passes, with optional GPU timestamps and
+  fenced collection. The default provider and golden hashes are unchanged.
+
+- Add a native headless scan and stable compaction profile for up to 256
+  words with optional subgroup counting and timestamps. Poll or cancel
+  individual submissions in a bounded two-slot ring. Prepare selected
+  variants before simulation through the Slang cache. Submission returns
+  Unprepared for missing profiles. Null validates without the compiler.
+
+- Prepare a checked Slang integer kernel from the packaged compiler or
+  persistent cache with the native feature. Validate bindings on Null and
+  verify dependent compute dispatches and padded texture copies on Vulkan.
+  Request probe-only BC1 and ASTC 4x4 separately. A failed queue wait
+  closes the device epoch and preserves pending resources.
+
+- Select a provider with `Instance::try_new`, inspect `Instance::provider` and
+  diagnose enumeration with `Instance::try_adapters`. Keep wgpu by default,
+  allow Null alone and enumerate Vulkan 1.2 timeline devices with native.
+- Transfer buffers on independent headless native devices with queue writes,
+  staged uploads, copy, clear, readback and timeline retirement. Unsupported
+  native operations return `RhiError::NativeUnsupported` at backend dispatch.
+- Add a strict non-coherent Vulkan memory probe. Reject incompatible memory
+  types and report device loss if flushing a live buffer write fails.
+
+- Specify planned headless GPU compute, shared buffers and asynchronous
+  readback for Physis and other components.
+
+- Document the Vulkan-only 2.0 design, Slang startup caches and migration gates.
+  The 1.x runtime and public API are unchanged.
+
+## [1.2.0] - 2026-12-20
+
+### Added
+
+- Opt in to BC and ASTC 4×4 LDR textures with `Adapter::request_device_with_features`.
+  Query support with `Adapter::features` and enabled flags with `Device::features`.
+  Texture copies specify physical texel extents and pitches in block rows.
+  Existing device requests enable no optional features.
+
+## [1.1.0] - 2026-12-19
+
+### Added
+
+- `CommandGraph::record_into` reuses recording storage in submission order.
+  `Device::submit_ref` validates and submits borrowed buffers without consuming them.
+  The null backend reuses scratch storage for attachment clears.
+
 ## [1.0.0] - 2026-11-10
 
 The first crates.io release (M6, DECISIONS #30): the API of 0.5.0, reviewed and documented

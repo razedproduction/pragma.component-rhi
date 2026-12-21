@@ -520,9 +520,10 @@ impl Device {
         const COMMAND: &str = "upload_texture";
         self.alive()?;
         let format = self.textures.get(dst.texture)?.info.format;
-        let row = u64::from(size.width).saturating_mul(u64::from(format.block_size()));
+        let row = u64::from(size.width.div_ceil(format.block_side()))
+            .saturating_mul(u64::from(format.block_size()));
         let (height, images) = (
-            u64::from(size.height),
+            u64::from(size.height.div_ceil(format.block_side())),
             u64::from(size.depth_or_array_layers),
         );
         if row == 0 || height == 0 || images == 0 {
@@ -565,7 +566,7 @@ impl Device {
             layout: TexelCopyBufferLayout {
                 offset: at,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(size.height),
+                rows_per_image: Some(size.height.div_ceil(format.block_side())),
             },
         };
         let mut copy = CommandEncoder::new(Some(LABEL));
@@ -958,9 +959,10 @@ impl Device {
     ) -> Result<PendingReadback, RhiError> {
         self.alive()?;
         let format = self.textures.get(src.texture)?.info.format;
-        let row = u64::from(size.width).saturating_mul(u64::from(format.block_size()));
+        let row = u64::from(size.width.div_ceil(format.block_side()))
+            .saturating_mul(u64::from(format.block_size()));
         let (height, images) = (
-            u64::from(size.height),
+            u64::from(size.height.div_ceil(format.block_side())),
             u64::from(size.depth_or_array_layers),
         );
         if row == 0 || height == 0 || images == 0 {
@@ -986,7 +988,7 @@ impl Device {
                     layout: TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(bytes_per_row),
-                        rows_per_image: Some(size.height),
+                        rows_per_image: Some(size.height.div_ceil(format.block_side())),
                     },
                 },
                 size,

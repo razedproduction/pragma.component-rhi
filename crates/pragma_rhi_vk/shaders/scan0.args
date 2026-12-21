@@ -1,0 +1,1 @@
+scan.slang -DUSE_WAVE=0 -entry main -target spirv -profile spirv_1_5 -o scan0.spv -reflection-json scan0.json -depfile deps

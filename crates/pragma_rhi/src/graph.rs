@@ -100,7 +100,16 @@ impl CommandGraphBuilder {
             name.clone(),
             configure,
             move |ctx: &TaskContext<'_>| -> Result<(), GraphError> {
-                let mut encoder = CommandEncoder::new(Some(ctx.name()));
+                let spare = lock(&output).take();
+                let mut encoder = match spare {
+                    Some(Ok(mut buffer)) => {
+                        if buffer.label() != Some(ctx.name()) {
+                            buffer.label = Some(ctx.name().to_owned());
+                        }
+                        CommandEncoder::recycle(buffer)
+                    }
+                    _ => CommandEncoder::new(Some(ctx.name())),
+                };
                 let result = record(ctx, &mut encoder).map(|()| encoder.finish());
                 // A recording error is kept typed and reported by `CommandGraph::record`.
                 *lock(&output) = Some(result);
@@ -244,29 +253,65 @@ impl CommandGraph {
         pool: &ThreadPool,
         resources: &mut Resources,
     ) -> Result<Vec<CommandBuffer>, RhiError> {
-        for recording in &self.recordings {
-            *lock(&recording.slot) = None;
-        }
-        self.graph.run(pool, resources)?;
         let mut buffers = Vec::new();
+        self.record_into(pool, resources, &mut buffers)?;
+        Ok(buffers)
+    }
+
+    /// Replaces the previous recordings, reusing the destination vector, encoder
+    /// command storage and matching task labels. Pass attachments and nested
+    /// commands may still allocate. The destination is empty after an error.
+    ///
+    /// # Errors
+    /// As in [`Self::record`], recording failures are reported in submission order.
+    ///
+    /// ```
+    /// use pragma_rhi::{CommandGraph,Device,RhiError,pragma_core::{graph::Resources,jobs::ThreadPool}};
+    /// fn frames(device:&mut Device, graph:&mut CommandGraph, pool:&ThreadPool,
+    ///           resources:&mut Resources)->Result<(),RhiError>{
+    ///     let mut buffers=Vec::new();
+    ///     for _ in 0..2 {
+    ///         graph.record_into(pool,resources,&mut buffers)?;
+    ///         device.submit_ref(&buffers)?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn record_into(
+        &mut self,
+        pool: &ThreadPool,
+        resources: &mut Resources,
+        buffers: &mut Vec<CommandBuffer>,
+    ) -> Result<(), RhiError> {
+        // Each task takes its spare before recording and replaces it with the result.
+        // Never consult the slots after a failed run: some tasks may not have run.
+        {
+            let mut spares = buffers.drain(..);
+            for recording in &self.recordings {
+                *lock(&recording.slot) = spares.next().map(Ok);
+            }
+        }
         buffers
             .try_reserve_exact(self.recordings.len())
             .map_err(|_| RhiError::OutOfMemory {
                 bytes: self.recordings.len() as u64,
             })?;
+        self.graph.run(pool, resources)?;
         for recording in &self.recordings {
             match lock(&recording.slot).take() {
                 Some(Ok(buffer)) => buffers.push(buffer),
-                Some(Err(err)) => return Err(err),
-                // A successful run runs every task.
-                None => {
-                    return Err(RhiError::backend(format!(
-                        "recording task `{}` did not run",
-                        recording.name
-                    )));
+                other => {
+                    buffers.clear();
+                    return Err(match other {
+                        Some(Err(error)) => error,
+                        _ => RhiError::backend(format!(
+                            "recording task `{}` did not run",
+                            recording.name
+                        )),
+                    });
                 }
             }
         }
-        Ok(buffers)
+        Ok(())
     }
 }

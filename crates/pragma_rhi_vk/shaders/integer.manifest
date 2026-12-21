@@ -1,0 +1,17 @@
+2026.24.2
+compute
+integer.slang
+-entry
+main
+-target
+spirv
+-profile
+spirv_1_5
+-o
+integer.spv
+-reflection-json
+integer.json
+-depfile
+deps
+arithmetic.slang
+integer.slang

@@ -4,8 +4,8 @@
 
 use core::num::NonZeroU64;
 
-use pragma_core::graph::{GraphError, Resources};
-use pragma_core::jobs::{PoolConfig, ThreadPool};
+use pragma_rhi::pragma_core::graph::{GraphError, Resources};
+use pragma_rhi::pragma_core::jobs::{PoolConfig, ThreadPool};
 use pragma_rhi::{
     Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType,
@@ -1004,4 +1004,53 @@ fn recording_errors_stay_typed() {
         graph.record(&pool, &mut resources),
         Err(RhiError::Graph(GraphError::UndeclaredAccess { .. }))
     ));
+}
+
+#[test]
+fn recording_storage_survives_submission_and_resets_after_errors() {
+    let mut device = null_device();
+    let mut resources = resources(&mut device);
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(4)).expect("pool");
+    let mut graph = graph();
+    let expected = graph.record(&pool, &mut resources).expect("record");
+    let mut buffers = expected.clone();
+    let ptr = buffers.as_ptr();
+    for _ in 0..4 {
+        graph
+            .record_into(&pool, &mut resources, &mut buffers)
+            .expect("recycle");
+        assert_eq!(buffers, expected);
+        assert_eq!(ptr, buffers.as_ptr());
+        device.submit_ref(&buffers).expect("submit borrowed");
+    }
+    let mut builder = CommandGraph::builder();
+    builder.record("new", |t| t, |_, _| Ok(()));
+    builder.record(
+        "bad",
+        |t| t,
+        |cx, _| {
+            cx.read::<Lights>()?;
+            Ok(())
+        },
+    );
+    let mut bad = builder.build().expect("graph");
+    assert!(
+        bad.record_into(&pool, &mut resources, &mut buffers)
+            .is_err()
+    );
+    assert!(buffers.is_empty());
+    graph
+        .record_into(&pool, &mut resources, &mut buffers)
+        .expect("retry");
+    assert_eq!(buffers, expected);
+    let mut builder = CommandGraph::builder();
+    builder.record("replacement", |t| t, |_, _| Ok(()));
+    builder
+        .build()
+        .expect("graph")
+        .record_into(&pool, &mut resources, &mut buffers)
+        .expect("replace");
+    assert_eq!(buffers.len(), 1);
+    assert_eq!(buffers[0].label(), Some("replacement"));
+    assert!(buffers[0].is_empty());
 }

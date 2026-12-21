@@ -1,7 +1,466 @@
-# Architecture
+# Pragma RHI architecture
 
-Status: §2, §3, §3a, §4, §4a, §5 and §6 are implemented (M1–M5; the API is stable from 1.0.0, M6); the rest is the intended design. Sections marked
-*open* are decided in the milestone named there and recorded in `DECISIONS.md`.
+**Design for 2.0** · [Delivery gates](roadmap.md#native-vulkan-roadmap) ·
+[Implemented 1.x architecture](#implemented-1x-architecture)
+
+The published 1.2.0 implementation uses wgpu and naga. The following sections
+describe the target. Existing [decisions](../DECISIONS.md) and CI remain in
+force until their replacements land with the corresponding milestones.
+
+## System boundary
+
+```text
+pragma.engine               startup, shared device, recovery, FrameInput
+    ├── renderer            graphics passes and rendering kernels
+    ├── Physis              optional physics kernels and CPU equivalents
+    └── other components    optional compute workloads
+              ↓ shared public API
+pragma_rhi                  validation, device tables, CommandGraph
+    ├── Null                deterministic validation and byte operations
+    └── pragma_rhi_vk       ash → Vulkan loader → device
+
+pragma_core                 caller-owned pools, frame graph and blocking jobs
+```
+
+Vulkan is the sole hardware API on Windows and Linux. Null remains available
+for explicit headless use. A graphical startup must report why it cannot use
+Vulkan. It must never count a Null adapter as successful GPU initialization.
+
+During migration, optional wgpu and pollster support the 1.x reference path.
+Keep the internal enum. Features determine which implementations are compiled.
+Select one Vulkan provider per instance, including in all-feature builds.
+`Instance::try_new` and `Instance::try_adapters` preserve loader diagnostics
+without adding fields to public descriptors or changing existing 1.x calls.
+Log the provider separately from `Backend::Vulkan`. Keep the 1.x default until
+cutover. The 2.0 API removes `Backend::Dx12` and `Backends::DX12`. Reserve bit 1
+and preserve Vulkan bit 0 and Null bit 2.
+
+V0 implements provider selection and loader version checks. With defaults
+off, legacy construction enumerates only enabled Null. Native is opt-in even
+in a native-only build. A successful loader probe does not imply a device.
+V1 enumerates Vulkan 1.2 adapters with timeline support and opens independent
+headless devices. V1 covers buffer operations. The native leaf
+checks IDs independently of the facade. Each queue rotates three command
+pools and waits only for the chosen slot or an accessed buffer on reuse.
+Dedicated host-visible allocations use whole-allocation cache maintenance
+and zero initialization. Queue writes wait for prior accesses to the buffer.
+Submission places a global transfer dependency before each command and a
+host dependency at the end. Only a successful submit commits the slot, last
+uses and upload belt. See decisions #36–37 for budgets and tradeoffs.
+
+## Consumer contracts
+
+Snapshot of primary checkouts. Recheck actual integration pins, features and
+consumer milestones at each gate. Treat requested additions as upstream work.
+Record a decision, validation, negative tests and consumer evidence before a
+dependent feature ships. Do not equate every future request with a 2.0 release
+blocker. Coordinate version changes where downstream plans still assume RHI
+1.x, WGSL or WARP. Avoid introducing GPU dependencies into CPU-only crates.
+
+| Consumer and evidence | RHI contract and verification |
+|---|---|
+| Audio M9 A1–A8 (`pragma.component-audio/docs/gpu.md`) at 6e04c76 | V0/V1 allow several surface-free devices per adapter, each with a single owner, distinct handles and loss reporting (A6). Also allow tasks in a borrowed CommandGraph (A7). Test foreign handles and injected per-device loss. Physical adapter failure can affect every device. |
+| Audio compute (RHI 1.0.0 locked, optional GPU crate currently a scaffold) | V2a covers in-pass timestamps, indirect dispatch, optional subgroups, submission-specific nonblocking polling and Null validation (A2–A5, A8). Test delayed readback and CPU continuity outside the audio callback. Track BLAS/TLAS build, refit and compute ray queries separately as optional A1 before hardware ray workloads. Require a supported GPU for ray tests and preserve CPU fallback. |
+| Renderer §13 (`pragma.component-renderer/docs/architecture.md`) at 2f32c5d | Preserve reusable recording and optional BC1–7 and ASTC 4×4 LDR (1.2). V3 tests dynamic stencil reference and blend constant for M5, indirect and indexed indirect draws for M6, with V2a indirect dispatch. Validate bounds and resource lifetimes. M8 needs reusable validated render bundles and per-pass timestamps. Track counted multi-draw and texture binding arrays separately as later optional features. |
+| Profiler P3 (`pragma.plugins-profiler/docs/roadmap.md`) at ffbd6f9 | V2a/V3 resolve queries asynchronously with frame and pass identity. Test delayed delivery through renderer FrameReport. Distinguish unsupported timings from valid zero time and Null synthetic zero. No direct profiler access to Vulkan. |
+| Physis M9 (`pragma.component-physics/docs/solvers.md`) at 48fbd2e1 | V2a and V5 cover §3.4, component CPU references, bounded next-tick polling and Strict replay. Physis uses the host device. Its queue policy does not constrain audio. |
+| Math (`pragma.component-math/docs/architecture.md`) at c026e84 | V2/V3 use existing Mat4 and Vec4 GPU writers as layout fixtures. Verify matrix order, +Y up NDC, depth 0..1, top-left textures and winding with asymmetric geometry. Apply backend coordinate conversion once. |
+| Platform (`pragma.component-platform/docs/architecture.md`) at 6ce3194 and runtime (`pragma.component-runtime/docs/architecture.md`) at 1b720d1 | V0 preserve raw-window-handle 0.6. V4/V5 test handle lifetime, resize, loss, reconfiguration, frame pacing and shutdown with engine clear. Keep window ownership outside RHI. |
+| UI (`pragma.component-ui/docs/architecture.md`) at fd6eca4, editor 722b506 and engine 4b19c93 | V5/V6 migrate DX12 selection in ui_gallery_gpu and editor_mock_gpu as well as engine and renderer. Exercise atlas and mesh restoration, scissor, blending and picking after recreation. UI and engine currently lock RHI 1.0.0. Verify actual renderer bridge pins before integration. |
+| Animation (`pragma.component-animation/docs/architecture.md`) at 68abb16 and assets (`pragma.component-assets/docs/architecture.md`) at b178cd5 | V3/V5 test skinning matrices, mip uploads, compressed texture rows and replacement through the renderer. Animation supplies poses and assets supply data. Neither owns GPU execution. |
+
+Use the existing pragma_core re-export and caller-owned pools. No concrete
+direct RHI requirement was found in the initial AI, ECS, input, character or
+vehicle scan. Keep speculative workloads outside release gates. Verify actual
+consumer graphs with optional features enabled and disabled.
+
+## Native boundary and device profile
+
+`pragma_rhi_vk` is a lower layer than `pragma_rhi`. It owns the loader,
+instance, device, memory, queues and presentation. Translate descriptors and
+errors at the boundary. Never expose raw Vulkan objects through the RHI.
+The lower crate has a safe API of its own. Its opaque objects must enforce
+device identity, live dependencies, valid ranges and legal state transitions
+even when callers bypass the front end. Share checked types through a lower
+leaf if necessary. Neither lower layer may depend on the facade.
+
+The approved unsafe budget covers native Vulkan implementation only. Retain
+`#![forbid(unsafe_code)]` in the facade and Null. Decisions #34–36 amend
+#6 and #8. Audit each file against the PR base in `layers.toml`. Require local `// SAFETY:` arguments for ownership, synchronization,
+pointer validity and lifetimes. Unwind partial construction in reverse
+dependency order. Keep the loader alive through the final native call.
+
+Target Vulkan 1.2 with timeline semaphores, core barriers, render passes and
+framebuffers. This accommodates the development GTX 650 without requiring
+dynamic rendering. Verify features, formats and limits on each adapter.
+Enable only negotiated capabilities, including independent BC and ASTC
+requests. Headless creation needs no surface. For presentation, initially
+require one graphics, compute and transfer capable queue family that can
+also present to the selected surface. Diagnose unsupported combinations.
+
+## Submission and resource lifetime
+
+Preserve the [handle and pinning rules](#3-resources), device limits and
+single-owner device. Check memory requirements, alignment, memory type,
+allocation counts and budgets before allocation. Initialize unread regions
+before exposing them. Bound staging, descriptor and command pools. Flush host
+writes and invalidate completed reads over correctly aligned non-coherent
+ranges. Reuse storage only after its last CPU and GPU users finish.
+
+1. Record handle-based commands on the caller's core pool. Consume buffers in
+   graph order regardless of worker count. Recording does not pin resources.
+2. Resolve and validate the entire batch, including dynamic offsets and
+   pending uploads. Reserve retirement records before native submission.
+   Preserve queue-write, staged-copy and command order.
+3. On one serialized queue, derive barriers from prior and requested access,
+   stage and image layout per affected range or subresource. Track tentative
+   state across passes and command buffers. Graph order alone cannot resolve
+   Vulkan memory hazards.
+4. Commit new state and a monotonically increasing timeline value for each
+   accepted `SubmissionIndex`. Never wrap. A rejected batch leaves pending
+   uploads available and publishes no completion. Device loss ends the epoch.
+5. Poll or wait for completion. Retire frame slots, uploads, async readbacks
+   and native dependencies together. A destroyed handle becomes stale
+   immediately. Keep views, descriptors, pipelines, memory and command pools
+   alive through their last submission. Do not rely on wgpu reference counts.
+
+Keep the existing frames-in-flight bound and Null latency model. Apply
+backpressure at pool limits. Avoid device-wide idle waits in normal frames.
+Null executes transfers and clears. Shader execution requires a Vulkan test.
+
+## Component compute
+
+Compute must work without a renderer, window, swapchain or graphics pipeline.
+Each device has one owner responsible for submissions. The host can lend its
+recording graph or delegate an independent device to an audio worker. A component supplies its own Slang
+kernels, resource requirements, variants and CPU implementation. It records
+passes using public RHI handles and declared graph accesses. The host resolves
+capabilities and budgets before enabling a workload. No component needs an
+ash dependency, private queue or worker thread. CPU-only builds can omit RHI.
+
+The 1.2 API already has compute pipelines, direct workgroup dispatch and
+asynchronous readback. The table describes the component target. V2a verifies the bounded subset below.
+
+| Requirement | Contract |
+|---|---|
+| Large storage arenas | Check alignment, range limits and arithmetic. Use bounded suballocations. Permit physical reuse only after the previous range's last access is ordered and complete for reuse. |
+| GPU-generated counts | Add indirect dispatch with validated usage, offset, alignment and argument span. Bound generated counts to device limits before execution, including overflow and empty workloads. |
+| Kernel capabilities | Query integer storage atomics, subgroup operations and timestamp support. Supply a portable scan path without subgroups. Include specialization values in pipeline identity and predeclare quality variants. |
+| Shared GPU outputs | Order storage writes before subsequent compute, vertex, indirect or sampled reads. Pin the same device resources through the final consumer. Render-only outputs stay on the GPU. |
+| Scheduling | Start with one queue. Optional overlap needs measured benefit, per-queue completion tracking, semaphore dependencies and ownership transfers across exclusive queue families. Preserve graph order for conflicting accesses. |
+| Profiling | Read timestamp results asynchronously where supported. Report unavailable measurements explicitly. Include upload, synchronization and readback costs in CPU/GPU comparisons. |
+
+Use a bounded, reusable readback ring for small CPU results. Tag requests by
+device epoch, workload and source tick. Poll without waiting. Ring exhaustion
+returns backpressure. A dropped or timed-out result cannot release a slot
+still in GPU use. Discard stale generations and late duplicates. Keep timing
+policy in the consumer and record externally observed readiness and failures
+through FrameInput for replay.
+
+### V2a checked scan profile
+
+With the native feature, query Device::scan_capabilities first. During
+loading call Device::prepare_scan once per required subgroup setting with
+the executor, trusted compiler installation, user cache and a Request.
+Only the subgroup and timestamps fields affect preparation. The operation
+waits for the core blocking worker and installs resources on the owner
+thread. Finish or cancel outstanding work and allow retirement before
+changing the prepared set. Keep preparation outside simulation and audio
+callbacks. Null performs validation without disk access or an SDK.
+
+Each of two slots owns one private 3116-byte host-visible allocation with
+storage, transfer and indirect usage. Each requested shader variant retains
+its own descriptor, command pool, fence and two specialized pipelines in
+each slot. At most eight pipelines exist. Timed preparation adds one query
+pair per slot for that variant and covers untimed submissions too. A later
+upgrade adds only the query pools. Both profiles share the slot allocation
+under one pending ticket. Partial failure keeps completed profiles for retry.
+The device admits a request only when both slots support it.
+
+The standalone consumer in crates/pragma_rhi/tests/scan.rs provides a CPU
+oracle. Null returns Validated. Native submit_scan returns Unprepared for
+a missing profile, Busy for saturation or Queued with a device-bound ticket.
+The consumer can use a prepared portable path or continue on CPU. Neither
+submit nor poll loads artifacts or builds pipelines. Device::scan_pipeline_builds
+counts creation attempts in this epoch. The passes share one buffer on one
+queue. Graphics consumers and cross-queue transfers remain open.
+
+A ticket uses a process-wide non-wrapping serial checked against the owning
+device's pending slots. Poll once per tick with poll_scan. A pending fence
+returns None immediately. After completion, read optional timestamps without
+WAIT, mask the counter delta to valid bits and return the input workload,
+tick and pass. One interval covers both dispatches and the argument copy.
+Zero is a valid duration. Consume once or explicitly call cancel_scan on
+timeout. Losing a ticket without cancellation leaves its slot occupied until
+teardown. A canceled slot stays pinned until submission or preparation observes
+its fence. Loss closes the epoch and teardown follows decision #42.
+The consumer owns deadline, CPU continuity and FrameInput reporting.
+
+### Physis integration
+
+The target consumer is Physis M9 (physics decisions #24 and #25, solvers
+§3.4). Physis owns sort, scan, compaction, fixed-order reductions, grids and
+signed distance fields. Upload body proxies once per step. A dense wind field
+or particle grid can feed rendering directly and return only compact forces.
+
+Dispatch at tick N and poll at N+1. This is a consumption target, never a
+GPU deadline guarantee. Retain the last valid field if late. On a configured
+timeout, device loss, allocation or pipeline failure, switch the affected
+solver to its reduced-resolution CPU path at the next tick. Retry after
+backoff using fresh resources. Required graphics failures still fail startup.
+
+Keep authoritative rigid bodies and Strict gameplay on tier A CPU results.
+Only SameMachine and Local worlds may apply tier B GPU forces. Test tier B
+repeatability on the same GPU, driver and build using fixed-order reductions
+and bounded fixed-point accumulation. Tier C outputs never contribute forces.
+Null validates commands and simulates faults. Run component CPU references
+alongside Null for headless goldens. Only actual Vulkan runs verify kernels.
+
+## Slang startup and cache ownership
+
+Each enabled component owns its Slang sources and structural variants. The game ships their
+manifest, transitive imports and a pinned platform build of `slangc` with
+runtime files and notices. Packaging verifies the import graph against the
+compiler. Resolve the tool and imports from the installation. Players need
+neither network access nor a shader SDK.
+
+After device selection the engine requests variants for the enabled feature
+profile and quality settings. Safe RHI tooling checks the shader cache before
+starting any process. Deduplicate misses on the core blocking pool. Bound
+concurrency, output, diagnostics and execution time. Cancel and reap children
+on failure or exit. Keep window events and a loading indicator independent
+of gameplay pipelines. Install results in stable order on the owner thread.
+External completion affecting simulation enters through `FrameInput`.
+
+| Cache | Identity and contents | Lifetime and invalidation |
+|---|---|---|
+| Shader artifacts | SPIR-V and reflection keyed by source and import contents, compiler build, target, flags, defines, stage, entry point, schema and code generation features | Per user on disk. Recompile only missing or rejected variants. Driver changes alone preserve valid artifacts. |
+| RHI pipeline objects | Complete pipeline descriptor and device-local module and layout serials | In memory on one device. Evict on dependency destruction and rebuild on device replacement. |
+| Vulkan pipeline data | Opaque driver output with schema, header version, vendor, device, driver version and pipeline cache UUID | Per user when provenance is established. Reset independently on incompatibility. Recreate actual pipelines every launch. |
+
+Bound entry sizes and total disk use. Validate lengths before allocation.
+Publish complete entries by atomic replacement and tolerate concurrent games,
+interrupted writes and read-only directories. Keep valid in-memory results on
+write failure. Synchronize driver cache access and extraction. If provenance
+of opaque bytes cannot be demonstrated, start with an empty in-memory driver
+cache and leave persistent driver caching open.
+
+### V2a scan bounds review
+
+Decisions #43–44 admit two reviewed instruction streams. Packaging and
+runtime use the same scan0.args and scan1.args with Slang 2026.24.2.
+Each miss compiles only the selected definition and verifies a dependency
+closure of scan.slang alone. The key binds the source, arguments, stage,
+compiler version, target platform and schema. A change to one definition
+invalidates only its entry. On both cache hits and misses the private
+constructor compares the full binary with the matching reference and
+the normalized reflection with scan.json. It owns the validated words.
+The driver never reads untrusted files directly. The public API accepts
+no raw bytecode. Both declare Shader, GLCompute main, local size (32,1,1),
+uint32 specialization ID 0 and a single stride-four storage array at set 0
+binding 0. Only scan1 requires GroupNonUniform and GroupNonUniformArithmetic.
+Require compute-stage BASIC and ARITHMETIC for its reduction and election.
+
+- The descriptor covers words 0 through 775. The host checks n <= 256,
+  initializes all words and dispatches max(1, ceil(n/32)) groups directly.
+  Even padded invocations have X <= 255. Read-only input spans 8..264
+  (exclusive end). Phase zero writes each exclusive prefix once at 264+i.
+  Each invocation sums preceding odd flags in input order. This quadratic
+  reference algorithm is bounded and intentionally small.
+- Word 0 holds n. Atomic add counts odd words at 1, per lane or per subgroup.
+  Atomic unsigned min, max and compare-exchange at 2..5 track first and
+  last retained index and presence. Lane X=0 alone writes the three words at
+  5..8. X groups are ceil(min(n,256)/32), including zero. Y and Z are one.
+- Make shader writes visible to transfer and compute. Copy bytes 20..32
+  to the disjoint four-byte aligned tail 3104..3116. Order transfer before
+  indirect and compute. Phase one dispatches indirectly. Each odd word
+  has a distinct prefix below n and writes at 520+min(prefix,255), at
+  most word 775. The final barrier publishes shader writes to host reads.
+  No host-provided indirect counts, offsets or pipeline constants are accepted.
+
+### Shader acceptance
+
+Fresh and cached modules pass the same checked constructor before Vulkan
+use. Check structure, allowed instructions, entry point, required features,
+bounds guarantees and access rules. Verify reflection against emitted code
+and host layouts, including descriptors, array counts, offsets, matrix
+order, strides, stage I/O and workgroup size. Share interface checks with
+Null. Recheck device-specific requirements inside the native boundary.
+
+**V2 decision #39.** The runtime recognizes one finite language containing
+exactly the reviewed instruction stream in `pragma_rhi_vk/shaders/integer.spv`.
+The private constructor compares the entire binary and corresponding
+`integer.json` (allow CRLF). Changing a capability, decoration, code word,
+binding or reflection field rejects the pair. Both providers receive only
+the opaque proof. Vulkan always reads the immutable reviewed words, so a
+later disk change cannot substitute another program. Changes to the trusted
+pair require another disassembly and bounds review. The CI validator is an
+independent Vulkan 1.2 structural check. Keep WGSL and naga on the reference
+path. No general Slang, user SPIR-V, matrix, array-of-descriptors, image
+access from shaders or graphics entry point is admitted.
+
+The SPIR-V 1.5 module declares Shader, Logical GLSL450 and GLCompute main
+with local size (8,1,1). Its sole built-in is GlobalInvocationId. Both
+OpAccessChain instructions select member zero at offset zero of the single
+set 0 binding 0 storage block, then the X invocation index in a stride-four
+uint32 array. The sole load and store use that same element. Eight groups
+in X and one each in Y and Z cover indices 0 through 63 once each. The
+last byte is 255 within the 256-byte descriptor. Multiplication by three
+and addition of seven wrap in uint32 and cannot influence addresses. There
+are no pointers derived from data, loops or inter-invocation dependencies.
+This proof depends on fixed dispatch, layout and the leaf's limit checks.
+No optional robust access behavior is needed.
+
+The standalone `Device::integer_tile` probe uses an exclusive temporary
+buffer, a single-level, single-layer view and a private two-submit sequence.
+A storage dependency separates the dispatches. A transfer dependency orders
+the image upload, which initializes every block before the second submission
+changes that subresource from transfer destination to transfer source.
+A rejected submission publishes no state. An inconclusive queue wait
+returns `NativeQueueWait` and closes the epoch. The device holds all probe
+resources until teardown confirms completion or Vulkan device loss.
+If both the device and sole queue drains fail without confirming loss,
+the raw objects, instance and loader remain live until process exit.
+The buffer starts zeroed, so two 64-byte
+rows at pitch 128 leave zero padding. Both submissions wait on the owning
+queue before releasing resources. Use this during loading only. No general
+native resource or command graph support for images or pipelines is implied.
+
+With the native feature, query `Adapter::features` and pass only the desired
+`DeviceFeatures::TILE_BC1` and/or `TILE_ASTC_4X4` to
+`request_device_with_features`. The default enables neither. Both Null and
+Native require these specific flags, independently of general texture
+features. Native does not advertise general BC or ASTC support. The lower
+API uses `Adapter::tile_features` and `open_with_tiles` for the same contract.
+
+Run `python tools/package_slang.py` from the workspace root to stage the
+compiler and notices under `target/slang`. The packaging compile checks the
+generated manifest and reviewed pair. The runtime embeds the sources and
+manifest, uses a caller-supplied trusted compiler root and separate per-user
+cache, and starts no process on a hit. It serializes misses on a core blocking
+worker, polls output sizes every 10 ms and reaps timed-out children after
+30 seconds. Each compiler output is at most 16 KiB. A cache entry can hold
+two such outputs, their four-byte split point and the exact trusted key. Temporary files can grow
+between polls. The single entry contains its full input key and both outputs.
+Atomic replacement is best effort. A concurrent process may duplicate cold
+work. No engine loading or driver cache policy is implemented here.
+
+Run the standalone harness with
+`cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture`.
+Select the Vulkan ICD with the loader environment when comparing devices.
+
+Discard invalid cache entries and compile once. On fresh failure return a
+typed error with variant, stage, entry point and source diagnostics. Route
+optional workloads to their declared CPU fallback. Begin
+gameplay only after required pipelines are ready. Prepare a new quality
+profile in a loading transition and keep the previous one on failure.
+
+## V3 headless graphics
+
+Run from the repository root after staging Slang with
+`python tools/package_slang.py`:
+
+```text
+cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
+cargo test -p pragma_rhi --all-features --test golden_cost -- --ignored --nocapture
+python tools/golden_cost.py [--lavapipe]
+```
+
+The example matches Vulkan adapters by name and PCI IDs. Select a single
+ICD when these are ambiguous. The comparison uses full bytes from the live
+WGSL path, two independent native preparations and resident replay. It
+does not bless hashes. Keep the existing software golden jobs separate.
+
+The leaf exposes a closed profile (decision #45). Five Slang stages use
+the same binary and reflection admission as #39. The trusted startup
+caller loads them before preparing a scene. Each prepared scene owns a
+headless logical device, pipeline, command pool, immutable recorded batch,
+fence, optional timestamp queries and a bounded arena. This deliberately isolates
+the probe from other device work. The general RHI command translator,
+renderer bundles and shared device integration are still pending.
+
+- The 64 KiB arena holds tight RGBA8 output at 0, optional 4096 storage
+  words at 16384, vertices at 32768, indices at 33792, a single private
+  indirect command at 34048 and padded texels at 34560. A scene fixes the
+  stride and exact length. Quad indices address vertices 0 through 3.
+  The compute grid is 8 by 8 groups of 8 by 8 threads, one store per pixel
+  and word. Bindings 3 and 4 are the storage image and word buffer.
+- Color input is XY or XYZ and normalized RGBA8. The 80-byte push block
+  in `transform.bin` comes from pragma_math c026e84. Concatenate the
+  `write_le_bytes` outputs of
+  `Mat4::from_cols_array([0.,2.,0.,0., -4.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])`
+  and `Vec4::new(0.25,0.5,1.,1.)`. Column-major multiplication of
+  (y, −x, z, 1) and component scaling reconstruct the input. Transposing
+  the matrix changes the asymmetric geometry. A negative viewport height
+  performs the only Y conversion. Depth stays in 0..1. Depth uses a
+  stencil clear and dynamic equality reference 7. Alpha blending uses
+  dynamic constant alpha 1. Four-sample resolve uses a subpass attachment.
+- Quad input is XY and UV. Binding 0 is an 8 by 8 top-left image with
+  12-texel row pitch. Bindings 1 and 2 are nearest and linear samplers.
+  Instance ID requires negotiated shaderDrawParameters. The fragment
+  shader samples both before selection. No untrusted descriptor indices.
+- One slot stays occupied through collection. Poll checks fence status
+  before reading queries or host bytes. Results preserve frame and pass IDs
+  and distinguish unavailable timestamps from zero. `gpu_ns` spans the
+  whole batch including the copy. Graphics scenes also write a pair around
+  the render pass alone (`pass_ns`), at the stages wgpu uses for its
+  beginning- and end-of-pass writes (#47). A failed wait poisons replay. Drop uses #42, including
+  retention of the graphics owner if both final drains are inconclusive.
+
+## Pass timing and memory reports
+
+Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
+requests wgpu timestamp queries; Null accepts it and native adapters do not
+advertise it. `Device::enable_pass_timing` allocates a fixed ring of report
+slots and, on a measuring device, one query set with resolve and readback
+buffers per slot. Each later submission that finds a free slot records the
+open frame, every render and compute pass by command buffer and position,
+and CPU phases: validation and translation, backend execution, backend
+recording and the queue call alone. wgpu writes beginning- and end-of-pass
+timestamps for the first `max_passes` passes of the caller's buffers (never
+uploads), resolves and copies them at the end of the last command buffer and
+maps the copy only after the queue accepted the submission. A rejected
+submission or a failed readback returns the slot to idle and the ring goes
+on. The backend counts the passes it timed; when that differs from the
+facade's pass list every time in the report is `Missed`.
+`Device::poll_pass_times` delivers the oldest finished report without
+blocking and swaps storage with the caller's report, so steady-state delivery
+does not allocate; submissions with timing on still allocate inside wgpu.
+A full ring counts skipped submissions instead of growing; the count goes to
+the next report that gets a slot. Pass times are `Measured` (zero is valid),
+`Unsupported` (Null, native, adapters without timestamps or devices without
+the feature) or `Missed`: a failed readback, a count mismatch, an unwritten
+pair or an interval that is reversed or longer than half the 36-bit range
+wgpu guarantees. Intervals are taken modulo 2^36, so bits above the valid
+ones do not matter. Null never synthesizes a zero. The clock is read only
+while timing is on.
+
+`Device::memory_report` returns wgpu's allocator totals (live
+sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and
+`None` on Null and native devices. Null keeps `allocated_bytes`. Driver
+heaps outside the allocator are measured per process by the cost harness.
+
+## Presentation and recovery
+
+Keep window creation in the engine. Validate surface capabilities and
+suspend acquisition at zero extent. A successful acquire creates a temporary
+texture and default view. Present or discard invalidates both. Account for
+acquire synchronization even on discard. Track presentation completion
+separately from queue retirement before reusing present semaphores or
+destroying old swapchains. Handle timeout, resize, outdated and lost surfaces
+without treating every surface error as device loss.
+
+After device loss, terminate pending waits and reject late results for the
+lost device. Release native dependencies safely, rebuild from engine-owned
+descriptions and reconfigure the surface. Old handles are foreign on the
+new device. Recheck the device profile and shader compatibility before reuse.
+
+---
+
+## Implemented 1.x architecture
+
+The following sections document the wgpu implementation and its historical
+measurements. They remain the compatibility reference for the migration.
 
 ## 1. Place in the stack
 
@@ -163,7 +622,7 @@ about 60 ns per draw. A copy costs more on the null backend because it really mo
 (DECISIONS #24) compares a PR with its base on the same runner against the `HashMap` reference
 of each bench target.
 
-## 6. Reliability rules
+## 7. Reliability rules
 
 The same as pragma.core: no `unwrap`/`expect`/`panic!`/unchecked indexing in library code (lints),
 typed `#[non_exhaustive]` errors, pure-Rust dependencies, no `unsafe` (it stays inside wgpu,

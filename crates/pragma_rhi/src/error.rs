@@ -26,6 +26,15 @@ use crate::surface::SurfaceError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RhiError {
+    /// The selected native provider does not implement this operation yet.
+    #[error("unsupported native operation: {0}")]
+    NativeUnsupported(&'static str),
+    /// The native queue wait failed with this Vulkan result. Recreate the device.
+    #[error("native queue wait failed ({0}), device epoch closed")]
+    NativeQueueWait(i32),
+    /// Requested capabilities missing on this adapter.
+    #[error("unsupported device features: {0:?}")]
+    UnsupportedFeatures(crate::DeviceFeatures),
     /// An allocation failed, in host memory (`try_reserve`) or in device memory.
     #[error("out of memory while allocating {bytes} bytes")]
     #[non_exhaustive]

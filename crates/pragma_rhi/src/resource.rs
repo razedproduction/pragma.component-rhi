@@ -237,10 +237,78 @@ pub enum TextureFormat {
     Depth24Plus,
     /// Depth with at least 24 bits of precision and 8-bit stencil.
     Depth24PlusStencil8,
+    /// Bc1RgbaUnorm compressed 4×4 blocks.
+    Bc1RgbaUnorm,
+    /// Bc1RgbaUnormSrgb compressed 4×4 blocks.
+    Bc1RgbaUnormSrgb,
+    /// Bc2RgbaUnorm compressed 4×4 blocks.
+    Bc2RgbaUnorm,
+    /// Bc2RgbaUnormSrgb compressed 4×4 blocks.
+    Bc2RgbaUnormSrgb,
+    /// Bc3RgbaUnorm compressed 4×4 blocks.
+    Bc3RgbaUnorm,
+    /// Bc3RgbaUnormSrgb compressed 4×4 blocks.
+    Bc3RgbaUnormSrgb,
+    /// Bc4RUnorm compressed 4×4 blocks.
+    Bc4RUnorm,
+    /// Bc4RSnorm compressed 4×4 blocks.
+    Bc4RSnorm,
+    /// Bc5RgUnorm compressed 4×4 blocks.
+    Bc5RgUnorm,
+    /// Bc5RgSnorm compressed 4×4 blocks.
+    Bc5RgSnorm,
+    /// Bc6hRgbUfloat compressed 4×4 blocks.
+    Bc6hRgbUfloat,
+    /// Bc6hRgbFloat compressed 4×4 blocks.
+    Bc6hRgbFloat,
+    /// Bc7RgbaUnorm compressed 4×4 blocks.
+    Bc7RgbaUnorm,
+    /// Bc7RgbaUnormSrgb compressed 4×4 blocks.
+    Bc7RgbaUnormSrgb,
+    /// Astc4x4Unorm compressed 4×4 blocks.
+    Astc4x4Unorm,
+    /// Astc4x4UnormSrgb compressed 4×4 blocks.
+    Astc4x4UnormSrgb,
 }
 
 impl TextureFormat {
-    /// Bytes per texel. For the depth formats whose layout the backend picks this is an upper
+    /// Optional features needed to create a texture of this format.
+    #[must_use]
+    pub const fn required_features(self) -> crate::DeviceFeatures {
+        match self {
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc2RgbaUnorm
+            | Self::Bc2RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc4RSnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc6hRgbFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => crate::DeviceFeatures::TEXTURE_COMPRESSION_BC,
+            Self::Astc4x4Unorm | Self::Astc4x4UnormSrgb => {
+                crate::DeviceFeatures::TEXTURE_COMPRESSION_ASTC
+            }
+            _ => crate::DeviceFeatures::empty(),
+        }
+    }
+
+    /// Width and height of a square block in texels. Copies use physical,
+    /// block-aligned extents even for mip levels smaller than a block.
+    #[must_use]
+    pub const fn block_side(self) -> u32 {
+        if self.required_features().is_empty() {
+            1
+        } else {
+            4
+        }
+    }
+
+    /// Bytes per block (one texel for uncompressed formats). For the depth formats whose layout the backend picks this is an upper
     /// estimate, used only for memory accounting.
     #[must_use]
     pub const fn block_size(self) -> u32 {
@@ -256,8 +324,25 @@ impl TextureFormat {
             | Self::Depth32Float
             | Self::Depth24Plus
             | Self::Depth24PlusStencil8 => 4,
-            Self::Rgba16Float | Self::Rg32Float => 8,
-            Self::Rgba32Float => 16,
+            Self::Rgba16Float
+            | Self::Rg32Float
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc4RSnorm => 8,
+            Self::Rgba32Float
+            | Self::Bc2RgbaUnorm
+            | Self::Bc2RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc5RgUnorm
+            | Self::Bc5RgSnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc6hRgbFloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb => 16,
         }
     }
 
@@ -279,7 +364,16 @@ impl TextureFormat {
     /// Whether the color is sRGB-encoded.
     #[must_use]
     pub const fn is_srgb(self) -> bool {
-        matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
+        matches!(
+            self,
+            Self::Rgba8UnormSrgb
+                | Self::Bgra8UnormSrgb
+                | Self::Bc1RgbaUnormSrgb
+                | Self::Bc2RgbaUnormSrgb
+                | Self::Bc3RgbaUnormSrgb
+                | Self::Bc7RgbaUnormSrgb
+                | Self::Astc4x4UnormSrgb
+        )
     }
 
     /// Whether the format may be used with [`TextureUsages::STORAGE_BINDING`] without optional
@@ -300,7 +394,7 @@ impl TextureFormat {
     /// Whether the format may be multisampled without optional features.
     #[must_use]
     pub const fn supports_multisampling(self) -> bool {
-        !matches!(self, Self::Rg32Float | Self::Rgba32Float)
+        self.block_side() == 1 && !matches!(self, Self::Rg32Float | Self::Rgba32Float)
     }
 }
 
@@ -451,6 +545,20 @@ pub(crate) fn validate_texture(
     }
     if width == 0 || height == 0 || depth == 0 {
         return Err(RhiError::invalid(KIND, "a size dimension is zero"));
+    }
+    let side = desc.format.block_side();
+    if side > 1
+        && (desc.dimension != TextureDimension::D2
+            || !width.is_multiple_of(side)
+            || !height.is_multiple_of(side)
+            || desc
+                .usage
+                .intersects(TextureUsages::STORAGE_BINDING | TextureUsages::RENDER_ATTACHMENT))
+    {
+        return Err(RhiError::invalid(
+            KIND,
+            "compressed textures require block-aligned 2D copies or sampling",
+        ));
     }
     let largest_side = match desc.dimension {
         TextureDimension::D1 => {
@@ -609,8 +717,10 @@ fn texture_bytes(info: &TextureInfo) -> Option<u64> {
             TextureDimension::D3 => shrink(info.size.depth_or_array_layers),
             TextureDimension::D1 | TextureDimension::D2 => 1,
         };
+        let side = u64::from(info.format.block_side());
         let level_bytes = width
-            .checked_mul(height)?
+            .div_ceil(side)
+            .checked_mul(height.div_ceil(side))?
             .checked_mul(depth)?
             .checked_mul(u64::from(info.format.block_size()))?;
         per_layer = per_layer.checked_add(level_bytes)?;

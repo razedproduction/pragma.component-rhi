@@ -1,0 +1,16 @@
+[package]
+name = "pragma_rhi_vk"
+description = "Safe native Vulkan provider boundary for Pragma RHI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

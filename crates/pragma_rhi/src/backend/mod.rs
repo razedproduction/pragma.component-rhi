@@ -4,7 +4,9 @@
 //! The front end has already validated every descriptor and every command when a call gets
 //! here; commands arrive resolved to backend objects ([`Op`]).
 
+#[cfg(feature = "wgpu")]
 mod convert;
+#[cfg(feature = "wgpu")]
 mod gpu;
 mod null;
 mod texel;
@@ -14,9 +16,13 @@ use core::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(all(feature = "wgpu", test))]
+pub(crate) use gpu::FailMap;
+#[cfg(feature = "wgpu")]
 pub(crate) use gpu::{GpuDevice, capabilities as gpu_surface_capabilities, map_backend};
 pub(crate) use null::NullDevice;
 
+#[cfg(feature = "wgpu")]
 use gpu::{GpuBinding, GpuContext};
 
 use crate::binding::BindGroupLayoutEntry;
@@ -29,6 +35,9 @@ use crate::{
 /// A device of one of the backends.
 #[derive(Debug)]
 pub(crate) enum DeviceBackend {
+    #[cfg(feature = "native")]
+    Native(Box<pragma_rhi_vk::Device>),
+    #[cfg(feature = "wgpu")]
     Wgpu(GpuDevice),
     Null(NullDevice),
 }
@@ -38,6 +47,9 @@ pub(crate) enum DeviceBackend {
 /// A null buffer or texture carries the id of its memory in the null device.
 #[derive(Debug, Clone)]
 pub(crate) enum Obj<W, N = ()> {
+    #[cfg(feature = "native")]
+    Native(u64),
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     Wgpu(W),
     Null(N),
 }
@@ -45,16 +57,26 @@ pub(crate) enum Obj<W, N = ()> {
 /// The id of a null buffer's or texture's memory.
 pub(crate) type NullId = u64;
 
-pub(crate) type BufferObj = Obj<wgpu::Buffer, NullId>;
-pub(crate) type TextureObj = Obj<wgpu::Texture, NullId>;
-pub(crate) type TextureViewObj = Obj<wgpu::TextureView>;
-pub(crate) type SamplerObj = Obj<wgpu::Sampler>;
-pub(crate) type ShaderModuleObj = Obj<wgpu::ShaderModule>;
-pub(crate) type BindGroupLayoutObj = Obj<wgpu::BindGroupLayout>;
-pub(crate) type BindGroupObj = Obj<wgpu::BindGroup>;
-pub(crate) type PipelineLayoutObj = Obj<wgpu::PipelineLayout>;
-pub(crate) type RenderPipelineObj = Obj<wgpu::RenderPipeline>;
-pub(crate) type ComputePipelineObj = Obj<wgpu::ComputePipeline>;
+// Keep the same typed dispatch seam without linking wgpu in headless builds.
+macro_rules! object {
+    ($alias:ident, $raw:ident $(, $null:ty)?) => {
+        #[cfg(feature = "wgpu")]
+        pub(crate) type $alias = Obj<wgpu::$raw $(, $null)?>;
+        #[cfg(not(feature = "wgpu"))]
+        pub(crate) type $alias = Obj<core::convert::Infallible $(, $null)?>;
+    };
+}
+
+object!(BufferObj, Buffer, NullId);
+object!(TextureObj, Texture, NullId);
+object!(TextureViewObj, TextureView);
+object!(SamplerObj, Sampler);
+object!(ShaderModuleObj, ShaderModule);
+object!(BindGroupLayoutObj, BindGroupLayout);
+object!(BindGroupObj, BindGroup);
+object!(PipelineLayoutObj, PipelineLayout);
+object!(RenderPipelineObj, RenderPipeline);
+object!(ComputePipelineObj, ComputePipeline);
 
 /// How a buffer is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +125,11 @@ fn wrong_backend() -> RhiError {
 }
 
 /// The wgpu object of a resource of a wgpu device.
+#[cfg(feature = "wgpu")]
 fn wgpu_of<W, N>(obj: &Obj<W, N>) -> Result<&W, RhiError> {
     match obj {
         Obj::Wgpu(object) => Ok(object),
-        Obj::Null(_) => Err(wrong_backend()),
+        _ => Err(wrong_backend()),
     }
 }
 
@@ -114,11 +137,12 @@ fn wgpu_of<W, N>(obj: &Obj<W, N>) -> Result<&W, RhiError> {
 fn null_of<W>(obj: &Obj<W, NullId>) -> Result<NullId, RhiError> {
     match obj {
         Obj::Null(id) => Ok(*id),
-        Obj::Wgpu(_) => Err(wrong_backend()),
+        _ => Err(wrong_backend()),
     }
 }
 
 /// A resource bound to a bind group entry, already validated against its layout entry.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum BoundObj<'a> {
     Buffer {
         obj: &'a BufferObj,
@@ -153,6 +177,7 @@ pub(crate) struct BufRegion<'a> {
 
 /// One mip level of one layer of a texture, through a view: what an attachment covers.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Subresource<'a> {
     pub(crate) view: &'a TextureViewObj,
     pub(crate) texture: &'a TextureObj,
@@ -167,12 +192,14 @@ pub(crate) struct ColorOp<'a> {
     pub(crate) ops: Operations<Color>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct DepthOp<'a> {
     pub(crate) target: Subresource<'a>,
     pub(crate) depth: Option<Operations<f32>>,
     pub(crate) stencil: Option<Operations<u32>>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum RenderOp<'a> {
     SetPipeline(&'a RenderPipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
@@ -188,25 +215,29 @@ pub(crate) enum RenderOp<'a> {
     DrawIndexed(Range<u32>, i32, Range<u32>),
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum ComputeOp<'a> {
     SetPipeline(&'a ComputePipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
     Dispatch([u32; 3]),
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct RenderPassOp<'a> {
     pub(crate) label: Option<&'a str>,
-    pub(crate) colors: Vec<Option<ColorOp<'a>>>,
+    pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
     pub(crate) depth: Option<DepthOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: Vec<ComputeOp<'a>>,
 }
 
 /// A validated command, resolved to backend objects.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum Op<'a> {
     CopyBufferToBuffer {
         src: &'a BufferObj,
@@ -235,14 +266,32 @@ pub(crate) enum Op<'a> {
         dst: TexRegion<'a>,
         size: Extent3d,
     },
-    RenderPass(RenderPassOp<'a>),
+    /// The batch's render pass at this index in [`Batch::passes`]. Render passes keep
+    /// their inline attachment out of `Op`, so a copy stays small (DECISIONS.md #52).
+    RenderPass(u32),
     ComputePass(ComputePassOp<'a>),
 }
 
+// A render pass inside `Op` made every copy move several times its size (DECISIONS.md #52).
+const _: () = assert!(core::mem::size_of::<Op<'static>>() <= 128);
+
 /// One validated command buffer.
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Batch<'a> {
     pub(crate) label: Option<&'a str>,
-    pub(crate) ops: Vec<Op<'a>>,
+    pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
+    /// The render passes `Op::RenderPass` indexes; one is stored inline.
+    pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
+}
+
+impl<'a> Batch<'a> {
+    /// The render pass an `Op::RenderPass` names.
+    pub(crate) fn pass(&self, index: u32) -> Result<&RenderPassOp<'a>, RhiError> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.passes.get(index))
+            .ok_or_else(|| RhiError::backend("a render pass index outside its batch"))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -250,11 +299,15 @@ pub(crate) struct Batch<'a> {
 
 /// A pipeline compilation detached from the device: `Send + 'static`, so it can run on a
 /// blocking-pool thread or inline.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one job per compilation, moved once; the null variant is the rare one"
+#[cfg_attr(
+    feature = "wgpu",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one job per compilation, moved once; the null variant is the rare one"
+    )
 )]
 pub(crate) enum RenderJob {
+    #[cfg(feature = "wgpu")]
     Wgpu {
         context: GpuContext,
         label: Option<String>,
@@ -269,6 +322,7 @@ pub(crate) enum RenderJob {
 impl RenderJob {
     pub(crate) fn run(self) -> Result<RenderPipelineObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 context,
                 label,
@@ -286,6 +340,7 @@ impl RenderJob {
 
 /// See [`RenderJob`].
 pub(crate) enum ComputeJob {
+    #[cfg(feature = "wgpu")]
     Wgpu {
         context: GpuContext,
         label: Option<String>,
@@ -299,6 +354,7 @@ pub(crate) enum ComputeJob {
 impl ComputeJob {
     pub(crate) fn run(self) -> Result<ComputePipelineObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 context,
                 label,
@@ -316,24 +372,35 @@ impl ComputeJob {
 // ---------------------------------------------------------------------------------------------
 // Device operations
 
+// Null validates the same inputs but ignores labels and GPU-only descriptors.
+#[cfg_attr(not(feature = "wgpu"), allow(unused_variables))]
 impl DeviceBackend {
     pub(crate) const fn backend(&self) -> Backend {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.backend(),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Backend::Vulkan,
             Self::Null(_) => Backend::Null,
         }
     }
 
     pub(crate) fn is_lost(&self) -> bool {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.is_lost(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.is_lost(),
             Self::Null(device) => device.is_lost(),
         }
     }
 
     pub(crate) fn lose(&mut self) {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.lose(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.lose(),
             Self::Null(device) => device.lose(),
         }
     }
@@ -341,7 +408,10 @@ impl DeviceBackend {
     /// Device memory in use, as far as the backend accounts it (only the null backend does).
     pub(crate) const fn allocated(&self) -> Option<u64> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => None,
+            #[cfg(feature = "native")]
+            Self::Native(_) => None,
             Self::Null(device) => Some(device.allocated()),
         }
     }
@@ -352,16 +422,23 @@ impl DeviceBackend {
         info: &BufferInfo,
     ) -> Result<BufferObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.allocate(info.size).map(Obj::Native).map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
     }
 
     pub(crate) fn destroy_buffer(&mut self, obj: BufferObj, info: &BufferInfo) {
         match (self, obj) {
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(buffer)) => buffer.destroy(),
+            #[cfg(feature = "native")]
+            (Self::Native(d), Obj::Native(id)) => d.release(id),
             (Self::Null(device), Obj::Null(id)) => device.release(id, info.size),
-            (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -372,16 +449,21 @@ impl DeviceBackend {
         bytes: u64,
     ) -> Result<TextureObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_texture(label, info, bytes).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture")),
             Self::Null(device) => device.allocate(bytes).map(Obj::Null),
         }
     }
 
     pub(crate) fn destroy_texture(&mut self, obj: TextureObj, bytes: u64) {
         match (self, obj) {
+            #[cfg(feature = "wgpu")]
             (Self::Wgpu(_), Obj::Wgpu(texture)) => texture.destroy(),
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
-            (Self::Wgpu(_), Obj::Null(_)) | (Self::Null(_), Obj::Wgpu(_)) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -392,9 +474,12 @@ impl DeviceBackend {
         info: &TextureViewInfo,
     ) -> Result<TextureViewObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device
                 .create_texture_view(label, wgpu_of(texture)?, info)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture_view")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -405,7 +490,10 @@ impl DeviceBackend {
         info: &SamplerInfo,
     ) -> Result<SamplerObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_sampler(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_sampler")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -416,7 +504,10 @@ impl DeviceBackend {
         module: &naga::Module,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_shader_module")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -427,9 +518,12 @@ impl DeviceBackend {
         entries: &[BindGroupLayoutEntry],
     ) -> Result<BindGroupLayoutObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device
                 .create_bind_group_layout(label, entries)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group_layout")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -441,6 +535,7 @@ impl DeviceBackend {
         entries: &[(u32, BoundObj<'_>)],
     ) -> Result<BindGroupObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => {
                 let entries = entries
                     .iter()
@@ -461,6 +556,8 @@ impl DeviceBackend {
                     .create_bind_group(label, wgpu_of(layout)?, &entries)
                     .map(Obj::Wgpu)
             }
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -471,6 +568,7 @@ impl DeviceBackend {
         groups: &[&BindGroupLayoutObj],
     ) -> Result<PipelineLayoutObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => {
                 let groups = groups
                     .iter()
@@ -478,6 +576,8 @@ impl DeviceBackend {
                     .collect::<Result<Vec<_>, RhiError>>()?;
                 device.create_pipeline_layout(label, &groups).map(Obj::Wgpu)
             }
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("create_pipeline_layout")),
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -491,6 +591,7 @@ impl DeviceBackend {
         key: &RenderKey,
     ) -> Result<RenderJob, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => Ok(RenderJob::Wgpu {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
@@ -499,6 +600,8 @@ impl DeviceBackend {
                 fragment: fragment.map(wgpu_of).transpose()?.cloned(),
                 key: key.clone(),
             }),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("render_job")),
             Self::Null(_) => Ok(RenderJob::Null),
         }
     }
@@ -511,6 +614,7 @@ impl DeviceBackend {
         key: &ComputeKey,
     ) -> Result<ComputeJob, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => Ok(ComputeJob::Wgpu {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
@@ -518,6 +622,8 @@ impl DeviceBackend {
                 module: wgpu_of(module)?.clone(),
                 key: key.clone(),
             }),
+            #[cfg(feature = "native")]
+            Self::Native(_) => Err(RhiError::NativeUnsupported("compute_job")),
             Self::Null(_) => Ok(ComputeJob::Null),
         }
     }
@@ -525,9 +631,19 @@ impl DeviceBackend {
     // -- queue ----------------------------------------------------------------------------
 
     /// Runs validated command buffers, in order, as our submission `index`.
-    pub(crate) fn execute(&mut self, batches: &[Batch<'_>], index: u64) -> Result<(), RhiError> {
+    /// With a probe, also measures the backend's recording and queue submission and writes
+    /// pass timestamps into the probe's slot.
+    pub(crate) fn execute(
+        &mut self,
+        batches: &[Batch<'_>],
+        index: u64,
+        probe: Option<&mut crate::timing::Probe>,
+    ) -> Result<(), RhiError> {
         match self {
-            Self::Wgpu(device) => device.execute(batches, index),
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.execute(batches, index, probe),
+            #[cfg(feature = "native")]
+            Self::Native(d) => native_execute(d, batches, index),
             Self::Null(device) => device.execute(batches, index),
         }
     }
@@ -536,7 +652,10 @@ impl DeviceBackend {
     /// is finished first.
     pub(crate) fn poll(&mut self, wait: Option<u64>) -> Result<u64, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.poll(wait),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.poll(wait).map_err(native_error),
             Self::Null(device) => device.poll(wait),
         }
     }
@@ -544,7 +663,16 @@ impl DeviceBackend {
     /// Blocks until every mapping requested so far has resolved.
     pub(crate) fn wait_for_maps(&self) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.wait_for_maps(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                if d.is_lost() {
+                    Err(RhiError::DeviceLost)
+                } else {
+                    Ok(())
+                }
+            }
             Self::Null(device) => device.alive(),
         }
     }
@@ -554,7 +682,8 @@ impl DeviceBackend {
     pub(crate) fn release_surface_texture(&mut self, obj: TextureObj, bytes: u64) {
         match (self, obj) {
             (Self::Null(device), Obj::Null(id)) => device.release(id, bytes),
-            (Self::Wgpu(_) | Self::Null(_), _) => {}
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => {}
         }
     }
 
@@ -567,7 +696,10 @@ impl DeviceBackend {
         info: &BufferInfo,
     ) -> Result<BufferObj, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_mapped_buffer(label, info).map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.allocate(info.size).map(Obj::Native).map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
     }
@@ -579,24 +711,31 @@ impl DeviceBackend {
         data: &[u8],
     ) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::write_mapped(wgpu_of(obj)?, offset, data),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.write(native_id(obj)?, offset, data).map_err(native_error),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
     }
 
     pub(crate) fn read_mapped(
-        &self,
+        &mut self,
         obj: &BufferObj,
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(_) => GpuDevice::read_mapped(wgpu_of(obj)?, offset, size),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.read(native_id(obj)?, offset, size).map_err(native_error),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }
     }
 
     pub(crate) fn unmap(&mut self, obj: &BufferObj) {
+        #[cfg(feature = "wgpu")]
         if let (Self::Wgpu(_), Obj::Wgpu(buffer)) = (self, obj) {
             buffer.unmap();
         }
@@ -613,7 +752,14 @@ impl DeviceBackend {
     ) -> Result<(), RhiError> {
         flag.reset();
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.map_async(wgpu_of(obj)?, mode, offset, size, flag),
+            #[cfg(feature = "native")]
+            Self::Native(_) => {
+                native_id(obj)?;
+                flag.resolve(true);
+                Ok(())
+            }
             Self::Null(device) => {
                 device.alive()?;
                 flag.resolve(true);
@@ -630,7 +776,10 @@ impl DeviceBackend {
         data: &[u8],
     ) -> Result<(), RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.write_buffer(wgpu_of(obj)?, offset, data),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.write(native_id(obj)?, offset, data).map_err(native_error),
             Self::Null(device) => device.write(null_of(obj)?, offset, data),
         }
     }
@@ -644,8 +793,154 @@ impl DeviceBackend {
         size: u64,
     ) -> Result<Vec<u8>, RhiError> {
         match self {
+            #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.read_buffer(wgpu_of(obj)?, info, offset, size),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.read(native_id(obj)?, offset, size).map_err(native_error),
             Self::Null(device) => device.read(null_of(obj)?, offset, size),
         }
+    }
+}
+#[cfg_attr(
+    not(feature = "wgpu"),
+    expect(unused_variables, reason = "only the wgpu backend has timestamp slots")
+)]
+impl DeviceBackend {
+    /// Whether the backend can time passes once the device has the feature (DECISIONS.md #47).
+    pub(crate) fn timestamp_support(&self) -> crate::TimestampSupport {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.timestamp_support(),
+            _ => crate::TimestampSupport::Unsupported,
+        }
+    }
+
+    /// Creates the query sets and readback buffers of `slots` timed submissions.
+    pub(crate) fn enable_timestamps(
+        &mut self,
+        max_passes: u32,
+        slots: u32,
+    ) -> Result<(), RhiError> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.enable_timestamps(max_passes, slots),
+            _ => Err(RhiError::backend("this backend has no timestamps")),
+        }
+    }
+
+    /// Returns a timestamp slot to idle after a failed submission.
+    pub(crate) fn reset_timestamps(&mut self, slot: usize) {
+        #[cfg(feature = "wgpu")]
+        if let Self::Wgpu(device) = self {
+            device.reset_timestamps(slot);
+        }
+    }
+
+    /// Fills the times of a finished timed submission; `Ok(false)` while its readback is
+    /// still mapping.
+    pub(crate) fn read_timestamps(
+        &mut self,
+        slot: usize,
+        passes: &mut [crate::PassTiming],
+    ) -> Result<bool, RhiError> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.read_timestamps(slot, passes),
+            _ => Err(RhiError::backend("this backend has no timestamps")),
+        }
+    }
+
+    /// The device memory allocator's report, where the backend keeps one.
+    pub(crate) fn memory_report(&self) -> Option<crate::MemoryReport> {
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.memory_report(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn native(&self) -> bool {
+        #[cfg(feature = "native")]
+        if matches!(self, Self::Native(_)) {
+            return true;
+        }
+        false
+    }
+}
+#[cfg(feature = "native")]
+pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
+    use pragma_rhi_vk::Error;
+    match e {
+        Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
+        Error::QueueWait(code) => RhiError::NativeQueueWait(code),
+        Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
+        other => RhiError::backend(other.to_string()),
+    }
+}
+#[cfg(feature = "native")]
+fn native_id(obj: &BufferObj) -> Result<u64, RhiError> {
+    if let Obj::Native(id) = obj {
+        Ok(*id)
+    } else {
+        Err(wrong_backend())
+    }
+}
+#[cfg(feature = "native")]
+fn native_execute(
+    d: &mut pragma_rhi_vk::Device,
+    batches: &[Batch<'_>],
+    index: u64,
+) -> Result<(), RhiError> {
+    use pragma_rhi_vk::Transfer;
+    let mut ops = smallvec::SmallVec::<[Transfer; 8]>::new();
+    for op in batches.iter().flat_map(|b| &b.ops) {
+        let command = match *op {
+            Op::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
+                if size == 0 {
+                    continue;
+                }
+                Transfer::Copy(
+                    native_id(src)?,
+                    src_offset,
+                    native_id(dst)?,
+                    dst_offset,
+                    size,
+                )
+            }
+            Op::ClearBuffer { obj, offset, size } => {
+                if size == 0 {
+                    continue;
+                }
+                Transfer::Clear(native_id(obj)?, offset, size)
+            }
+            _ => return Err(RhiError::NativeUnsupported("non-buffer command")),
+        };
+        ops.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
+            bytes: std::mem::size_of::<Transfer>() as u64,
+        })?;
+        ops.push(command);
+    }
+    d.submit(&ops, index).map_err(native_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A render pass inside `Op` grew every copy (DECISIONS.md #52); the const assertion
+    /// keeps the bound, this test reports the sizes.
+    #[test]
+    fn ops_stay_small_and_render_passes_live_beside_them() {
+        let op = core::mem::size_of::<Op<'static>>();
+        let pass = core::mem::size_of::<RenderPassOp<'static>>();
+        let batch = core::mem::size_of::<Batch<'static>>();
+        eprintln!("Op {op} B, RenderPassOp {pass} B, Batch {batch} B");
+        assert!(op < pass);
     }
 }

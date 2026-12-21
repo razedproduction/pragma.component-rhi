@@ -114,10 +114,12 @@ const fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+type TextureUse = (Texture, Range<u32>, Range<u32>, Use);
+
 #[derive(Debug, Default)]
 struct Scope {
     buffers: Vec<(Buffer, Use)>,
-    textures: Vec<(Texture, Range<u32>, Range<u32>, Use)>,
+    textures: smallvec::SmallVec<[TextureUse; 1]>,
 }
 
 impl Scope {
@@ -212,22 +214,28 @@ impl<'d> Ctx<'d> {
             return Err(RhiError::OutOfMemory { bytes: 0 });
         }
         let label = buffer.label.as_deref();
-        let mut ops = Vec::new();
+        let mut ops = smallvec::SmallVec::<[Op; 1]>::new();
         ops.try_reserve_exact(buffer.commands.len())
             .map_err(|_| RhiError::OutOfMemory {
                 bytes: buffer.commands.len() as u64,
             })?;
+        let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
-            ops.push(self.command(site, command)?);
+            ops.push(self.command(site, command, &mut passes)?);
         }
-        Ok(Batch { label, ops })
+        Ok(Batch { label, ops, passes })
     }
 
-    fn command(&self, site: Site<'_>, command: &'d Command) -> Result<Op<'d>, RhiError> {
+    fn command(
+        &self,
+        site: Site<'_>,
+        command: &'d Command,
+        passes: &mut smallvec::SmallVec<[RenderPassOp<'d>; 1]>,
+    ) -> Result<Op<'d>, RhiError> {
         match command {
             Command::CopyBufferToBuffer {
                 src,
@@ -345,7 +353,17 @@ impl<'d> Ctx<'d> {
                     size: *size,
                 })
             }
-            Command::RenderPass(pass) => self.render_pass(site, pass).map(Op::RenderPass),
+            Command::RenderPass(pass) => {
+                let pass = self.render_pass(site, pass)?;
+                let index = u32::try_from(passes.len()).map_err(|_| RhiError::OutOfMemory {
+                    bytes: passes.len() as u64,
+                })?;
+                passes
+                    .try_reserve(1)
+                    .map_err(|_| RhiError::OutOfMemory { bytes: 1 })?;
+                passes.push(pass);
+                Ok(Op::RenderPass(index))
+            }
             Command::ComputePass(pass) => self.compute_pass(site, pass).map(Op::ComputePass),
         }
     }
@@ -376,7 +394,16 @@ impl<'d> Ctx<'d> {
                 copy.mip_level, info.mip_level_count
             )
         })?;
-        let level = mip_extent(info, copy.mip_level);
+        let mut level = mip_extent(info, copy.mip_level);
+        let side = info.format.block_side();
+        site.check(
+            [copy.origin.x, copy.origin.y, size.width, size.height]
+                .into_iter()
+                .all(|v| v.is_multiple_of(side)),
+            || "copy is not block aligned".to_owned(),
+        )?;
+        level.width = level.width.div_ceil(side).saturating_mul(side);
+        level.height = level.height.div_ceil(side).saturating_mul(side);
         let fits = |origin: u32, extent: u32, side: u32| {
             origin.checked_add(extent).is_some_and(|end| end <= side)
         };
@@ -415,8 +442,8 @@ impl<'d> Ctx<'d> {
         site.check(layout.offset.is_multiple_of(block), || {
             format!("the buffer offset is not a multiple of the texel size ({block})")
         })?;
-        let row_bytes = u64::from(size.width).saturating_mul(block);
-        let height = u64::from(size.height);
+        let row_bytes = u64::from(size.width.div_ceil(format.block_side())).saturating_mul(block);
+        let height = u64::from(size.height.div_ceil(format.block_side()));
         let images = u64::from(size.depth_or_array_layers);
         let bytes_per_row = match layout.bytes_per_row {
             Some(bytes) => {
@@ -789,8 +816,8 @@ impl<'d> Ctx<'d> {
         )?;
         let mut scope = Scope::default();
         let mut shape = None;
-        let mut colors = Vec::new();
-        let mut formats = Vec::new();
+        let mut colors = smallvec::SmallVec::new();
+        let mut formats = smallvec::SmallVec::<[_; 1]>::new();
         for attachment in &pass.colors {
             match attachment {
                 Some(attachment) => {
@@ -843,8 +870,16 @@ impl<'d> Ctx<'d> {
         let (width, height, samples) = shape.unwrap_or((0, 0, 1));
 
         let mut pipeline: Option<&'d RenderEntry> = None;
-        let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
-        let mut vertex: Vec<Option<BufferRange>> = vec![None; limits.max_vertex_buffers as usize];
+        let mut groups: Vec<Option<Bound<'d>>> = if pass.commands.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; limits.max_bind_groups as usize]
+        };
+        let mut vertex: Vec<Option<BufferRange>> = if pass.commands.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; limits.max_vertex_buffers as usize]
+        };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
         for command in &pass.commands {
@@ -856,7 +891,7 @@ impl<'d> Ctx<'d> {
                     while wanted.last() == Some(&None) {
                         wanted.pop();
                     }
-                    site.check(wanted == formats, || {
+                    site.check(wanted.as_slice() == formats.as_slice(), || {
                         "the pipeline's color formats differ from the pass's attachments".to_owned()
                     })?;
                     site.check(entry.info.depth_stencil_format == depth_format, || {
@@ -1218,8 +1253,23 @@ impl Device {
     ) -> Result<SubmissionIndex, RhiError> {
         self.alive()?;
         let buffers: Vec<CommandBuffer> = command_buffers.into_iter().collect();
+        self.submit_buffers(&buffers)
+    }
+
+    /// Submits borrowed command buffers with the validation and ordering of [`Self::submit`].
+    /// The caller can reuse their storage via [`crate::CommandGraph::record_into`].
+    /// Repeated submissions revalidate all handles against the current device state.
+    ///
+    /// # Errors
+    /// The same submission, validation and device errors as [`Self::submit`].
+    pub fn submit_ref(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
+        self.alive()?;
+        self.submit_buffers(buffers)
+    }
+
+    fn submit_buffers(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
         let uploads = self.belt.take_pending();
-        match self.submit_with(uploads.as_ref(), &buffers) {
+        match self.submit_with(uploads.as_ref(), buffers) {
             Ok(index) => Ok(index),
             Err((err, keep_uploads)) => {
                 match uploads {
@@ -1240,6 +1290,30 @@ impl Device {
         buffers: &[CommandBuffer],
     ) -> Result<SubmissionIndex, (RhiError, bool)> {
         let index = self.timeline.next_submission().map_err(|err| (err, true))?;
+        // Pass timing (DECISIONS.md #47) reads the clock only when enabled.
+        let started = self.timing.as_mut().map(crate::timing::Timing::start);
+        if let Err(err) = self.submit_timed(uploads, buffers, index, started) {
+            let slot = match (started, self.timing.as_mut()) {
+                (Some(started), Some(timing)) => timing.abandon(started),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                self.backend.reset_timestamps(slot);
+            }
+            return Err(err);
+        }
+        self.submitted(index);
+        Ok(SubmissionIndex(index))
+    }
+
+    fn submit_timed(
+        &mut self,
+        uploads: Option<&CommandBuffer>,
+        buffers: &[CommandBuffer],
+        index: u64,
+        started: Option<crate::timing::Started>,
+    ) -> Result<(), (RhiError, bool)> {
+        let frame = self.open_frame();
         let ctx = Ctx {
             limits: &self.limits,
             buffers: &self.buffers,
@@ -1251,29 +1325,53 @@ impl Device {
             render_pipelines: &self.render_pipelines,
             compute_pipelines: &self.compute_pipelines,
         };
-        let mut batches = Vec::new();
+        let mut batches = smallvec::SmallVec::<[Batch; 1]>::new();
         batches
-            .try_reserve_exact(buffers.len().saturating_add(1))
+            .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
                 (RhiError::OutOfMemory { bytes }, true)
             })?;
+        // Native staging is unmapped after each host write. No belt state
+        // needs to change until the queue has accepted the entire batch.
+        let native = self.backend.native();
         if let Some(uploads) = uploads {
-            batches.push(ctx.batch(uploads).map_err(|err| (err, false))?);
+            batches.push(ctx.batch(uploads).map_err(|err| (err, native))?);
         }
         for buffer in buffers {
             batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
         }
-        if uploads.is_some() {
+        let mut probe = match (started, self.timing.as_ref()) {
+            (Some(started), Some(timing)) => {
+                let first = usize::from(uploads.is_some());
+                Some((
+                    started,
+                    std::time::Instant::now(),
+                    timing.probe(&started, first),
+                ))
+            }
+            _ => None,
+        };
+        if uploads.is_some() && !native {
             self.belt
                 .unmap_pending(&mut self.backend, &self.buffers, index);
         }
         self.backend
-            .execute(&batches, index)
-            .map_err(|err| (err, false))?;
+            .execute(&batches, index, probe.as_mut().map(|(_, _, probe)| probe))
+            .map_err(|err| (err, native))?;
+        if let (Some((started, validated, probe)), Some(timing)) = (probe, self.timing.as_mut()) {
+            let executed = std::time::Instant::now();
+            let first = usize::from(uploads.is_some());
+            timing.finish(
+                started, validated, executed, &probe, &batches, first, index, frame,
+            );
+        }
+        if native && uploads.is_some() {
+            self.belt
+                .unmap_pending(&mut self.backend, &self.buffers, index);
+        }
         drop(batches);
-        self.submitted(index);
-        Ok(SubmissionIndex(index))
+        Ok(())
     }
 
     /// Settles the timeline after a blocking read: everything submitted has finished.

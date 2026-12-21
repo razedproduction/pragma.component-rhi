@@ -1115,6 +1115,7 @@ pub(crate) struct DepthStencilKey {
 }
 
 impl DepthStencilKey {
+    #[cfg(feature = "wgpu")]
     pub(crate) const fn bias(&self) -> DepthBiasState {
         DepthBiasState {
             constant: self.bias_constant,
@@ -1610,10 +1611,10 @@ fn validate_targets(
         let Some(target) = target else {
             continue;
         };
-        if target.format.has_depth() {
+        if target.format.has_depth() || target.format.block_side() != 1 {
             return Err(RhiError::invalid(
                 RENDER,
-                "a color target has a depth format",
+                "a color target has a depth or compressed format",
             ));
         }
         if !ColorWrites::all().contains(target.write_mask) {

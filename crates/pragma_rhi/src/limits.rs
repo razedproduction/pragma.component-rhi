@@ -164,10 +164,12 @@ macro_rules! limit_entries {
             vec![$((stringify!($field), u64::from(self.$field), $upper)),*]
         }
 
+        #[cfg(feature = "wgpu")]
         pub(crate) fn from_wgpu(limits: &wgpu::Limits) -> Self {
             Self { $($field: limits.$field),* }
         }
 
+        #[cfg(feature = "wgpu")]
         pub(crate) fn apply_to_wgpu(&self, limits: &mut wgpu::Limits) {
             $(limits.$field = self.$field;)*
         }
@@ -204,6 +206,7 @@ mod tests {
     use crate::RhiError;
 
     #[test]
+    #[cfg(feature = "wgpu")]
     fn defaults_match_webgpu() {
         let ours = Limits::default();
         assert_eq!(ours, Limits::from_wgpu(&wgpu::Limits::default()));

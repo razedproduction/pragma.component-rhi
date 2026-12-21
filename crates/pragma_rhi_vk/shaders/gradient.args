@@ -1,0 +1,1 @@
+gradient.slang -entry gradient -target spirv -profile spirv_1_5 -o gradient.spv -reflection-json gradient.json -depfile deps

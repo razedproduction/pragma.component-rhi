@@ -1,5 +1,842 @@
 # pragma.component-rhi roadmap
 
+**Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
+**Target** — [2.0 architecture](architecture.md) with direct Vulkan through
+ash, Slang and Null. [Earlier milestones and reviews](#release-history)
+remain below. Each gate records its reviews and open coverage under its
+heading. Still open across gates: a non-coherent host memory type (V1),
+positive ASTC execution (V2) and Linux GPU and hosted CI runs.
+
+## Native Vulkan roadmap
+
+| Gate | Deliverable | Evidence required to advance |
+|---|---|---|
+| V0 | Safe backend boundary | Provider matrix and audit |
+| V1 | Headless transfer | Exact readback and retirement |
+| V2 | Slang and compute | Checked module and integer output |
+| V2a | Shared component compute | Headless kernels, bounded transfers and CPU comparison |
+| V3 | Graphics | Seven scenes and comparative timings |
+| V4 | Presentation and recovery | Window, loss and cache tests |
+| V5 | Renderer and engine | Offline cold and warm starts |
+| V6 | Vulkan-only 2.0 | Consumer migration and release evidence |
+
+Use one working session per milestone. Record the base and head, public API
+impact, actual provider, device, driver, features, checks, measurements,
+gaps and unresolved decisions under the corresponding gate. Keep consumer
+changes in their owning repositories. Recheck resolved versions before each
+integration run.
+
+The current CI checks the wgpu line. Maintain its required checks through
+migration. For each implementation gate run applicable fmt, clippy, tests,
+rustdoc, MSRV, dependency, layer, unsafe and semver checks. Exercise native
+work with Vulkan validation and synchronization checks on a configured
+runner. Record absent coverage explicitly. A smoke run without layers cannot
+close a validation gate.
+
+## Consumer verification matrix
+
+See the [consumer contracts](architecture.md#consumer-contracts) for source
+revisions and scope. Recheck pins and optional features before integration.
+Future requirements apply at the indicated gates. Optional extensions need
+their own decision and evidence before a consumer depends on them.
+
+| Consumer | Gate | Evidence to collect |
+|---|---|---|
+| Audio M9 A6–A7 | V0/V1 | Separate headless devices on one adapter, foreign handle rejection, local loss reports and shared graph recording. Repeat on native in V1. |
+| Audio M9 A2–A5, A8 | V2a | In-pass timestamps, indirect dispatch, optional subgroups, per-submission polling, delayed readback and Null validation. Preserve CPU audio outside the GPU pump. Test optional A1 BLAS/TLAS build, refit and ray queries separately on supported hardware. |
+| Renderer §13 | V0/V2a/V3 | Retain recording reuse and BC/ASTC. Check M5 stencil reference and blend constant, M6 indirect dispatch and both draw forms, bounds and lifetimes. M8 needs validated bundles and timestamps. Counted multi-draw and binding arrays remain optional. |
+| Profiler P3 | V2a/V3 | Delayed FrameReport queries with frame/pass identity. Distinguish unsupported, measured zero and Null zero. |
+| Physis M9 | V2a/V5 | Shared host device, CPU comparison, bounded next-tick polling and Strict replay. |
+| Math | V2/V3 | Mat4 and Vec4 fixtures, asymmetric geometry, winding, +Y up, depth 0..1 and top-left textures after one conversion. |
+| Platform and runtime | V0/V4/V5 | Preserve raw-window-handle 0.6. Test external window lifetime, resize, loss, reconfiguration, pacing and shutdown during engine clear. |
+| UI, editor and engine | V5/V6 | Recheck renderer pins, migrate DX12 selection including ui_gallery_gpu and editor_mock_gpu. Restore atlases and meshes and verify scissor, blending and picking. |
+| Animation and assets | V3/V5 | Renderer tests for pose matrices, mip uploads, compressed rows and resource replacement. Keep data producers CPU-only. |
+
+## V0 — Contracts and safety
+
+- [x] Amend [decisions](../DECISIONS.md) for backend scope, dependencies,
+      packaging, layers and the approved native unsafe budget. Keep the
+      facade and Null safe. Audit exact file counts against the PR base.
+- [x] Introduce the lower native crate and additive fallible selection path.
+      Preserve 1.x defaults and descriptor literals. Test missing loader,
+      unsupported provider and explicit selection without silent fallback.
+- [x] Build Null alone, each provider with Null, and both together. Verify
+      all-feature selection and absence of wgpu in the native-only tree.
+      Test safe lower-crate misuse and run Miri on applicable host logic.
+
+### Local implementation review — 2026-12-20
+
+- Code range `6843a07..f4a2b13` on `codex/rhi-v0`. The follow-up review
+  commit adds this record and the consumer matrix above. No release or pin
+  change. Decisions #34–35 cover packaging and the safety exception.
+- Added `Provider`, `ProviderError`, `Instance::try_new`, `provider` and
+  `try_adapters`. No descriptor fields changed. The default 1.x factory
+  still selects Wgpu when built, including with both features. Without wgpu,
+  legacy calls enumerate enabled Null only. Native requires explicit selection.
+- Windows x86_64, Rust 1.99.0. Ran facade unit and integration tests and
+  all-target Clippy with defaults disabled for each feature set (empty,
+  native, wgpu, both). Legacy provider logs were Null, Null, Wgpu, Wgpu.
+  Both native builds loaded the installed runtime and reported Native,
+  followed by typed unavailable enumeration and no fallback. Simulated
+  missing loader, query failure, unsupported version and disabled masks.
+  Native normal tree contained ash 0.38.0 and neither wgpu nor pollster.
+  Null alone omitted all three.
+- Reference adapter tests exercised Vulkan and DX12 on GeForce GTX 650
+  (Windows driver 30.0.14.7514). No native device or queue exists in V0.
+  Miri passed both leaf host tests, including failed initialization,
+  foreign owner rejection and owner retention until the pending reference
+  drops. A compile-fail example checks dispatch table privacy. Miri does
+  not exercise dynamic loading. Audit against the base passed with the two
+  inherited purity exceptions. A synthetic baseline with one site and the
+  same decision correctly failed. Two sites in `crates/pragma_rhi_vk/src/lib.rs`
+  only, zero facade, editor, inherited or test allocator sites.
+- Audio A6 tested two headless Null devices on one adapter with distinct
+  handles and independent loss. No global device or window required. A7
+  graph tests use the `pragma_core` 1.0.0 re-export, caller-owned pools,
+  ordered tasks and reusable recording. Existing BC/ASTC tests passed.
+  Retained raw-window-handle 0.6.2 and external window ownership.
+- Workspace all-feature tests passed (278 including doctests). Rustdoc
+  passed with warnings denied. Null rhi_sim produced identical hashes on
+  one and eight workers. Wgpu DX12 WARP exited 1 for textured only,
+  local `3bd4194f04d5e1fe` versus CI `c444e5d6d946a6f1`. Rebuilt archived
+  `6843a07` with its lock on the same host. All seven scene hashes matched
+  the V0 run exactly. Kept the CI baseline unchanged.
+- Passed fmt, workspace Clippy with warnings denied, cargo deny, Rust 1.88
+  all-target and doc tests with targeted reruns, and semver against 6843a07
+  (229 checks passed, 31 skipped). Bench smoke used Null. No frame-path
+  optimization or timing claim.
+- V1 must repeat ownership and loss tests on real native devices, including
+  pending GPU work, validation layers and synchronization checks. Physical
+  failure may affect siblings. No consumer integration, Linux/lavapipe,
+  cloud CI or native validation run locally. Recheck consumer pins and
+  optional feature trees at integration. No open V0 API question.
+
+### Design review — 2026-12-20
+
+- Scope: `c9720cd..HEAD` on `codex/rhi-vulkan-design`. Documentation only.
+  No API, dependency, unsafe allowance, CI or release change in this range.
+- Compared existing architecture, roadmap, decisions, layers, CI, instance
+  selection and renderer shader composition with the proposed design.
+  Verified Markdown links, retained history, milestone coverage and whitespace.
+- No native runtime checks or performance results yet. Open reviews cover
+  shader validation (V2), persistent driver data (V4) and legacy input API
+  compatibility (V6). DX12 removal is settled.
+
+## V1 — Headless transfer
+
+- [x] Negotiate Vulkan 1.2 and one queue. Through the public API, upload
+      a known pattern, copy and compare every byte with independent Null
+      and wgpu Vulkan runs. Include unwritten ranges, allocation limits
+      and partial initialization failures.
+- [ ] Repeat on non-coherent host-visible memory.
+- [x] Implement transactional submission and timeline retirement. Reject a
+      late invalid command without partial writes or lost uploads. Exercise
+      stale and foreign handles, bounded pool reuse, delayed destruction,
+      failed submission and loss. Report unsupported operations explicitly.
+- [x] Verify deterministic command order with one and multiple workers.
+      Identify the actual native provider.
+- [x] Capture clean Vulkan validation and synchronization validation output.
+
+### Local implementation review — 2026-12-21
+
+- Implementation and test range `464f9ee..f3be7a0` on `codex/rhi-v1`.
+  The following documentation commit records this review. No release,
+  dependency or consumer pin change. Decisions #36–37 cover the leaf and
+  its limits. The facade adds `RhiError::NativeUnsupported`. Descriptor
+  literals and the default provider remain unchanged. The unpublished leaf
+  replaces its uninhabited enumeration result with adapters and adds safe
+  device and transfer APIs. No shader, graphics or presentation support.
+- Windows x86_64, GeForce GTX 650 (10de:0fc6), Vulkan 1.2.175, NVIDIA
+  475.14 (0x76c38000). Native enabled timeline semaphores on one queue.
+  Normal native-only tree contained ash 0.38.0 and pragma_core 1.0.0,
+  with no wgpu or pollster. Ran the README headless test separately with
+  native and wgpu, each with Null. All three returned the exact 64-byte
+  oracle through async and blocking readback, including 8 leading and
+  24 trailing zero bytes around 32 staged bytes overriding a queue write.
+- Audio A6 exercised two simultaneous devices on the same adapter, foreign
+  handles and simulated loss with pending work. The sibling still wrote and
+  read correctly. Physical adapter loss was not induced. A7 recorded three
+  tasks into a shared graph with caller-owned pools, 12 iterations each
+  on one and eight workers. Commands and results matched. No audio code ran.
+- A late foreign handle and a native unsupported pass preserved pending
+  uploads and left earlier commands unapplied. Checked stale handles and
+  deferred destruction. Ran `cargo test -p pragma_rhi_vk --lib -- --include-ignored`
+  on hardware. Injected failures after pool creation, after memory binding
+  and immediately before queue submission. Retried the same index, checked
+  prior bytes, partial host overwrite, 32 submissions on three slots,
+  last-use retention, budget recovery and terminal loss. These are injected
+  failures, without a real driver OOM or reset.
+- Both available host-visible types were coherent. Whole-allocation
+  invalidate and flush ran on hardware. Host tests check the range and
+  overflow rules. Non-coherent hardware behavior is still unverified.
+  The system loader could not find the Khronos layer. The follow-up below
+  used a separate local loader. The Linux lavapipe CI job requests validation
+  and uploads a native-validation log artifact.
+- Native Criterion smoke with `PRAGMA_RHI_BENCH_NATIVE=1`, test profile,
+  64 KiB copy plus timeline wait, 10 samples under concurrent build load,
+  114.58–120.94 µs interval (116.64 µs estimate). No release performance
+  claim. The conservative barriers and direct-write waits remain tradeoffs.
+- Null rhi_sim hashes matched across one and eight workers. WARP matched
+  six scenes. The local textured hash `3bd4194f04d5e1fe` differed from CI
+  `c444e5d6d946a6f1` exactly as recorded for V0. No baseline change.
+- Rust 1.99.0 fmt, all-target all-feature Clippy with warnings denied,
+  workspace all-feature tests (283 passed, three hardware tests run
+  separately), rustdoc with warnings denied and the four facade feature
+  combinations passed. Rust 1.88 passed all-target and doc tests with
+  targeted reruns for the leaf, all-provider headless tests and submission
+  bench. Semver against 464f9ee passed 229 checks, 31 skipped.
+- Cargo deny and the workspace audit against 464f9ee passed with existing
+  purity exceptions. A synthetic 25-site baseline with the same decision
+  failed as expected. All 26 new sites are in the leaf transfer module,
+  plus the two existing loader sites. No facade, Null, editor or test
+  allocator sites. Nightly Miri passed three host tests. FFI was exercised
+  separately on hardware. Linux, cloud CI, fuzz and the comparative bench
+  gate were not run locally. No open API decision for V1.
+
+### V1 memory and validation follow-up — 2026-12-21
+
+- Range `2bdd5bd..1f1c68c` on `codex/rhi-v1`, followed by this record.
+  Decision #38 adds leaf errors `MemoryType` and `Flush`. The facade
+  reports an unsuccessful live write flush as `DeviceLost`. No new facade
+  API, dependency, system installation or change to the 26+2 FFI budget.
+- The allocator checks the driver mask, memory properties and heap capacity.
+  The probe uses the production allocator with a stricter filter and logs
+  the exact indices passed to successful allocations. Require two reports
+  and a verified GPU copy, unaligned two-byte CPU overwrite and GPU copy
+  back on the same adapter. See README for the strict invocation.
+- GTX 650 returned `memoryTypeBits=0x00000681` for the test buffer.
+  The probe explicitly reported SKIP. With
+  `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` it exited 101 with `MemoryType`.
+  No compatible non-coherent hardware was exercised. A host model with
+  separate CPU and GPU bytes uses the production synchronization sequence
+  to test initialization, invalidate before partial overwrite, preservation
+  of neighbors, flush after write, read without flush and failed invalidate.
+  Injected a flush failure during a real mapped write and confirmed the
+  device refused subsequent allocation.
+- Rebuilt both test executables with `cargo test --no-run` on 1f1c68c.
+  Ran beside the coordinator-provided MSYS2 UCRT64 loader and Khronos
+  validation layer 1.4.370.0 in ignored `target/vvl`. Set VK_LAYER_PATH
+  and VK_LAYER_SETTINGS_PATH to that directory, VK_INSTANCE_LAYERS to
+  VK_LAYER_KHRONOS_validation and VK_LAYER_VALIDATE_SYNC to 1. Used
+  info/warn/error logging and `--include-ignored --nocapture`.
+  `leaf-v1-final.log` reported seven tests passing including the explicit
+  coverage skip. `headless-v1-final.log` reported two passing (Null and
+  Native without wgpu). Both logs show CURRENT-VALIDATION-ENABLED,
+  Core Checks and Synchronization on GTX 650. No validation warnings,
+  errors, VUIDs or synchronization hazards. Logs and DLLs remain local.
+- Passed fmt, all-feature workspace tests, all-target all-feature Clippy
+  with warnings denied, native-only public transfers, Rust 1.88 leaf
+  tests, leaf rustdoc with warnings denied, five host tests under Miri
+  and the workspace audit against 2bdd5bd. Hardware verification on a
+  non-coherent memory type remains the only open V1 acceptance item.
+
+## V2 — Slang, shader caching and compute
+
+- [ ] Use a standalone harness to compile packaged Slang on demand. Pin
+      compiler distributions, check redistribution and runtime dependencies,
+      and verify per-variant import closures. Run `spirv-val` in CI.
+- [x] Close the [shader acceptance review](architecture.md#shader-acceptance)
+      before exposing native modules. Test malformed modules, mismatched
+      reflection, unsupported capabilities and binding errors on Null and
+      Vulkan. Verify the safe API cannot bypass checks.
+- [x] Run integer compute on the GTX 650 and lavapipe against CPU results.
+      Cover descriptors, image transitions, storage hazards, views, padded
+      rows, BC and ASTC negotiation and unsupported texture formats.
+
+### Local implementation review — 2026-12-21
+
+- Code range `9805e0a..39d7cba` on `codex/rhi-v2`. This follow-up records
+  results. No release, consumer edits, dependency or 1.x default changes.
+  The native feature adds `slang::prepare`, its startup error, an opaque
+  integer kernel, three tile formats and `Device::integer_tile`. The lower
+  crate checks the same ABI without exposing raw Vulkan or SPIR-V input.
+- Decisions #39–40 and the [bounds proof](architecture.md#shader-acceptance)
+  cover the single admitted Slang program. Inspected disassembly against
+  reflection and host descriptors. Tested mutation of every SPIR-V byte
+  including the capability, mismatched reflection, bad lengths and cache
+  key, private construction, and incorrect binding on both Null and Native.
+  Null reports no computed bytes. Any new program requires a new review.
+- Verified checksums for both x86-64 distributions of Slang 2026.24.2.
+  Staged the Windows package with licenses and notices, verified compiler
+  dependencies against the manifest and ran with only System32 on PATH.
+  Local SPIRV-Tools 1.4.370.0 accepted the generated binary for Vulkan 1.2.
+  Cold, warm, truncated and recovered calls were 1/0/1/0. A separate
+  process loaded the entry with a missing compiler. Also tested a missing
+  tool on a miss and successful use after failed cache publication.
+  Single Windows debug sample on GTX 650, excluding pipeline creation,
+  was 353 ms cold and 0.28 ms warm. No performance threshold claimed.
+- Native Vulkan, Windows x86-64, GTX 650 driver 30.0.14.7514 and Mesa
+  lavapipe 26.3.2 (llvmpipe LLVM 23.1.7 via VK_DRIVER_FILES). Both
+  matched all 512 bytes for RGBA8 and BC1 after two dependent dispatches,
+  including zero padding in both readback rows. Both rejected ASTC 4x4.
+  Successful ASTC copies remain untested. Used the V1 local loader and
+  validation settings. Both logs reported core and synchronization checks
+  without warnings, errors, VUIDs or hazards. Repeated native V1 transfers
+  and leaf tests. The GTX 650 again skipped non-coherent memory, leaving
+  that V1 hardware item open.
+- Five new FFI blocks only in `crates/pragma_rhi_vk/src/transfer/compute.rs`.
+  Unchanged 26 in transfer.rs and two in lib.rs. Zero facade, Null,
+  editor and test allocator sites. Base audit passed with the two inherited
+  purity allowances. Miri passed seven host tests and skipped hardware.
+- Passed fmt, workspace all-feature Clippy with warnings denied, all-feature
+  tests (289 including doctests), rustdoc with warnings denied and deny.
+  Rust 1.88 passed all-target tests and doctests, followed by final all-target
+  checking and a leaf test rerun after manifest and test refinements.
+- Facade tests passed for Null alone, native, wgpu and both providers.
+  Native normal dependencies excluded wgpu and pollster. Null rhi_sim
+  matched on one and eight workers. Semver against 9805e0a passed 229
+  checks with 31 skips. No reference golden baseline changed or rerun.
+- Linux packaging, CI spirv-val and the CI lavapipe job are configured
+  but have no cloud result. The first checkbox stays open. Linux archive
+  layout and checksum were inspected locally. No Linux runtime was run.
+  No general shader compiler API, frame-path performance claim, persistent
+  driver data or consumer integration. Audio and Physis retain CPU fallback
+  policy and renderer retains the 1.x path. The probe blocks the queue and
+  creates transient resources, so keep it outside callbacks and frame loops.
+
+### Coordinator review follow-up — 2026-12-21
+
+- Corrections `c8852fc..1eed272` on `codex/rhi-v2`, full code range
+  `9805e0a..1eed272`. Decisions #41–42 supersede the original assumptions
+  about automatic compression and unconditional queue retirement.
+- Native now reports only supported probe formats. Request TILE_BC1 and
+  TILE_ASTC_4X4 independently. General compression bits do not enable the
+  probe. Null accepted each and both, and rejected use without the proper
+  bit. Both hardware runs below advertised only TILE_BC1, rejected ASTC
+  and combined requests, rejected general compression requests, and
+  required explicit BC1 opt-in. The lower default open rejected both.
+- An inconclusive queue wait returns NativeQueueWait with the Vulkan code.
+  Injected host allocation errors after the first and second submissions.
+  Verified a closed epoch, retained handles and dead buffer, failed polling
+  and failed subsequent allocation. Injected a device drain failure on the
+  second teardown and completed the fallback queue drain. Miri covered
+  the retirement predicate, including device loss and unknown errors.
+  A double drain failure retains the native allocation graph until process
+  exit. This exceptional leak path was reviewed but not forced on a live GPU.
+- Repeated Windows native runs with synchronization validation on NVIDIA
+  GTX 650 (30.0.14.7514) and lavapipe (Mesa 26.3.2, LLVM 23.1.7).
+  Both passed exact RGBA8 and BC1 CPU comparisons, restart without slangc,
+  native headless transfer and the 11 leaf tests including fault injection.
+  The non-coherent hardware probe explicitly skipped on both. V1 hardware
+  coverage and positive Vulkan ASTC coverage remain open.
+- CI checks each of the leaf, headless and shader logs for active sync
+  validation. All six local logs passed. A real layer run with sync disabled
+  and a loader-only fixture failed the check as intended. Verified the older
+  validation 1.3.275 enable-list syntax against source and a fixture.
+  Compared the SPIRV-Headers revision to the pinned SPIRV-Tools DEPS,
+  extracted both archives, configured CMake with an explicit include root,
+  built spirv-val on Windows and validated the packaged Vulkan 1.2 output.
+  Linux CI remains unexecuted locally. No publication or consumer changes.
+- Passed fmt, all-feature workspace Clippy with warnings denied, 290 tests
+  including doctests, eight host Miri tests and the base audit against
+  c8852fc. No unsafe count change. The two purity allowances are inherited.
+  Rust 1.88 all-target checking, strict rustdoc, Null-only and default
+  checks and facade semver against 9805e0a passed.
+
+## V2a — Component compute foundation
+
+Prerequisite for Physis M9. See [component compute](architecture.md#component-compute).
+Use a standalone consumer before integrating any solver.
+
+- [x] Run a headless Slang scan and compaction pipeline with direct and
+      indirect dispatch. Compare exact outputs with a CPU oracle for empty,
+      partial-group and multi-group inputs. Test invalid argument ranges,
+      excessive counts, storage limits and suballocation reuse hazards.
+- [x] Exercise integer add, min, max and compare-exchange on storage buffers,
+      specialization variants, subgroup and portable paths, and asynchronous
+      timestamps where available. Report missing capabilities and fallback.
+- [x] Test a bounded readback ring with delayed completion, saturation,
+      timeout, cancellation, device loss and stale epochs. Prove that the
+      simulation poll never waits or reuses in-flight storage.
+- [x] Verify single-queue correctness first.
+- [ ] After V3, evaluate optional asynchronous
+      compute on suitable hardware. Gate overlap on correct resource
+      transfers, completion accounting and measured benefit under graphics load.
+
+### Local implementation review — 2026-12-21
+
+- Code and test range `907aa7a..c3bd583` on `codex/rhi-v2a`.
+  The review commit records results. No dependency, default feature,
+  consumer repository or release changes. The native feature adds scan
+  request, submission, ticket and output types, capability discovery and
+  Device submit, poll and cancel methods. Null validates without timing
+  or shader output. See [bounds review](architecture.md#v2a-scan-bounds-review).
+- Slang 2026.24.2 packaged on Windows. Recompiled both variants, compared
+  exact instruction streams, single-file dependencies and reflection.
+  Inspected SPIR-V disassembly including the four storage atomics and
+  specialization constant. Both passed the locally built CI spirv-val
+  for Vulkan 1.2. No external bytecode accepted.
+- Windows x86-64, Native, one queue. NVIDIA GeForce GTX 650 driver
+  30.0.14.7514 and Mesa lavapipe 26.3.2 (LLVM 23.1.7). Both reported
+  subgroup arithmetic and timestamp support. The V1 local layer setup
+  confirmed synchronization validation separately for leaf, V2 integer
+  and V2a scan runs on each device. No warnings, VUIDs or hazards.
+- Public standalone scan test matched every prefix, compacted value,
+  unused word and atomic result on both variants. Covered 0, 1, 7,
+  29, 32, 97 and 256 words, including full retention and full rejection.
+  Four ticks continued on CPU under saturation. A late timestamp retained
+  its workload, tick and pass. Tested duplicate consumption, foreign device
+  tickets, cancellation, reuse and simulated loss. Leaf tests injected
+  submit failure, poll failure and delayed readiness across a timeout,
+  checked unchanged allocation accounting, invalid ranges, overflows,
+  missing features, counter wrap and valid zero. Poll uses one fence
+  status query and no wait. Consumers must cancel abandoned tickets.
+- Decision #43 adds five unsafe blocks only in
+  `crates/pragma_rhi_vk/src/transfer/scan.rs`. Existing loader 2,
+  transfer 26 and compute 5 unchanged. Zero facade, Null, test allocator
+  and temporary editor sites. All-feature audit against 907aa7a passed
+  with inherited alloca and generator allowances. Miri passed nine host
+  tests. Four hardware tests ran separately with validation.
+- Illustrative warm debug samples with validation and concurrent builds,
+  256 alternating values, portable variant. CPU oracle / GPU timestamps /
+  submit through readback in microseconds were 17.1 / 36.608 / 900.1 on
+  GTX 650 and 14.8 / 224.9 / 720.1 on lavapipe. Total includes upload,
+  queueing, synchronization, polling and mapping. No acceleration claim.
+- Passed fmt, all-target all-feature Clippy and rustdoc with warnings
+  denied, cargo deny, Rust 1.88 all-target tests and doctests, followed
+  by the final scan test on 1.88. Null rhi_sim hashes matched on one
+  and eight workers. All-feature workspace tests passed 294 including
+  doctests. Facade tests passed for Null alone, native, wgpu and both.
+  Native normal tree excluded wgpu and pollster. Semver against 907aa7a
+  passed 229 checks with 31 skips. No new dependency or baseline changes.
+- Open coverage includes Linux CI and packaging, positive ASTC and
+  non-coherent hardware (both adapters skipped). No golden changes.
+  The fixed 256-word reference scan uses private storage shared between
+  phases. General kernel admission, graphics buffer sharing, renderer
+  FrameReport delivery, Physis and Audio integration and replay remain
+  separate work. Whether overlap helps under graphics load stays open
+  until after V3. No solver performance or real-time guarantee.
+
+### Coordinator review follow-up — 2026-12-21
+
+- Corrections `4af65d8..5985908` on `codex/rhi-v2a`, full code range
+  `907aa7a..5985908`. Decision #44 supersedes the embedded execution
+  and first-submit construction described by the original implementation.
+  Call Device::prepare_scan before simulation. Callers matching Submission
+  must handle the new Unprepared case separately from Busy. Null requires
+  no compiler, cache or pipeline. No new dependency or release.
+- The V2 loader now accepts a closed variant specification internally.
+  The public leaf returns opaque checked scan words. Reproduced both
+  binaries with the pinned Windows package and shared argument files,
+  verified reflection, import closure and local Vulkan 1.2 spirv-val.
+  Tested cross-variant substitution, changed instructions and bad reflection.
+- Windows x86-64, Native, GTX 650 and lavapipe with the drivers above.
+  The portable cold miss started slangc once and created no subgroup entry.
+  Requesting subgroups started it once more. A truncated portable entry
+  failed without the compiler. Subgroup loading still succeeded without it.
+  Repair took one launch. A fresh process loaded both with the compiler
+  path missing and zero starts. CI now checks the restart and build counts.
+- Removed the cache before dispatch. Four pipeline creation attempts
+  prepared portable scan and compaction in both slots. Adding timestamps
+  kept the count at four. Adding subgroup support brought it to eight.
+  It stayed at eight through eight two-slot rounds alternating both flags,
+  reverse completion consumption, saturation and the full oracle suite.
+  Device allocation and first-pipeline failure injection verified retry.
+  Repeated cancellation, delayed completion, poll failure and loss tests.
+- All six leaf, integer and scan logs showed active synchronization
+  validation without warnings, VUIDs or hazards. The leaf reported 14
+  passes per driver including the explicit non-coherent coverage skip.
+  Portable 256-word debug samples under validation (CPU / GPU / total,
+  microseconds) were 14.4 / 44.544 / 523.7 and 17.2 / 247.9 / 745.1
+  respectively. These samples do not establish an offload threshold.
+- Passed fmt, strict workspace Clippy and rustdoc, deny, 10 host tests
+  under Miri and the all-feature audit against 4af65d8 and 907aa7a.
+  All-feature tests passed 295 including doctests. Rust 1.88 passed
+  all-target checking and the scan Null test. Semver against 907aa7a
+  passed 229 checks with 31 skips. No unsafe count
+  change (38 across four files, five in scan.rs). The two inherited
+  purity allowances remain. Linux CI, successful ASTC transfers and
+  non-coherent memory remain open. No graphics overlap testing before V3.
+
+### Compute design review — 2026-12-20
+
+- Range `2052039..HEAD` on `codex/rhi-vulkan-design`. Documentation only.
+  Compared existing direct dispatch and async readback with Physis at
+  `48fbd2e1`, M9, solvers §3.4 and fault-tolerance §3.6.
+- The physics plan still names WGSL and Null compute execution. Before M9,
+  reconcile those assumptions in the physics repository with Slang and
+  component-owned CPU reference execution alongside Null. Do not count
+  validation-only dispatch as kernel coverage.
+- No implementation, GPU speedup or solver parity verified. Separate queue
+  availability and the workload size at which offload pays remain open.
+
+## V3 — Graphics parity
+
+- [x] Use traditional render passes and framebuffers. Port the seven golden
+      scenes to Slang alongside the WGSL references. Exercise matrix layout,
+      winding, depth, blending, MSAA, sampling, coordinate conventions and sRGB.
+- [x] Compare both Vulkan providers on the same lavapipe runner. Repeat on
+      fresh resources. Investigate every difference before changing hashes.
+      Use reviewed CI artifacts per decision #26. Keep WARP results separate.
+- [x] Compare CPU submission, GPU time where available, allocations and peak
+      memory on matched hardware and workloads. Retain the Null benchmark
+      gate and report driver costs separately.
+
+### V3 local review — 2026-12-21
+
+- Implementation `8616060..413150a` on `codex/rhi-v3`. Added the closed
+  `pragma_rhi_vk` graphics profile, checked Slang startup, resident passes,
+  frame/pass collection and a comparison mode for the golden example.
+  No facade API, default provider, dependency, WGSL or golden hash change.
+  See [architecture](architecture.md#v3-headless-graphics) and #45–46.
+- Compared wgpu Vulkan and native Vulkan 1.2 on Windows x86-64, GTX 650
+  (30.0.14.7514) and Mesa lavapipe 26.3.2 (LLVM 23.1.7). All seven
+  outputs matched byte for byte per adapter on fresh resources and
+  resident replay. Includes compute image and hash words. Verified active
+  synchronization validation for both runs, occupied-slot rejection,
+  delayed collection with IDs (42, 3), duplicate collection rejection and
+  drop with work pending. All 15 leaf tests passed on each ICD with layers.
+  Neither exposed an eligible non-coherent host type.
+- Rechecked renderer 2f32c5d §13 and math c026e84. Used Mat4 and Vec4
+  writers for the 80-byte transform. Checked depth, culling, viewport,
+  dynamic stencil reference, blend constant, MSAA, sampling, sRGB and
+  both forms of indirect draw. An initial validation error identified
+  DrawParameters in quadVS. Query and enable it for that scene only.
+  V2a still owns indirect dispatch. Draw arguments are private constants.
+- The separate stored-hash runs differ for lavapipe sRGB
+  (`3c2498a5a8aa4d61` vs `5d9a5b26c062f17f`) and WARP textured
+  (`3bd4194f04d5e1fe` vs `c444e5d6d946a6f1`). Built the unchanged
+  8616060 archive and reproduced both exact differences with wgpu alone.
+  Each other software hash matched. This isolates both differences from
+  V3. Pixel attribution against the original CI images remains open.
+  No reviewed replacement artifact was available (#26).
+- Packaged Slang 2026.24.2 reproduced all five pairs. Each passed
+  spirv-val for Vulkan 1.2. A 16619-byte colorVS cache entry exposed a
+  previous whole-entry limit. Bound each compiler output separately and
+  the envelope by their combined maximum plus header and trusted key.
+  Five launches cold, zero warm and zero after restart with no compiler.
+  A truncated colorVS entry failed offline. Restoring slangc repaired
+  just that entry with one launch.
+- Eight new ash blocks and five test allocator occurrences. Audit against
+  8616060 passed with 51 total. No editor shortcuts. Host Miri passed
+  11 leaf tests, excluding four Vulkan tests. The isolated meter passed
+  Linux-target Miri and a Windows Miri standalone run. Windows Miri
+  test harness teardown reported a Stacked Borrows violation in
+  std/sys/alloc/windows.rs:189, reproduced with System alone and a
+  trivial test. No Vulkan execution under Miri.
+- Matched cost run on 7c5106e with the release profile. Ran
+  `golden_cost` three times per ICD: Triangles, Blend and sRGB at
+  64x64, 31 timed rounds after one warm-up and the median of each.
+  The table gives the middle of the three run medians in µs. Every
+  round compared full bytes.
+
+  | Adapter | Scene | wgpu submit | native submit | native GPU |
+  |---|---|---|---|---|
+  | GTX 650 | Triangles | 72.2 | 22.4 | 12.0 |
+  | GTX 650 | Blend | 73.0 | 22.3 | 12.0 |
+  | GTX 650 | sRGB | 72.7 | 22.6 | 12.0 |
+  | lavapipe | Triangles | 54.5 | 3.2 | 263.7 |
+  | lavapipe | Blend | 63.9 | 3.2 | 297.1 |
+  | lavapipe | sRGB | 62.0 | 3.2 | 339.9 |
+
+  The windows differ. wgpu `submit_ref` includes facade validation,
+  translation and wgpu recording. Native times only `vkQueueSubmit` of
+  the resident batch, so that column is the driver submission cost.
+  This is not a provider speed ratio. Native GPU covers the draw and
+  image copy. The facade has no timestamps, so wgpu GPU time is absent.
+  Rust heap per frame, including readback: wgpu 126 allocations and a
+  33171-byte peak, native one allocation and 16384 bytes, on both ICDs.
+  Each native scene holds 81920 bytes of Vulkan memory. The facade
+  reports no wgpu device memory. Process driver heaps are unmeasured.
+  Null `submission` smoke: 1000 draws 55.0 µs, 1000 copies 359.0 µs,
+  frame 53.4 µs, HashMap reference 54.6 µs. No library code changed.
+- Gaps include Linux GPU and hosted CI runs, renderer FrameReport delivery,
+  arbitrary draw streams, validated bundles and cross-component asset and
+  pose tests. The cost item stays open for wgpu GPU time, wgpu device
+  memory, process driver heaps and an equal-work submission window. No presentation, recovery or shared-device integration here.
+
+### V3 cost closure — 2026-12-21
+
+- Implementation `b6b8362..ca78f1f` on `codex/rhi-v3`: 8b0caf7 times the
+  native golden render pass alone, 01495bc adds facade pass timing and
+  memory reports, ca78f1f reworks the harness. Decision #47.
+- API (additive, semver-checks against 1f0ef4e: 202 pass, no update
+  required): `DeviceFeatures::PASS_TIMESTAMPS`, `Device::timestamp_support`,
+  `enable_pass_timing`, `poll_pass_times` and `memory_report`, with
+  `PassTimingDescriptor`, `PassTimes`, `PassTiming`, `PassKind`,
+  `PassTime`, `SubmitCpuTime`, `TimestampSupport`, `MemoryReport`,
+  `MAX_TIMED_PASSES` and `MAX_TIMING_SLOTS`. Reports carry submission,
+  open frame, buffer and pass position, kind, CPU phases and
+  `Measured`, `Unsupported` or `Missed`. Null and native report
+  `Unsupported`, never a zero. Leaf `Output` gains `pass_ns`.
+- Equal windows. wgpu `queue` is `wgpu::Queue::submit` alone, compared
+  with native `vkQueueSubmit` of the resident batch. wgpu `submit` adds
+  validation and translation (`validate`), recording (`record`), error
+  scopes and bookkeeping. Native records once at prepare, so it has no
+  per-frame recording cost. GPU pass time on both uses pass-boundary
+  timestamps at TOP_OF_PIPE and BOTTOM_OF_PIPE; native `GPU all` also
+  covers transitions and the image copy. `tools/golden_cost.py` ran three
+  matched runs per ICD plus one process per provider. Middle of the run
+  medians in µs, every round compared full bytes, and single-provider
+  hashes matched the matched runs.
+
+  | Adapter | Scene | wgpu submit | validate | record | queue | native queue | wgpu GPU pass | native GPU pass | native GPU all |
+  |---|---|---|---|---|---|---|---|---|---|
+  | GTX 650 | Triangles | 96.8 | 2.7 | 41.1 | 48.7 | 22.2 | 3.3 | 6.7 | 16.8 |
+  | GTX 650 | Blend | 104.1 | 3.0 | 43.4 | 50.8 | 23.5 | 3.4 | 4.7 | 14.5 |
+  | GTX 650 | sRGB | 96.8 | 2.7 | 40.5 | 49.2 | 22.0 | 3.5 | 4.7 | 14.6 |
+  | lavapipe | Triangles | 74.7 | 4.4 | 45.0 | 20.1 | 3.1 | 220.9 | 217.7 | 312.9 |
+  | lavapipe | Blend | 73.4 | 4.3 | 43.6 | 19.8 | 3.2 | 228.8 | 234.7 | 328.6 |
+  | lavapipe | sRGB | 75.7 | 4.7 | 45.3 | 20.0 | 3.1 | 260.5 | 258.9 | 349.4 |
+
+  GTX 650 native GPU times are bimodal between runs (pass 4.0–7.0,
+  all 13.2–21.2), likely clock states; lavapipe pass times agree within
+  3%. Timing on costs wgpu 23–30 µs per submit on GTX 650 and 12–20 µs on
+  lavapipe and 32 Rust allocations: with `PRAGMA_COST_TIMING=off` three
+  runs gave 72.3/73.8/73.4 and 54.5/61.8/56.1 µs and 126 allocations,
+  matching the previous record. Rust heap per round with timing: wgpu 158
+  allocations and a 33171-byte peak, native one and 16384, on both ICDs.
+- Memory. wgpu allocator after each scene: GTX 650 1.59–1.72 MB live in
+  402653184 reserved bytes, lavapipe 1.59–1.62 MB in 67108864. The first
+  scene adds 1064960 bytes including one-time staging, later scenes
+  65792 (GTX 650) and about 16500 (lavapipe). Each native scene holds 81920
+  bytes in its private device. Process memory, Windows working set and
+  commit via PowerShell, one provider per process:
+
+  | ICD | Process | peak WS | peak private | end WS | end private |
+  |---|---|---|---|---|---|
+  | GTX 650 | wgpu | 188.6 MiB | 437.2 MiB | 182.4 MiB | 398.4 MiB |
+  | GTX 650 | native | 59.2 MiB | 53.8 MiB | 53.6 MiB | 47.4 MiB |
+  | lavapipe | wgpu | 65.8 MiB | 113.7 MiB | 46.8 MiB | 13.4 MiB |
+  | lavapipe | native | 63.8 MiB | 71.4 MiB | 48.8 MiB | 16.6 MiB |
+
+  Each process starts at 6.4 MiB working set and 1.3 MiB private. The
+  NVIDIA wgpu commit includes host-visible allocator blocks. Combined
+  runs peaked at 206.8 and 459.5 MiB (GTX 650), 90.3 and 154.2 MiB
+  (lavapipe).
+- Checks: fmt; clippy all targets and features `-D warnings`, also
+  no-default, native and default feature sets; workspace tests; provider
+  matrix (none, native, wgpu, both) and no wgpu in the native tree;
+  `rhi_sim --null`; rustdoc; MSRV 1.88 tests and doctests; audit against
+  the main layers with 51 unsafe occurrences, unchanged; cargo-deny
+  advisories, bans, licenses and sources; host Miri 11 leaf tests.
+  cargo-audit is not installed; cargo-deny covered advisories. Ignored
+  timing tests passed on GTX 650 and lavapipe through wgpu, and on native.
+  The leaf suite passed 15 of 15 per ICD with synchronization validation
+  active and no messages (`check_validation.py`).
+- Null bench gate against b6b8362: three rounds flagged
+  `recording/encode_draws/1000` at 1.22 (7.38 to 9.04 µs). The recording
+  code is unchanged. Five rounds passed every measurement with it at
+  1.09; submit_draws 1.02, frame_draws 1.01, submit_copies 0.94.
+- Gaps: Linux GPU and hosted CI runs, so procfs process memory is
+  untested on hardware. Linux reports no peak private bytes. Driver
+  heaps are per process, not per allocation. No D3D12 timing run. The
+  renderer FrameReport and profiler P3 integration remain consumer work.
+
+### V3 cost review fixes — 2026-12-21
+
+- Range `42ee1e0..HEAD` on `codex/rhi-v3`, decision #48 (amends #47).
+  42ee1e0 hardens the timing ring and pass identity, bc73c54 makes leaf
+  `graphics::Output` `#[non_exhaustive]`, 71e38cc fixes a meter flake
+  and adopts `PassTimingDescriptor::new`, cc40c1e records the decision.
+  42ee1e0 alone does not build the `golden_cost` test: it still used a
+  struct literal for the now non-exhaustive descriptor until 71e38cc.
+- Fixes. The readback is mapped only after the queue accepted the
+  submission. A rejected submission or failed readback resets the
+  backend slot, reports `Missed` and the ring continues. The backend
+  counts the passes it timed from the first caller buffer; a mismatch
+  with the facade's list makes every time `Missed`. Unwritten (0, 0)
+  pairs and intervals beyond half of 2^36 ticks are `Missed`; intervals
+  are taken modulo 2^36, the minimum valid bits wgpu requires for
+  `TIMESTAMP_QUERY`. Resolve and copy go into the last command buffer.
+  Skipped submissions count toward the next slotted report. The disabled
+  path reserves `len` again. `Missed` documents all its causes. Lint
+  exceptions are `expect` with reasons.
+- API: `PassTimingDescriptor` is `#[non_exhaustive]` with `new` and
+  `Default` before any release; semver-checks against origin/main still
+  pass 202 checks, no update required. `pragma_rhi_vk` is an unpublished
+  leaf of the workspace; `Output` is now `#[non_exhaustive]` so later
+  fields stay additive.
+- Tests. Ignored crate tests inject a failed readback with the buffer
+  mapped and with it idle, and a failed execute, then reuse the only slot
+  three times with measured results and re-enable timing. They passed on
+  GTX 650 and lavapipe with the existing wgpu and native timing tests.
+  The cost meter test and the process memory test are one test: the
+  latter released memory inside the meter's window on another thread.
+- Checks: fmt; clippy all targets with all features and each of none,
+  native, wgpu and both; workspace tests and the provider matrix, no wgpu
+  in the native tree; `rhi_sim --null`; rustdoc; MSRV 1.88 tests and
+  doctests; audit against the main layers (51 unsafe occurrences,
+  unchanged); cargo-deny; host Miri 11 leaf tests. The leaf suite was not
+  rerun under validation layers: the leaf change is one attribute with no
+  generated code or Vulkan call change.
+- Null bench gate, three rounds against b6b8362: every measurement ok;
+  `recording/encode_draws/1000` read 1.22 (7.40 to 9.05 µs) inside its
+  1.627 limit. The encode path (`commands.rs`, benches) is unchanged since
+  b6b8362. Alternating runs of the bench binaries built at b6b8362,
+  01495bc and HEAD, four rounds each: b6b8362 9.12–9.22 µs, 01495bc
+  7.45/9.07/13.73/13.84, HEAD 7.40/7.41/7.42/9.17. The same binary moves
+  between modes from process to process, and the base itself sat at the
+  higher mode, so the ratio is layout noise, not a code change.
+- Cost rerun, `tools/golden_cost.py` three matched runs per ICD plus one
+  process per provider, bytes equal and single-provider hashes matching.
+  Middle medians in µs:
+
+  | Adapter | Scene | wgpu submit | validate | record | queue | native queue | wgpu GPU pass | native GPU pass | native GPU all |
+  |---|---|---|---|---|---|---|---|---|---|
+  | GTX 650 | Triangles | 83.0 | 2.6 | 33.5 | 43.1 | 21.7 | 3.3 | 6.7 | 20.7 |
+  | GTX 650 | Blend | 85.6 | 2.7 | 34.1 | 43.2 | 21.9 | 3.4 | 7.0 | 21.1 |
+  | GTX 650 | sRGB | 85.1 | 2.6 | 34.7 | 43.8 | 21.5 | 3.4 | 4.2 | 13.2 |
+  | lavapipe | Triangles | 63.0 | 4.3 | 37.0 | 16.2 | 3.1 | 222.9 | 219.5 | 304.8 |
+  | lavapipe | Blend | 62.6 | 4.3 | 37.2 | 16.4 | 3.1 | 240.5 | 239.9 | 331.7 |
+  | lavapipe | sRGB | 63.7 | 4.4 | 37.2 | 16.8 | 3.1 | 262.5 | 261.3 | 353.4 |
+
+  With `PRAGMA_COST_TIMING=off`, three wgpu runs: GTX 650 70.0–71.2 µs,
+  lavapipe 40.7–48.3 µs, 126 allocations. Timing now costs about 14 µs
+  per submit on GTX 650 (was 23–30) and 18 allocations per round (144,
+  was 158). They are inside wgpu: timestamp writes in each pass, the
+  resolve and copy commands in wgpu-core's command list, and the boxed
+  `map_async` callback with its pending-map entry. The facade keeps no
+  per-submission storage once its slots exist. Memory is unchanged:
+  allocator 1.59–1.72 MB in 402653184 reserved bytes (GTX 650) and
+  1.59–1.62 MB in 67108864 (lavapipe). Process peaks, wgpu and native
+  alone: GTX 650 188.4 and 58.7 MiB working set, 437.0 and 53.7 MiB
+  private; lavapipe 65.7 and 63.2, 112.9 and 71.4.
+- Gaps: as in the closure record. Not rerun: leaf validation, see above.
+
+### V3 submit_copies regression — 2026-12-21
+
+- Report: the V4 bench gate against origin/main (1f0ef4e) flagged
+  `submission/submit_copies/1000` at 1.31 (291 to 383 µs). V3 records
+  compared with b6b8362, which already carried the shift.
+- Bisect: Null submission bench binaries for each of the 16 revisions
+  touching `pragma_rhi` sources between origin/main and 20924c4, three
+  alternating rounds. 1f0ef4e read 274–284 µs; a812ed3 and every later
+  revision 354–370 µs. Applying only the submit.rs and backend/mod.rs
+  part of a812ed3 to 1f0ef4e reproduced it (357–368); the commands.rs and
+  graph.rs part did not (278–284).
+- Cause: a812ed3 stored one color attachment inline in
+  `RenderPassOp::colors`, so `Op` held a 216-byte render pass and every
+  validated copy moved that size. Moving `ops` or `batches` back to `Vec`
+  alone did not help (365–371).
+- First fix 9560d16 put `colors` back in a `Vec`; it was reverted
+  (cc251c6) because it added one heap call per render pass per frame,
+  which #31 removed. Warm Null frames, heap calls per frame: a812ed3 0
+  (clear pass) and 13 (1000 draws); 9560d16 1 and 14.
+- Fix (decision #52, amends #31): `Op::RenderPass` holds an index into
+  the batch's `SmallVec<[RenderPassOp; 1]>`. `Op` shrank from at least
+  216 to 96 bytes and a const assertion keeps it at or under 128. Warm
+  frames are back to 0 and 13 heap calls, now asserted in the cost meter
+  test. Gate against b6b8362, three rounds: submit_copies 0.740 (384.0 to
+  284.2 µs), every other measurement ok, submit_draws 1.001 and
+  frame_draws 1.016.
+- Checks: fmt; clippy all targets with all features and with none,
+  native and wgpu; workspace tests. A worktree under target/ carried the
+  commits; the main checkout's branch was not switched.
+
+### V3 hosted CI fixes — 2026-12-22
+
+- Range `603ded6..f8ffcad` on `codex/rhi-v3`, answering CI run
+  50830696033. No public API change.
+- Missing driver (c402c09): vkCreateInstance returns
+  ERROR_INCOMPATIBLE_DRIVER when the loader has no driver. It is now
+  `Unavailable`; other codes stay driver errors. Reproduced on Windows with
+  VK_DRIVER_FILES and VK_ICD_FILENAMES naming a manifest whose library does
+  not exist. With a missing or empty manifest the local 1.2.170 loader
+  returns ERROR_INITIALIZATION_FAILED instead. That stays an
+  initialization error, since real driver failures use the same code.
+- MSRV (e7b4c92): 1.88 calls a constant used only in a const assertion
+  dead. Earlier 1.88 checks ran without `-D warnings`.
+- Linux lint (a42008a): unchecked multiplication in the procfs branch.
+  Cross-linting the workspace from Windows needs stub `cc` and `ar`
+  programs, because criterion's `alloca` build script compiles C.
+- Copy recording (f8ffcad, decision #56): the hosted Linux gate read
+  `encode_copies/1000` at 2.38 and 2.66 against 1f0ef4e. `Command` layout,
+  allocation calls, the bench body and the out-of-line method are the
+  same; only the loop inlined into the bench differed. V3 built every
+  command on the stack and copied it. The two loop bodies run in isolation
+  on Windows took 5.23 and 9.60 µs. The fixed loop matches 1f0ef4e. The
+  V3 change that tipped the optimizer was not isolated.
+  Windows gate against 1f0ef4e, three rounds: `encode_copies` 0.712
+  (15.84 to 11.28 µs), `submit_copies` 0.982, every measurement ok.
+- Checks with the CI flags: fmt; clippy for Windows and
+  x86_64-unknown-linux-gnu; workspace tests and the provider matrix without
+  a driver; both MSRV commands; docs; `rhi_sim --null`; unsafe audit
+  against 1f0ef4e; leaf Miri for the Linux target.
+- Gaps: no Linux binary ran here. The hosted job must still confirm the
+  gate ratio and run its native lavapipe, Slang, SPIR-V and golden steps
+  for the first time. The leaf was not rerun on GPU hardware.
+- Follow-up: CI run 50902454634 confirmed the Linux gate and ran the native
+  lavapipe step. Every test and image comparison passed; only
+  `check_validation.py` failed, on the layer's own warning that
+  VK_LAYER_ENABLES is deprecated and cannot be mixed with the settings
+  file. The variable is gone and `validate_sync` in the settings file
+  enables the check. The script is unchanged and still demands evidence of
+  active synchronization validation. The wgpu headless and golden steps
+  after it have yet to run.
+
+## V4 — Presentation, device loss and driver cache
+
+- [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
+      minimized windows, resize, timeout, discard, outdated and lost surfaces.
+      Verify safe semaphore reuse and old swapchain retirement.
+- [ ] Lose a device during compilation, pending uploads, readbacks and an
+      acquired frame. Reject old handles and late results after recreation.
+      Verify resource rebuild and surface takeover.
+- [ ] Review provenance and synchronization of persistent driver data.
+      Demonstrate safe reuse, rejection and independent reset. An in-memory
+      fallback alone leaves persistence unverified.
+
+## V5 — Consumer integration
+
+- [ ] Run compute and rendering on shared buffers without host readback.
+      Test compute-only startup without the renderer. Compare CPU and GPU
+      end-to-end costs at several workload sizes, including transfers and
+      frame impact. Record the crossover or retain CPU execution.
+- [ ] Exercise a Physis-style tick N to N+1 coupling harness with replayed
+      readiness, late results, CPU fallback and retry. Verify Strict state
+      is unaffected by GPU timing across worker counts. Record actual solver
+      acceptance in Physis M9 when available.
+
+- [ ] Port renderer `ShaderLibrary` imports, `ShaderDef` switches, source
+      locations and embedded mip shaders. Test cycles, missing imports and
+      variant selection. Keep view-wide values in uniforms.
+- [ ] Integrate loading progress, cancellation and deterministic installation
+      through public APIs. Verify one resolved RHI version across consumers.
+      Replace mixed backend requests. Run `views_pick`, `ui_path` and engine
+      `clear`. On Windows verify a useful failure without compatible Vulkan.
+- [ ] Run the following matrix offline on Windows and Linux without an SDK.
+      Record compiler calls, cold and warm duration, validation and pipeline
+      creation time, peak memory and disk usage.
+
+| Scenario | Expected observation |
+|---|---|
+| Empty cache then unchanged restart | Each required variant compiles once, then zero compiler launches |
+| Shared import, defines or quality change | Only affected missing variants compile |
+| Compiler or target changes | No stale reuse |
+| Driver changes with identical shader inputs | Driver cache resets, valid SPIR-V survives |
+| Truncated entry, interrupted write or concurrent launches | Independent recovery, no partial artifact accepted |
+| Read-only cache | Valid results usable in memory |
+| Missing compiler on a miss, timeout or bad output | Bounded failure with diagnostics, retry succeeds after repair |
+| Steady gameplay | No compiler launches or blocking compilation |
+
+## V6 — Vulkan-only release
+
+- [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
+      guide for Windows and Linux. Remove DX12 API names, preserve remaining
+      flag values and reserve the former bit. Reject DX12-only settings with
+      guidance and migrate mixed Vulkan/DX12 settings to Vulkan.
+- [ ] Establish Windows native Vulkan golden and presentation CI before
+      removing WARP. Keep Linux lavapipe. Archive comparison evidence and
+      retire wgpu, migration-only fixtures and unused dependencies.
+- [ ] Check consumer graphs, documentation, examples and CI for residual
+      wgpu and DX12 assumptions. Review intentional semver breaks. Verify
+      package order, clean consumer builds and release artifacts. Record
+      publication and tag evidence separately.
+
+## Scope
+
+RHI owns backend-neutral validation, native execution and reusable shader
+tooling. Components own kernels, variants and fallback policy.
+The renderer owns materials, scenes and high-level render
+graphs. The engine owns startup, window events, input and the game loop.
+Asset loading, ECS integration and editor implementation stay outside RHI.
+There is no native DX12 milestone.
+
+---
+
+## Release history
+
 The principle, as in pragma.core and pragma.component-ecs: **a vertical slice before breadth**.
 A small headless example should run through device → resources → pipeline → commands recorded on
 the frame graph → readback as early as possible, and every later milestone is verified on it.
@@ -116,11 +953,92 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       `documentation`; `cargo package -p pragma_rhi` verified
 - [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
 
----
+### 1.2.0 publication (2026-12-20)
 
-## Out of scope
+- Published [pragma_rhi 1.2.0](https://crates.io/crates/pragma_rhi/1.2.0)
+  from `ef35181` with owner approval after a locked dry run. The release
+  supports BC1–7 and ASTC 4×4 LDR through explicit device feature requests.
+- Downloaded the package through Cargo. Its SHA-256 matched the registry index,
+  `d1c51c668f7082c3419f03ce102a778902160fe4f9ae21df544780100b597542`.
+  All 22 Rust files under `src` matched the reviewed checkout. No Git tag
+  or push accompanied publication.
 
-Windowing and input, the renderer itself (materials, meshes, scenes, lighting, a high-level
-render graph), asset loading and texture/mesh formats, shader authoring beyond WGSL / SPIR-V
-input, ECS integration, editor, the game loop (DECISIONS #1). Own native backends on `ash` /
-`windows` are out of scope before 1.0 (DECISIONS #8). These belong to engines built on top.
+### Renderer M2 upstream review — local 1.2.0 candidate (2026-12-20)
+
+- Range `a8954d3..91372e2` on `codex/rhi-renderer-m2`. Decision #33 adds
+  `DeviceFeatures`, adapter queries and opt-in requests, enabled feature queries,
+  `UnsupportedFeatures`, BC1–7 and ASTC 4×4 LDR. Existing device descriptors and
+  requests keep their behavior. No dependencies or unsafe code added.
+- Creation checks feature flags, dimensions and usage. Copies and null storage
+  account for physical blocks at each mip. The device test exercises BC1, BC7
+  sRGB and ASTC 4×4 UNORM on null and whichever local adapters expose them,
+  including two layers and sub-block mips. Hardware coverage is conditional.
+- Windows fmt, strict Clippy, workspace all-feature tests and docs, null rhi_sim,
+  Rust 1.88 all targets and doctests, workspace audit (warnings), deny and
+  semver-checks against a8954d3 passed (202 checks). Local WARP matched 6/7.
+  Both a8954d3 and 91372e2 returned `3bd4194f04d5e1fe` for textured vs CI
+  `c444e5d6d946a6f1`. No baseline edits.
+- Linux, lavapipe, fuzz and the PR benchmark gate remain unverified. Review
+  the ASTC block subset and physical copy convention before release. No tag,
+  push or publication. Renderer adoption needs an owner-approved release.
+
+### 1.1.0 publication (2026-12-19)
+
+- Published [pragma_rhi 1.1.0](https://crates.io/crates/pragma_rhi/1.1.0)
+  from `fe5510f` with owner approval after a locked dry run.
+- Downloaded the package through Cargo and verified its SHA-256 against the
+  registry index, `8b7107f61f1bed9b72cfc78c81e9757ec2779f0f4e7b1bc6498d93065c40504a`.
+  Compared all 48 files with the candidate below. Only the commit identifier
+  in `.cargo_vcs_info.json` changed. No Git tag or push accompanied publication.
+
+### Local 1.1.0 release candidate (2026-12-19)
+
+- Branch `codex/rhi-renderer-m1`, range `e88c387..63fd409`. Decision #32.
+  Version and workspace pin updated, including both lockfiles. The first
+  package check exposed yanked serde, serde_core and serde_derive 1.0.229.
+  Both lockfiles now resolve 1.0.230. No additional public API changes.
+- `cargo package --locked -p pragma_rhi` verified 48 packaged files from
+  `63fd409`. SHA-256 of the local archive:
+  `068dbe72488f6d25557d6601064de0db2acead7e7df483139d7b8c46ea891463`.
+- Windows checks passed fmt, workspace Clippy, 108 tests and 156 doctests,
+  rustdoc, Rust 1.88 all targets and doctests, deny and audit. Null rhi_sim
+  matched on 1 and 8 workers. Semver against tag v1.0.0 passed all 202
+  applicable checks, with 58 skipped. No new GPU or Linux baseline run.
+- Renderer launcher `dead725` selected local 1.1.0 and ran fixed_shape_clear
+  against both checkout and unpacked package. One passed, zero ignored per
+  run. Zero process allocations or reallocations on 1 and 4 workers over
+  16 warm null clears. No renderer minimum change. Publication and tagging
+  remain with the owner.
+
+### Post-1.0 review — reusable recording for renderer M1 (2026-12-19)
+
+- Branch `codex/rhi-renderer-m1`, range `1f0ef4e..a812ed3`. Additive API in
+  decision #31. No release, tag, or change to the published version.
+- `CommandGraph::record_into` drains previous buffers into topologically
+  ordered task slots. A task clears old commands, resets the error flag,
+  refreshes a changed label and reuses the first render pass storage.
+  Failed recordings leave the output empty. `Device::submit_ref` accepts a
+  borrowed slice and shares the original submission validation and upload
+  recovery logic. No GPU handle is kept alive by recording storage.
+- The validation path keeps one attachment, operation and batch inline.
+  The null backend retains one row of clear texels. Larger workloads can
+  still allocate. The recording benchmark includes the reusable eight-task
+  variant. No throughput claim.
+- Tests exercise repeated submissions, changing task labels, empty output on
+  failure and recovery. Renderer `4d3ebef` with this checkout measured zero
+  allocations and reallocations over 16 warm null clears with either 1 or 4
+  workers, counting all threads. The published 1.0.0 path allocated 208 times
+  over the same 16 frames. Reproduce in the renderer with
+  `python tools/check_m1_alloc.py ../pragma.component-rhi`.
+- Windows checks passed fmt, Clippy on all targets and features, tests,
+  rustdoc, Rust 1.88 all targets and doctests, deny, workspace audit and
+  semver-checks against 1f0ef4e (229 checks passed). Null rhi_sim matched
+  on 1 and 8 workers. The new benchmark ran in test mode. No timed bench
+  gate, Linux, lavapipe or fuzz runs locally.
+- WARP rhi_golden exited with a mismatch for textured only. Local hash
+  3bd4194f04d5e1fe versus CI c444e5d6d946a6f1. An archived build of
+  1f0ef4e produced exactly the same seven scene hashes as a812ed3 on
+  this host. Kept the CI baseline unchanged (#26).
+- Open: choose the minor release for this API, then let the renderer raise
+  its minimum version. Broader allocation guarantees need independent
+  measurements of upload, draw, compute and driver paths.

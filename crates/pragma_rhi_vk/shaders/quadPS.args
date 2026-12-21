@@ -1,0 +1,1 @@
+quad.slang -entry quadPS -target spirv -profile spirv_1_5 -o quadPS.spv -reflection-json quadPS.json -depfile deps

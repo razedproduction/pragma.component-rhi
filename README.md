@@ -29,7 +29,18 @@ scheduler, and conflicting access between components is caught when the graph is
 
 ## Status
 
-**1.0.0 — stable** ([crates.io](https://crates.io/crates/pragma_rhi),
+**[1.2.0 on crates.io](https://crates.io/crates/pragma_rhi/1.2.0)**
+
+Query `Adapter::features` and opt in to BC1–7 or ASTC 4×4 LDR textures with
+`Adapter::request_device_with_features`. The default request still enables
+no optional features.
+
+**[1.1.0 on crates.io](https://crates.io/crates/pragma_rhi/1.1.0)**
+
+The new `CommandGraph::record_into` and
+`Device::submit_ref` APIs let callers reuse command buffers across frames.
+
+**1.0.0 — first stable release** ([crates.io](https://crates.io/crates/pragma_rhi),
 [docs.rs](https://docs.rs/pragma_rhi)). Adapters of Vulkan, D3D12 and the null backend; devices;
 buffers, textures, views and samplers; shader modules validated by naga on every backend; bind
 groups, pipeline layouts, render and compute pipelines with a pipeline cache and compilation on
@@ -45,6 +56,36 @@ device-loss recovery tests, benchmarks with a bench gate and semver checks. M6: 
 (`#[non_exhaustive]` where the API will grow), rustdoc examples on every public type and an
 "Integrating into an engine" section in the crate docs. See the [roadmap](docs/roadmap.md) and
 the [architecture](docs/architecture.md).
+
+## Provider selection during migration
+
+`pragma_rhi` defaults to the `wgpu` feature. Disable defaults for Null alone.
+The optional `native` feature enables headless Vulkan 1.2 buffer transfers.
+Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
+`try_adapters()` and request a device. Native requires timeline semaphores.
+It also supports the checked Slang integer tile and a bounded headless
+[scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile).
+General texture, shader, graphics and presentation APIs remain unavailable.
+Stage the verified Slang distribution with `python tools/package_slang.py`
+before running the standalone scan oracle on a Vulkan host with
+`cargo test -p pragma_rhi --no-default-features --features native --test scan -- --include-ignored --nocapture`.
+Call `Device::prepare_scan` during loading for each selected variant. Cache
+hits and Null need no compiler. The hardware test exercises cold compilation,
+a restart without the compiler and recovery from a damaged cache entry.
+
+Run the public transfer test on a Vulkan host with
+`cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.
+Repeat with `--features wgpu` for the reference run.
+
+To test non-coherent memory specifically, run
+`cargo test -p pragma_rhi_vk --lib non_coherent_hardware -- --ignored --nocapture`.
+Set `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` for that process to require at least
+one successful hardware round trip. Without the variable the probe prints
+`SKIP` for incompatible adapters and can exit successfully without coverage.
+Only `VERIFIED` after two allocation reports with `HOST_COHERENT=false` counts.
+The reports include adapter, driver, actual type index, heap, flags and atom
+size. This test-only selection never changes application allocation policy.
+With both features, `Instance::new` keeps using wgpu for hardware.
 
 ## Building
 
@@ -62,7 +103,7 @@ The same rules as pragma.core, checked in CI on every PR:
 - **Pure Rust.** No C/C++ compiled into the dependency tree (`cargo deny`, `tools/audit_workspace.py`).
 - **No panics in the library.** `unwrap`/`expect`/`panic!`/unchecked indexing are denied by lints;
   failures, device loss included, are typed `#[non_exhaustive]` errors.
-- **No `unsafe`.** The FFI of the GPU APIs stays inside wgpu ([DECISIONS #6, #8](DECISIONS.md)).
+- **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35–36, #40 and #43](DECISIONS.md)).
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
 - **Verified.** Golden images on WARP and lavapipe, fuzzing and property tests against naive
   oracles, device-loss recovery tests, a bench gate and `cargo semver-checks` on every PR.

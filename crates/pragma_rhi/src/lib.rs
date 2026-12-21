@@ -282,6 +282,7 @@ mod resource;
 mod shader;
 mod submit;
 mod surface;
+mod timing;
 mod upload;
 
 pub use binding::{
@@ -305,7 +306,8 @@ pub use handle::{
     ResourceKind, Sampler, ShaderModule, Texture, TextureView,
 };
 pub use instance::{
-    Adapter, AdapterInfo, Backend, Backends, DeviceType, Instance, InstanceDescriptor, NullConfig,
+    Adapter, AdapterInfo, Backend, Backends, DeviceFeatures, DeviceType, Instance,
+    InstanceDescriptor, NullConfig, Provider, ProviderError,
 };
 pub use limits::Limits;
 pub use pending::{PendingComputePipeline, PendingRenderPipeline};
@@ -331,6 +333,10 @@ pub use surface::{
     CompositeAlphaMode, PresentMode, Surface, SurfaceCapabilities, SurfaceConfiguration,
     SurfaceError, SurfaceFrame,
 };
+pub use timing::{
+    MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryReport, PassKind, PassTime, PassTimes, PassTiming,
+    PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
+};
 pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, UploadTarget};
 
 /// The `pragma_core` this crate is built with: its [`ThreadPool`](pragma_core::jobs::ThreadPool), frame graph `Resources` and
@@ -345,3 +351,8 @@ pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, Uplo
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub use pragma_core;
+
+#[cfg(feature = "native")]
+pub mod scan;
+#[cfg(feature = "native")]
+pub mod slang;

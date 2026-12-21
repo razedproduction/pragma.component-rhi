@@ -1,0 +1,1 @@
+integer.slang -entry main -target spirv -profile spirv_1_5 -o integer.spv -reflection-json integer.json -depfile deps

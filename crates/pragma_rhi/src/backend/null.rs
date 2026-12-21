@@ -26,6 +26,7 @@ pub(crate) struct NullDevice {
     next_id: NullId,
     /// The bytes of every resource written so far, by id.
     memory: HashMap<NullId, Vec<u8>>,
+    clear_row: Vec<u8>,
     /// How many submissions the null "GPU" keeps in flight when polled without waiting.
     latency: u32,
     submitted: u64,
@@ -51,6 +52,7 @@ impl NullDevice {
             lost: false,
             next_id: 0,
             memory: HashMap::new(),
+            clear_row: Vec::new(),
             latency,
             submitted: 0,
             completed: 0,
@@ -155,14 +157,14 @@ impl NullDevice {
         }
         for batch in batches {
             for op in &batch.ops {
-                self.run(op)?;
+                self.run(batch, op)?;
             }
         }
         self.submitted = index;
         Ok(())
     }
 
-    fn run(&mut self, op: &Op<'_>) -> Result<(), RhiError> {
+    fn run(&mut self, batch: &Batch<'_>, op: &Op<'_>) -> Result<(), RhiError> {
         match op {
             Op::CopyBufferToBuffer {
                 src,
@@ -184,7 +186,7 @@ impl NullDevice {
             Op::CopyBufferToTexture { src, dst, size } => self.buffer_to_texture(src, dst, *size),
             Op::CopyTextureToBuffer { src, dst, size } => self.texture_to_buffer(src, dst, *size),
             Op::CopyTextureToTexture { src, dst, size } => self.texture_to_texture(src, dst, *size),
-            Op::RenderPass(pass) => self.render_pass(pass),
+            Op::RenderPass(index) => self.render_pass(batch.pass(*index)?),
             // Shaders do not run on the null backend.
             Op::ComputePass(_) => Ok(()),
         }
@@ -197,14 +199,15 @@ impl NullDevice {
         size: Extent3d,
         mut row: impl FnMut(u64, u64, u64) -> Result<(), RhiError>,
     ) -> Result<(), RhiError> {
+        let side = texture.info.format.block_side();
         let layout = Layout::new(texture.info);
-        let row_bytes = u64::from(size.width).saturating_mul(layout.block());
-        let x = u64::from(texture.origin.x).saturating_mul(layout.block());
+        let row_bytes = u64::from(size.width.div_ceil(side)).saturating_mul(layout.block());
+        let x = u64::from(texture.origin.x.div_ceil(side)).saturating_mul(layout.block());
         for z in 0..size.depth_or_array_layers {
             let image = u64::from(z)
                 .saturating_mul(buffer.rows_per_image)
                 .saturating_mul(buffer.bytes_per_row);
-            for y in 0..size.height {
+            for y in 0..size.height.div_ceil(side) {
                 let at = buffer
                     .layout
                     .offset
@@ -213,7 +216,7 @@ impl NullDevice {
                 let texel = layout
                     .row(
                         texture.mip,
-                        texture.origin.y.saturating_add(y),
+                        texture.origin.y.div_ceil(side).saturating_add(y),
                         texture.origin.z.saturating_add(z),
                     )
                     .saturating_add(x);
@@ -258,19 +261,22 @@ impl NullDevice {
     ) -> Result<(), RhiError> {
         let (from, to) = (null_of(src.obj)?, null_of(dst.obj)?);
         let (src_layout, dst_layout) = (Layout::new(src.info), Layout::new(dst.info));
+        let side = src.info.format.block_side();
         let total = dst_layout.total();
-        let row_bytes = u64::from(size.width).saturating_mul(src_layout.block());
+        let row_bytes = u64::from(size.width.div_ceil(side)).saturating_mul(src_layout.block());
         let at = |region: &TexRegion<'_>, layout: &Layout<'_>, y: u32, z: u32| {
             layout
                 .row(
                     region.mip,
-                    region.origin.y.saturating_add(y),
+                    region.origin.y.div_ceil(side).saturating_add(y),
                     region.origin.z.saturating_add(z),
                 )
-                .saturating_add(u64::from(region.origin.x).saturating_mul(layout.block()))
+                .saturating_add(
+                    u64::from(region.origin.x.div_ceil(side)).saturating_mul(layout.block()),
+                )
         };
         for z in 0..size.depth_or_array_layers {
-            for y in 0..size.height {
+            for y in 0..size.height.div_ceil(side) {
                 let data = self.load(from, at(src, &src_layout, y, z), row_bytes)?;
                 self.store(to, total, at(dst, &dst_layout, y, z), &data)?;
             }
@@ -288,7 +294,8 @@ impl NullDevice {
             .ok()
             .and_then(|width| width.checked_mul(texel.len()))
             .ok_or(oom(u64::MAX))?;
-        let mut row = Vec::new();
+        let mut row = std::mem::take(&mut self.clear_row);
+        row.clear();
         row.try_reserve_exact(row_len)
             .map_err(|_| oom(row_len as u64))?;
         for _ in 0..size.width {
@@ -297,6 +304,7 @@ impl NullDevice {
         for y in 0..size.height {
             self.store(id, total, layout.row(target.mip, y, target.layer), &row)?;
         }
+        self.clear_row = row;
         Ok(())
     }
 

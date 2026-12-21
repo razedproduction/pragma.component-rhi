@@ -12,7 +12,9 @@ use core::fmt;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use crate::backend::{DeviceBackend, NullId, Obj, gpu_surface_capabilities};
+#[cfg(feature = "wgpu")]
+use crate::backend::gpu_surface_capabilities;
+use crate::backend::{DeviceBackend, NullId, Obj};
 use crate::device::TextureEntry;
 use crate::frame::{Garbage, MAX_FRAMES_IN_FLIGHT};
 use crate::instance::AdapterInner;
@@ -279,12 +281,14 @@ pub(crate) struct NullSurface {
 }
 
 pub(crate) enum SurfaceBackend {
+    #[cfg(feature = "wgpu")]
     Wgpu(wgpu::Surface<'static>),
     Null(NullSurface),
 }
 
 /// The backend part of an acquired frame.
 pub(crate) enum Acquired {
+    #[cfg(feature = "wgpu")]
     Wgpu(wgpu::SurfaceTexture),
     Null(NullId),
 }
@@ -354,6 +358,7 @@ pub struct Surface {
 impl fmt::Debug for Surface {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let backend = match &self.inner {
+            #[cfg(feature = "wgpu")]
             SurfaceBackend::Wgpu(_) => "wgpu",
             SurfaceBackend::Null(_) => "null",
         };
@@ -403,6 +408,7 @@ impl Surface {
     fn null_mut(&mut self) -> Result<&mut NullSurface, RhiError> {
         match &mut self.inner {
             SurfaceBackend::Null(surface) => Ok(surface),
+            #[cfg(feature = "wgpu")]
             SurfaceBackend::Wgpu(_) => Err(SurfaceError::Unsupported.into()),
         }
     }
@@ -437,6 +443,7 @@ impl Surface {
     pub fn null_presented(&self) -> Option<&[u8]> {
         match &self.inner {
             SurfaceBackend::Null(surface) => surface.presented.as_deref(),
+            #[cfg(feature = "wgpu")]
             SurfaceBackend::Wgpu(_) => None,
         }
     }
@@ -554,11 +561,19 @@ impl Instance {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
-        let instance = self.wgpu.as_ref().ok_or(SurfaceError::Unsupported)?;
-        let surface = instance
-            .create_surface(window)
-            .map_err(|err| RhiError::backend(err.to_string()))?;
-        Ok(Surface::new(SurfaceBackend::Wgpu(surface)))
+        #[cfg(feature = "wgpu")]
+        {
+            let instance = self.wgpu.as_ref().ok_or(SurfaceError::Unsupported)?;
+            let surface = instance
+                .create_surface(window)
+                .map_err(|err| RhiError::backend(err.to_string()))?;
+            Ok(Surface::new(SurfaceBackend::Wgpu(surface)))
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = window;
+            Err(SurfaceError::Unsupported.into())
+        }
     }
 
     /// Creates a surface of the null backend, with a "window" of `width` × `height` pixels:
@@ -596,10 +611,12 @@ impl Adapter {
     #[must_use]
     pub fn surface_capabilities(&self, surface: &Surface) -> SurfaceCapabilities {
         match (&self.inner, &surface.inner) {
+            #[cfg(feature = "wgpu")]
             (AdapterInner::Wgpu(adapter), SurfaceBackend::Wgpu(surface)) => {
                 gpu_surface_capabilities(surface, adapter)
             }
             (AdapterInner::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         }
     }
@@ -610,10 +627,12 @@ impl Device {
     #[must_use]
     pub fn surface_capabilities(&self, surface: &Surface) -> SurfaceCapabilities {
         match (&self.backend, &surface.inner) {
+            #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(surface)) => {
                 device.surface_capabilities(surface)
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         }
     }
@@ -645,10 +664,12 @@ impl Device {
         }
         let config = validate(config, &caps, self.limits.max_texture_dimension_2d)?;
         match (&self.backend, &mut surface.inner) {
+            #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
                 device.configure_surface(inner, &config)?;
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(inner)) => inner.lost = false,
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => return Err(SurfaceError::Unsupported.into()),
         }
         surface.configured = Some(Configured {
@@ -697,6 +718,7 @@ impl Device {
         self.textures.reserve()?;
         self.views.reserve()?;
         let (obj, acquired, suboptimal) = match (&mut self.backend, &mut surface.inner) {
+            #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
                 let (texture, suboptimal) = device.acquire(inner)?;
                 (
@@ -716,6 +738,7 @@ impl Device {
                 let id = device.allocate(bytes)?;
                 (Obj::Null(id), Acquired::Null(id), false)
             }
+            #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => return Err(SurfaceError::Unsupported.into()),
         };
         let texture = self.textures.insert(TextureEntry {
@@ -813,6 +836,7 @@ impl Device {
         };
         let entry = self.textures.remove(frame.texture)?;
         if present {
+            #[cfg_attr(not(feature = "wgpu"), allow(irrefutable_let_patterns))]
             if let (Acquired::Null(id), DeviceBackend::Null(device), SurfaceBackend::Null(inner)) =
                 (&frame.acquired, &self.backend, &mut surface.inner)
             {
@@ -821,6 +845,7 @@ impl Device {
             surface.presents = surface.presents.saturating_add(1);
         }
         match frame.acquired {
+            #[cfg(feature = "wgpu")]
             Acquired::Wgpu(texture) => {
                 if present && let DeviceBackend::Wgpu(device) = &self.backend {
                     device.present(texture)?;
@@ -839,7 +864,10 @@ impl Device {
         bytes: u64,
         acquired: Acquired,
     ) {
+        #[cfg(feature = "wgpu")]
         drop(acquired);
+        #[cfg(not(feature = "wgpu"))]
+        let _ = acquired;
         self.backend.release_surface_texture(obj, bytes);
     }
 }
