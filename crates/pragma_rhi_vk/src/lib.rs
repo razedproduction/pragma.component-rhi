@@ -77,7 +77,7 @@ pub enum Error {
     UnsupportedTile,
     /// Driver cache persistence failed. The in-memory cache is unaffected.
     #[error("driver cache persistence failed: {0}")]
-    Cache(String),
+    Cache(CacheError),
     /// A presentation call failed; the device is intact.
     #[error("surface: {0}")]
     Surface(SurfaceFault),

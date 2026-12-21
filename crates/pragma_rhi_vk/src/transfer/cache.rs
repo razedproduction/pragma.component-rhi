@@ -70,12 +70,15 @@ pub enum Reject {
 }
 
 /// A persistence failure. The in-memory driver cache keeps working.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CacheError {
-    /// File system failure.
+    /// File system failure of this kind.
     #[error("driver cache I/O failed: {0}")]
-    Io(String),
+    Io(io::ErrorKind),
+    /// The cache location is a symbolic link, reparse point or not a directory.
+    #[error("driver cache location is not a plain directory")]
+    NotDirectory,
     /// The data does not belong to this adapter or exceeds the limit.
     #[error("driver cache data refused: {0}")]
     Refused(Reject),
@@ -93,6 +96,17 @@ pub enum CacheLoad {
     Loaded(usize),
     /// An entry failed validation, was deleted and the cache starts empty.
     Rejected(Reject),
+    /// The entry could not be read (another process may hold it). It is left in place and
+    /// the cache starts empty.
+    Unreadable(io::ErrorKind),
+}
+
+/// Outcome of reading one entry.
+enum Loaded {
+    Missing,
+    Entry(Vec<u8>),
+    Rejected(Reject),
+    Transient(io::ErrorKind),
 }
 
 /// Limits for [`DriverCache`].
@@ -193,6 +207,17 @@ fn check_header(payload: &[u8], id: &Identity) -> Result<(), Reject> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn reparse_point(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+const fn reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
 pub(crate) fn encode(id: &Identity, payload: &[u8], max: usize) -> Result<Vec<u8>, Reject> {
     if payload.len() > max {
         return Err(Reject::TooLarge);
@@ -278,8 +303,17 @@ impl std::fmt::Debug for DriverCache {
 
 impl DriverCache {
     /// Create the directory if needed. A failure means persistence is unavailable.
+    ///
+    /// The location must be a real directory: a symbolic link, junction or other reparse
+    /// point is refused with [`CacheError::NotDirectory`]. Restricting the directory to the
+    /// current user (owner-only permissions or ACL) is the caller's responsibility; see the
+    /// module notes on provenance.
     pub fn open(config: DriverCacheConfig) -> Result<Self, CacheError> {
-        fs::create_dir_all(&config.dir).map_err(|e| CacheError::Io(e.to_string()))?;
+        fs::create_dir_all(&config.dir).map_err(|e| CacheError::Io(e.kind()))?;
+        let meta = fs::symlink_metadata(&config.dir).map_err(|e| CacheError::Io(e.kind()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || reparse_point(&meta) {
+            return Err(CacheError::NotDirectory);
+        }
         Ok(Self(Arc::new(Inner {
             config,
             issues: Mutex::new(Vec::new()),
@@ -293,6 +327,10 @@ impl DriverCache {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn max_entry(&self) -> usize {
+        self.0.config.max_entry_bytes
     }
 
     fn issue(&self, text: String) {
@@ -310,12 +348,18 @@ impl DriverCache {
     pub(crate) fn load(&self, id: &Identity) -> (Option<Vec<u8>>, CacheLoad) {
         let path = self.path(id);
         match self.read(&path, id) {
-            Ok(None) => (None, CacheLoad::Missing),
-            Ok(Some(payload)) => {
+            Loaded::Missing => (None, CacheLoad::Missing),
+            Loaded::Entry(payload) => {
                 let n = payload.len();
                 (Some(payload), CacheLoad::Loaded(n))
             }
-            Err(reject) => {
+            // A transient failure (sharing violation, interrupted read) says nothing about
+            // the entry: another process may be using a valid one, so never delete it.
+            Loaded::Transient(kind) => {
+                self.issue(format!("could not read {}: {kind}", path.display()));
+                (None, CacheLoad::Unreadable(kind))
+            }
+            Loaded::Rejected(reject) => {
                 self.issue(format!("rejected {}: {reject}", path.display()));
                 let removed = match fs::symlink_metadata(&path) {
                     Ok(m) if m.is_dir() => fs::remove_dir(&path),
@@ -329,25 +373,44 @@ impl DriverCache {
         }
     }
 
-    fn read(&self, path: &Path, id: &Identity) -> Result<Option<Vec<u8>>, Reject> {
+    /// Opens the file once and validates the opened handle, so a swap between a check and
+    /// the read cannot change what is validated.
+    fn read(&self, path: &Path, id: &Identity) -> Loaded {
         let max = self.0.config.max_entry_bytes;
-        let meta = match fs::symlink_metadata(path) {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() || reparse_point(&m) => {
+                return Loaded::Rejected(Reject::NotRegular);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+            Err(e) => return Loaded::Transient(e.kind()),
+        }
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+            Err(e) => return Loaded::Transient(e.kind()),
+        };
+        let meta = match file.metadata() {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Reject::NotRegular),
+            Err(e) => return Loaded::Transient(e.kind()),
         };
         if !meta.is_file() {
-            return Err(Reject::NotRegular);
+            return Loaded::Rejected(Reject::NotRegular);
         }
         let limit = (max as u64).saturating_add(ENVELOPE as u64);
         if meta.len() > limit {
-            return Err(Reject::TooLarge);
+            return Loaded::Rejected(Reject::TooLarge);
         }
         let mut bytes = Vec::new();
-        fs::File::open(path)
-            .and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes))
-            .map_err(|_| Reject::NotRegular)?;
-        decode(&bytes, id, max).map(|p| Some(p.to_vec()))
+        if let Err(e) = file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+            return Loaded::Transient(e.kind());
+        }
+        if let Err(reject) = decode(&bytes, id, max) {
+            return Loaded::Rejected(reject);
+        }
+        // Validated: drop the envelope in place instead of copying the payload.
+        bytes.drain(..ENVELOPE);
+        Loaded::Entry(bytes)
     }
 
     /// Publish complete driver output for this identity by atomic replacement, then evict.
@@ -382,7 +445,7 @@ impl DriverCache {
         })();
         if let Err(e) = published {
             let _ = fs::remove_file(&tmp);
-            return Err(CacheError::Io(e.to_string()));
+            return Err(CacheError::Io(e.kind()));
         }
         self.evict(&name);
         Ok(())
@@ -393,16 +456,18 @@ impl DriverCache {
             return;
         };
         let now = SystemTime::now();
+        let tmp_prefix = format!(".{PREFIX}");
         let mut entries = Vec::new();
         let mut total = 0u64;
         for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+            let os_name = e.file_name();
+            let name = os_name.to_string_lossy();
             let Ok(meta) = e.metadata() else { continue };
             if !meta.is_file() {
                 continue;
             }
             let age = meta.modified().ok();
-            if name.starts_with(&format!(".{PREFIX}")) && name.ends_with(".tmp") {
+            if name.starts_with(tmp_prefix.as_str()) && name.ends_with(".tmp") {
                 // An interrupted write of some launch; leave recent ones to their writer.
                 if age.is_some_and(|t| now.duration_since(t).unwrap_or_default() > STALE_TMP) {
                     let _ = fs::remove_file(e.path());
@@ -411,7 +476,11 @@ impl DriverCache {
             }
             if name.starts_with(PREFIX) && name.ends_with(".bin") {
                 total = total.saturating_add(meta.len());
-                entries.push((age.unwrap_or(SystemTime::UNIX_EPOCH), name, meta.len()));
+                entries.push((
+                    age.unwrap_or(SystemTime::UNIX_EPOCH),
+                    name.into_owned(),
+                    meta.len(),
+                ));
             }
         }
         entries.sort();
@@ -429,7 +498,7 @@ impl DriverCache {
     pub fn clear(&self) -> Result<usize, CacheError> {
         let mut n = 0;
         for e in fs::read_dir(&self.0.config.dir)
-            .map_err(|e| CacheError::Io(e.to_string()))?
+            .map_err(|e| CacheError::Io(e.kind()))?
             .flatten()
         {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -506,7 +575,7 @@ pub(crate) fn create(
     // SAFETY: live device, descriptor and initial data borrowed through the call, the new
     // cache is owned and destroyed by the Device before the device.
     let raw = unsafe { d.create_pipeline_cache(&info, None) }?;
-    let initial_bytes = match read(d, raw) {
+    let initial_bytes = match read(d, raw, usize::MAX) {
         Ok(bytes) => bytes.len(),
         Err(e) => {
             destroy(d, raw);
@@ -524,13 +593,45 @@ pub(crate) fn create(
     })
 }
 
+/// Read the driver's cache with the two-call pattern: the size first, so a driver blob over
+/// `max` is refused before any of it is fetched.
 #[allow(unsafe_code)]
-pub(crate) fn read(d: &ash::Device, cache: vk::PipelineCache) -> Result<Vec<u8>, Error> {
-    // SAFETY: live cache of this device. All pipeline creation and this read happen under
-    // the Device's exclusive `&mut` access, so the externally synchronized cache is never
-    // used concurrently. Ash repeats the query until the driver reports complete output,
-    // so no `INCOMPLETE` data is returned.
-    Ok(unsafe { d.get_pipeline_cache_data(cache) }?)
+pub(crate) fn read(
+    d: &ash::Device,
+    cache: vk::PipelineCache,
+    max: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    // The driver may grow the cache between the calls: bound the retries.
+    for _ in 0..3 {
+        let mut size = 0usize;
+        // SAFETY: live cache of this device, used only under the Device's exclusive `&mut`
+        // access (the cache is externally synchronized). The first call passes a null data
+        // pointer to query the size. The second passes a buffer of exactly `size` bytes and
+        // the driver writes at most `size`, updating it to the bytes written.
+        let status = unsafe {
+            let f = d.fp_v1_0().get_pipeline_cache_data;
+            let sized = f(d.handle(), cache, &mut size, std::ptr::null_mut());
+            if sized != vk::Result::SUCCESS {
+                sized
+            } else if size > max {
+                return Err(Error::Cache(CacheError::Refused(Reject::TooLarge)));
+            } else {
+                out.clear();
+                out.resize(size, 0);
+                f(d.handle(), cache, &mut size, out.as_mut_ptr().cast())
+            }
+        };
+        match status {
+            vk::Result::SUCCESS => {
+                out.truncate(size);
+                return Ok(out);
+            }
+            vk::Result::INCOMPLETE => {}
+            e => return Err(e.into()),
+        }
+    }
+    Err(Error::Cache(CacheError::Io(io::ErrorKind::Other)))
 }
 
 #[allow(unsafe_code)]
@@ -547,16 +648,15 @@ impl super::Device {
         let Some(store) = self.cache.store.clone() else {
             return Ok(0);
         };
-        let bytes = self.run(|d| read(&d.raw, d.cache.raw))?;
+        let max = store.max_entry();
+        let bytes = self.run(|d| read(&d.raw, d.cache.raw, max))?;
         let n = bytes.len();
         // Nothing learned since creation (a driver without cache data, or no new pipeline):
         // keep the existing entry untouched.
         if n <= self.cache.report.initial_bytes {
             return Ok(0);
         }
-        store
-            .save(&self.cache.id, &bytes)
-            .map_err(|e| Error::Cache(e.to_string()))?;
+        store.save(&self.cache.id, &bytes).map_err(Error::Cache)?;
         Ok(n)
     }
 
@@ -567,7 +667,8 @@ impl super::Device {
 
     /// Size of the live driver cache, for tests and diagnostics.
     pub fn driver_cache_bytes(&mut self) -> Result<usize, Error> {
-        self.run(|d| read(&d.raw, d.cache.raw)).map(|b| b.len())
+        self.run(|d| read(&d.raw, d.cache.raw, usize::MAX))
+            .map(|b| b.len())
     }
 }
 
@@ -652,7 +753,7 @@ mod tests {
         dir
     }
     fn io_err(e: io::Error) -> CacheError {
-        CacheError::Io(e.to_string())
+        CacheError::Io(e.kind())
     }
 
     #[test]

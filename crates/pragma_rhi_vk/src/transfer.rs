@@ -37,9 +37,6 @@ impl From<vk::Result> for Error {
             vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
                 Self::Surface(present::SurfaceFault::InUse)
             }
-            vk::Result::TIMEOUT | vk::Result::NOT_READY => {
-                Self::Surface(present::SurfaceFault::Timeout)
-            }
             _ => Self::Driver(r.as_raw()),
         }
     }
@@ -371,6 +368,8 @@ fn retired(status: Result<(), vk::Result>) -> bool {
 impl Drop for Device {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        // An acquired frame's semaphore signal is pending until consumed.
+        let settled = matches!(self.settle_frame(), Ok(()) | Err(Error::Lost));
         // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
@@ -390,7 +389,11 @@ impl Drop for Device {
                 std::mem::forget(Arc::clone(&self.adapter.runtime));
                 return;
             }
-            self.present.destroy(&self.raw);
+            if settled {
+                self.present.destroy(&self.raw);
+            } else {
+                self.present.forget();
+            }
             drop(self.graphics.take());
             if let Some(h) = self.pending_probe.take() {
                 h.destroy(&self.raw);

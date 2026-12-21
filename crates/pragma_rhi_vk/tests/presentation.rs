@@ -492,3 +492,42 @@ fn unsupported_combinations_are_reported() -> T {
     ));
     Ok(())
 }
+
+/// An acquired frame holds a pending acquire-semaphore signal. Releasing the surface or
+/// dropping the device must consume it before destroying the swapchain (validation layer
+/// clean), and an old frame is stale after release and configure on the same epoch.
+#[test]
+#[ignore = "Vulkan hardware and a window"]
+fn release_and_drop_with_acquired_frame() -> T {
+    let rig = rig(256)?;
+    let cfg = config(&rig);
+    let mut d = rig.adapter.open_presenting(&rig.surface)?;
+    d.configure_surface(&rig.surface, &cfg)?;
+    draw(&mut d, [0.1; 4])?;
+    // Acquire, then release with the frame still held.
+    let old = d.acquire_frame(5_000_000_000)?;
+    d.release_surface()?;
+    assert!(!rig.surface.in_use());
+    // Same epoch configures again: the pre-release frame must not validate.
+    d.configure_surface(&rig.surface, &cfg)?;
+    assert!(matches!(
+        d.present_clear(old, [1.0; 4]),
+        Err(Error::Surface(
+            SurfaceFault::NoFrame | SurfaceFault::StaleFrame
+        ))
+    ));
+    let fresh = d.acquire_frame(5_000_000_000)?;
+    assert!(matches!(
+        d.present_clear(old, [1.0; 4]),
+        Err(Error::Surface(SurfaceFault::StaleFrame))
+    ));
+    d.present_clear(fresh, [0.3, 0.6, 0.9, 1.0])?;
+    // Acquire again and drop the device with the frame held, then take over.
+    let _held = d.acquire_frame(5_000_000_000)?;
+    drop(d);
+    assert!(!rig.surface.in_use());
+    let mut next = rig.adapter.open_presenting(&rig.surface)?;
+    next.configure_surface(&rig.surface, &cfg)?;
+    draw(&mut next, [0.5; 4])?;
+    Ok(())
+}

@@ -793,6 +793,41 @@ Use a standalone consumer before integrating any solver.
   regression; V4 changes no facade source, so that is inherited from the V1
   to V3 branch history (the V3 record measured 0.94 against its own base),
   not from V4. The V3 owner should confirm before merging PR #1.
+- Review round 1 fixes (coordinator review of `20924c4..c275223`), as new
+  commits. Presentation: `release_surface` and `Device::drop` first consume
+  an acquired frame's acquire semaphore (`settle_frame`, an empty
+  submission) before the drain and destroy, so no signal is pending; if that
+  fails other than by loss the chain is leaked rather than freed.
+  `State::destroy` folds the tracker serial, so an old `Frame` is
+  `StaleFrame` after release and configure on one epoch. Chains that cannot
+  be retired are parked (at most 2, typed `SurfaceFault::Parked` when full),
+  retried before every configure and acquire. Surface ownership is one
+  atomic claim; a failed creation retires the old swapchain (Vulkan retires
+  it regardless) and leaves the device `NotConfigured`. Driver min/max
+  extents use non-panicking bounds, and an image minimum above the supported
+  count is `SurfaceFault::ImageCount`. `Timeout` maps only at the acquire
+  call site. Submissions use stack arrays. Window thread affinity is
+  documented on `Surface` and in #49. Cache: `Error::Cache` and
+  `CacheError::Io` carry typed `CacheError` and `io::ErrorKind`; transient
+  read errors give `CacheLoad::Unreadable` and never delete; the entry is
+  opened once and checked on the handle (symlinks and reparse points are
+  refused); the payload is not copied; `persist_driver_cache` queries the
+  driver size first and applies the entry limit before fetching; eviction
+  no longer formats per entry; `DriverCache::open` refuses a symlink or
+  reparse point directory (`CacheError::NotDirectory`). New tests: acquire
+  then release and acquire then drop followed by takeover (hardware, under
+  validation), old frame stale after release and configure, `pick_images`
+  error, acquire-only timeout mapping. Unsafe counts are unchanged (80).
+  Rerun: fmt, clippy `-D warnings` (workspace all features, Linux leaf),
+  workspace tests, rustdoc, Miri on the leaf lib (17 passed, 6 ignored), the
+  audit, and the leaf test executables with `--include-ignored` under
+  synchronization validation on GTX 650 and lavapipe (clean).
+- Residual provenance risk (#50). The envelope checksum is keyless FNV-1a: it
+  detects damage, not a forger. A principal that can write the cache
+  directory can feed arbitrary bytes to the driver. Mitigation is the
+  caller's duty to place the directory in an owner-only location (ACL or
+  mode 0700), which `DriverCache::open` cannot enforce and only verifies to
+  be a plain directory. A keyed MAC is an owner decision, pending.
 - Gaps and caveats. Linux surfaces are unverified at run time. Device loss
   is injected, not a real TDR. No hardware produced an acquire timeout
   (GTX 650 under DWM and lavapipe never starve the swapchain, also with a
