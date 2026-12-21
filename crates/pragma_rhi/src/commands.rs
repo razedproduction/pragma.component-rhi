@@ -668,6 +668,16 @@ impl CommandEncoder {
         try_push(&mut self.commands, command, &mut self.out_of_memory);
     }
 
+    /// Room for one more command. Commands that own nothing are built only after this check: a
+    /// command built first has to be dropped when it fails, which keeps a temporary in the
+    /// caller's loop and moves every command through the stack (DECISIONS.md #56).
+    #[inline]
+    fn reserve(&mut self) -> bool {
+        let reserved = self.commands.try_reserve(1).is_ok();
+        self.out_of_memory |= !reserved;
+        reserved
+    }
+
     /// Copies `size` bytes between two different buffers. The source needs
     /// [`BufferUsages::COPY_SRC`](crate::BufferUsages::COPY_SRC), the destination
     /// [`BufferUsages::COPY_DST`](crate::BufferUsages::COPY_DST); offsets and size are multiples
@@ -680,13 +690,15 @@ impl CommandEncoder {
         dst_offset: u64,
         size: u64,
     ) {
-        self.push(Command::CopyBufferToBuffer {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            size,
-        });
+        if self.reserve() {
+            self.commands.push(Command::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            });
+        }
     }
 
     /// Fills a range of a buffer with zeros (`size: None` clears to the end). The buffer needs
@@ -707,11 +719,13 @@ impl CommandEncoder {
     /// # Ok::<(), RhiError>(())
     /// ```
     pub fn clear_buffer(&mut self, buffer: Buffer, offset: u64, size: Option<u64>) {
-        self.push(Command::ClearBuffer {
-            buffer,
-            offset,
-            size,
-        });
+        if self.reserve() {
+            self.commands.push(Command::ClearBuffer {
+                buffer,
+                offset,
+                size,
+            });
+        }
     }
 
     /// Copies texels from a buffer with
@@ -754,7 +768,10 @@ impl CommandEncoder {
         dst: TexelCopyTextureInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyBufferToTexture { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyBufferToTexture { src, dst, size });
+        }
     }
 
     /// Copies a region of a texture with
@@ -766,7 +783,10 @@ impl CommandEncoder {
         dst: TexelCopyBufferInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyTextureToBuffer { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyTextureToBuffer { src, dst, size });
+        }
     }
 
     /// Copies a region between two textures of the same format; within one texture the
@@ -777,7 +797,10 @@ impl CommandEncoder {
         dst: TexelCopyTextureInfo,
         size: Extent3d,
     ) {
-        self.push(Command::CopyTextureToTexture { src, dst, size });
+        if self.reserve() {
+            self.commands
+                .push(Command::CopyTextureToTexture { src, dst, size });
+        }
     }
 
     /// Begins a render pass; it ends when the returned [`RenderPass`] is dropped.
