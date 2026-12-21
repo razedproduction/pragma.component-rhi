@@ -272,10 +272,8 @@ pub(crate) enum Op<'a> {
     ComputePass(ComputePassOp<'a>),
 }
 
-/// The bound on `size_of::<Op>()`: a render pass inside `Op` made every copy move several
-/// times its size (DECISIONS.md #52).
-pub(crate) const MAX_OP_BYTES: usize = 128;
-const _: () = assert!(core::mem::size_of::<Op<'static>>() <= MAX_OP_BYTES);
+// A render pass inside `Op` made every copy move several times its size (DECISIONS.md #52).
+const _: () = assert!(core::mem::size_of::<Op<'static>>() <= 128);
 
 /// One validated command buffer.
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -943,6 +941,6 @@ mod tests {
         let pass = core::mem::size_of::<RenderPassOp<'static>>();
         let batch = core::mem::size_of::<Batch<'static>>();
         eprintln!("Op {op} B, RenderPassOp {pass} B, Batch {batch} B");
-        assert!(op <= MAX_OP_BYTES && op < pass);
+        assert!(op < pass);
     }
 }
