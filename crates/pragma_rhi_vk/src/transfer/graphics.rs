@@ -83,6 +83,9 @@ pub struct Output {
     pub submit: Duration,
     /// Timestamp interval including the image copy, if supported.
     pub gpu_ns: Option<f64>,
+    /// Timestamp interval of the render pass alone, written like wgpu's beginning- and
+    /// end-of-pass timestamps. `None` without timestamps and for the compute scene.
+    pub pass_ns: Option<f64>,
     /// Sum of live Vulkan memory allocations owned by this scene.
     pub allocated: u64,
 }
@@ -333,6 +336,10 @@ impl Adapter {
             pending: None,
         })
     }
+}
+/// Timestamps per prepared scene: the whole command buffer, then the render pass alone.
+const fn queries(compute: bool) -> u32 {
+    if compute { 2 } else { 4 }
 }
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 impl Handles {
@@ -699,10 +706,10 @@ impl Handles {
                 self.queries = d.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
                         .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(2),
+                        .query_count(queries(compute)),
                     None,
                 )?;
-                d.cmd_reset_query_pool(c, self.queries, 0, 2);
+                d.cmd_reset_query_pool(c, self.queries, 0, queries(compute));
                 d.cmd_write_timestamp(c, Stage::TOP_OF_PIPE, self.queries, 0);
             }
             d.cmd_bind_pipeline(c, bind, self.pipeline);
@@ -793,6 +800,9 @@ impl Handles {
                         },
                     },
                 ];
+                if self.queries != vk::QueryPool::null() {
+                    d.cmd_write_timestamp(c, Stage::TOP_OF_PIPE, self.queries, 2);
+                }
                 d.cmd_begin_render_pass(
                     c,
                     &vk::RenderPassBeginInfo::default()
@@ -851,6 +861,9 @@ impl Handles {
                     d.cmd_draw_indirect(c, b, DRAW, 1, 16);
                 }
                 d.cmd_end_render_pass(c);
+                if self.queries != vk::QueryPool::null() {
+                    d.cmd_write_timestamp(c, Stage::BOTTOM_OF_PIPE, self.queries, 3);
+                }
                 transition(
                     Stage::COLOR_ATTACHMENT_OUTPUT,
                     Stage::TRANSFER,
@@ -951,17 +964,28 @@ impl Prepared {
             if h.queries == vk::QueryPool::null() {
                 None
             } else {
-                let mut times = [0u64; 2];
-                d.get_query_pool_results(h.queries, 0, &mut times, vk::QueryResultFlags::TYPE_64)?;
-                let [start, end] = times;
-                let mask = u64::MAX
-                    .checked_shr(64u32.saturating_sub(dev.adapter.bits))
-                    .unwrap_or(0);
-                Some(
-                    (end.wrapping_sub(start) & mask) as f64
-                        * f64::from(dev.adapter.props.limits.timestamp_period),
-                )
+                // The compute scene writes only the first pair.
+                let mut times = [0u64; 4];
+                let count = queries(self.scene == Scene::Compute) as usize;
+                let written = times.get_mut(..count).ok_or(Error::Invalid)?;
+                d.get_query_pool_results(h.queries, 0, written, vk::QueryResultFlags::TYPE_64)?;
+                Some(times)
             }
+        };
+        let interval = |start: u64, end: u64| {
+            let mask = u64::MAX
+                .checked_shr(64u32.saturating_sub(dev.adapter.bits))
+                .unwrap_or(0);
+            (end.wrapping_sub(start) & mask) as f64
+                * f64::from(dev.adapter.props.limits.timestamp_period)
+        };
+        let compute = self.scene == Scene::Compute;
+        let (gpu_ns, pass_ns) = match gpu_ns {
+            Some([start, end, pass_start, pass_end]) => (
+                Some(interval(start, end)),
+                (!compute).then(|| interval(pass_start, pass_end)),
+            ),
+            None => (None, None),
         };
         self.pending = None;
         dev.lost = false;
@@ -980,6 +1004,7 @@ impl Prepared {
             bytes,
             submit,
             gpu_ns,
+            pass_ns,
             allocated: dev.allocated,
         }))
     }
