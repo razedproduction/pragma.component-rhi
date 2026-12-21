@@ -219,17 +219,23 @@ impl<'d> Ctx<'d> {
             .map_err(|_| RhiError::OutOfMemory {
                 bytes: buffer.commands.len() as u64,
             })?;
+        let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
-            ops.push(self.command(site, command)?);
+            ops.push(self.command(site, command, &mut passes)?);
         }
-        Ok(Batch { label, ops })
+        Ok(Batch { label, ops, passes })
     }
 
-    fn command(&self, site: Site<'_>, command: &'d Command) -> Result<Op<'d>, RhiError> {
+    fn command(
+        &self,
+        site: Site<'_>,
+        command: &'d Command,
+        passes: &mut smallvec::SmallVec<[RenderPassOp<'d>; 1]>,
+    ) -> Result<Op<'d>, RhiError> {
         match command {
             Command::CopyBufferToBuffer {
                 src,
@@ -347,7 +353,17 @@ impl<'d> Ctx<'d> {
                     size: *size,
                 })
             }
-            Command::RenderPass(pass) => self.render_pass(site, pass).map(Op::RenderPass),
+            Command::RenderPass(pass) => {
+                let pass = self.render_pass(site, pass)?;
+                let index = u32::try_from(passes.len()).map_err(|_| RhiError::OutOfMemory {
+                    bytes: passes.len() as u64,
+                })?;
+                passes
+                    .try_reserve(1)
+                    .map_err(|_| RhiError::OutOfMemory { bytes: 1 })?;
+                passes.push(pass);
+                Ok(Op::RenderPass(index))
+            }
             Command::ComputePass(pass) => self.compute_pass(site, pass).map(Op::ComputePass),
         }
     }

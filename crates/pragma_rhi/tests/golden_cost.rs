@@ -24,6 +24,14 @@
 //!   Vulkan memory held by the scene's private device.
 #![cfg(all(feature = "native", feature = "wgpu"))]
 
+#[allow(
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "shared bench setup, which fails loudly"
+)]
+#[path = "../benches/common/mod.rs"]
+mod common;
 #[allow(dead_code)]
 #[path = "../examples/rhi_golden/main.rs"]
 mod golden;
@@ -75,8 +83,47 @@ fn measure<T>(op: impl FnOnce() -> T) -> (T, usize, usize) {
     )
 }
 
-/// One test: another test thread releasing memory during the window would lower the live
-/// count below its base.
+/// Heap calls per warm Null frame (`begin_frame`, `submit_ref`, `end_frame`) of one render
+/// pass with one color attachment and `draws` draws.
+fn warm_frame_allocations(draws: u32) -> Result<usize, pragma_rhi::RhiError> {
+    use pragma_rhi::{CommandEncoder, RenderPassColorAttachment, RenderPassDescriptor};
+    let mut device = common::null_device();
+    let scene = common::draw_scene(&mut device, 192);
+    let mut encoder = CommandEncoder::new(Some("frame"));
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("frame"),
+            color_attachments: &[Some(RenderPassColorAttachment::clear(
+                scene.view,
+                Color::new(0.0, 0.0, 0.0, 1.0),
+            ))],
+            depth_stencil_attachment: None,
+        });
+        if draws > 0 {
+            pass.set_pipeline(scene.pipeline);
+            pass.set_vertex_buffer(0, scene.vertices, 0, None);
+        }
+        // The scene's 192 vertices form 64 triangles; cycle through them.
+        for first in (0..192u32).step_by(3).cycle().take(draws as usize) {
+            pass.draw(first..first.saturating_add(3), 0..1);
+        }
+    }
+    let buffers = [encoder.finish()];
+    let mut frame = || -> Result<(), pragma_rhi::RhiError> {
+        device.begin_frame()?;
+        device.submit_ref(&buffers)?;
+        device.end_frame()
+    };
+    for _ in 0..8 {
+        frame()?;
+    }
+    let (result, calls, _) = measure(|| (0..64).try_for_each(|_| frame()));
+    result?;
+    Ok(calls / 64)
+}
+
+/// One test: another test thread releasing memory or allocating during a window would
+/// disturb the global meter.
 #[test]
 fn meter_tracks_live_bytes_and_process_memory_is_measured() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -85,6 +132,12 @@ fn meter_tracks_live_bytes_and_process_memory_is_measured() -> Result<(), Box<dy
     assert!(n > 0 && peak >= 4096);
     let memory = process_memory().ok_or("process memory unavailable")?;
     assert!(memory.peak_resident >= memory.resident && memory.resident > 0);
+    // A one-color render pass stays allocation-free per frame (DECISIONS.md #31, #52);
+    // a812ed3 took 13 heap calls for a frame of 1000 draws.
+    let (clear, draws) = (warm_frame_allocations(0)?, warm_frame_allocations(1000)?);
+    eprintln!("warm Null frame heap calls: clear pass {clear}, 1000 draws {draws}");
+    assert_eq!(clear, 0);
+    assert!(draws <= 13, "{draws} heap calls per frame of 1000 draws");
     Ok(())
 }
 

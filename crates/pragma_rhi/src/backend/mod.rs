@@ -266,15 +266,34 @@ pub(crate) enum Op<'a> {
         dst: TexRegion<'a>,
         size: Extent3d,
     },
-    RenderPass(RenderPassOp<'a>),
+    /// The batch's render pass at this index in [`Batch::passes`]. Render passes keep
+    /// their inline attachment out of `Op`, so a copy stays small (DECISIONS.md #52).
+    RenderPass(u32),
     ComputePass(ComputePassOp<'a>),
 }
+
+/// The bound on `size_of::<Op>()`: a render pass inside `Op` made every copy move several
+/// times its size (DECISIONS.md #52).
+pub(crate) const MAX_OP_BYTES: usize = 128;
+const _: () = assert!(core::mem::size_of::<Op<'static>>() <= MAX_OP_BYTES);
 
 /// One validated command buffer.
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Batch<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
+    /// The render passes `Op::RenderPass` indexes; one is stored inline.
+    pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
+}
+
+impl<'a> Batch<'a> {
+    /// The render pass an `Op::RenderPass` names.
+    pub(crate) fn pass(&self, index: u32) -> Result<&RenderPassOp<'a>, RhiError> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.passes.get(index))
+            .ok_or_else(|| RhiError::backend("a render pass index outside its batch"))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -910,4 +929,20 @@ fn native_execute(
         ops.push(command);
     }
     d.submit(&ops, index).map_err(native_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A render pass inside `Op` grew every copy (DECISIONS.md #52); the const assertion
+    /// keeps the bound, this test reports the sizes.
+    #[test]
+    fn ops_stay_small_and_render_passes_live_beside_them() {
+        let op = core::mem::size_of::<Op<'static>>();
+        let pass = core::mem::size_of::<RenderPassOp<'static>>();
+        let batch = core::mem::size_of::<Batch<'static>>();
+        eprintln!("Op {op} B, RenderPassOp {pass} B, Batch {batch} B");
+        assert!(op <= MAX_OP_BYTES && op < pass);
+    }
 }

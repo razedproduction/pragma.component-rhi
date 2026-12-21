@@ -157,14 +157,14 @@ impl NullDevice {
         }
         for batch in batches {
             for op in &batch.ops {
-                self.run(op)?;
+                self.run(batch, op)?;
             }
         }
         self.submitted = index;
         Ok(())
     }
 
-    fn run(&mut self, op: &Op<'_>) -> Result<(), RhiError> {
+    fn run(&mut self, batch: &Batch<'_>, op: &Op<'_>) -> Result<(), RhiError> {
         match op {
             Op::CopyBufferToBuffer {
                 src,
@@ -186,7 +186,7 @@ impl NullDevice {
             Op::CopyBufferToTexture { src, dst, size } => self.buffer_to_texture(src, dst, *size),
             Op::CopyTextureToBuffer { src, dst, size } => self.texture_to_buffer(src, dst, *size),
             Op::CopyTextureToTexture { src, dst, size } => self.texture_to_texture(src, dst, *size),
-            Op::RenderPass(pass) => self.render_pass(pass),
+            Op::RenderPass(index) => self.render_pass(batch.pass(*index)?),
             // Shaders do not run on the null backend.
             Op::ComputePass(_) => Ok(()),
         }

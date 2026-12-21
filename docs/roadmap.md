@@ -694,6 +694,36 @@ Use a standalone consumer before integrating any solver.
   private; lavapipe 65.7 and 63.2, 112.9 and 71.4.
 - Gaps: as in the closure record. Not rerun: leaf validation, see above.
 
+### V3 submit_copies regression — 2026-12-21
+
+- Report: the V4 bench gate against origin/main (1f0ef4e) flagged
+  `submission/submit_copies/1000` at 1.31 (291 to 383 µs). V3 records
+  compared with b6b8362, which already carried the shift.
+- Bisect: Null submission bench binaries for each of the 16 revisions
+  touching `pragma_rhi` sources between origin/main and 20924c4, three
+  alternating rounds. 1f0ef4e read 274–284 µs; a812ed3 and every later
+  revision 354–370 µs. Applying only the submit.rs and backend/mod.rs
+  part of a812ed3 to 1f0ef4e reproduced it (357–368); the commands.rs and
+  graph.rs part did not (278–284).
+- Cause: a812ed3 stored one color attachment inline in
+  `RenderPassOp::colors`, so `Op` held a 216-byte render pass and every
+  validated copy moved that size. Moving `ops` or `batches` back to `Vec`
+  alone did not help (365–371).
+- First fix 9560d16 put `colors` back in a `Vec`; it was reverted
+  (cc251c6) because it added one heap call per render pass per frame,
+  which #31 removed. Warm Null frames, heap calls per frame: a812ed3 0
+  (clear pass) and 13 (1000 draws); 9560d16 1 and 14.
+- Fix (decision #52, amends #31): `Op::RenderPass` holds an index into
+  the batch's `SmallVec<[RenderPassOp; 1]>`. `Op` shrank from at least
+  216 to 96 bytes and a const assertion keeps it at or under 128. Warm
+  frames are back to 0 and 13 heap calls, now asserted in the cost meter
+  test. Gate against b6b8362, three rounds: submit_copies 0.740 (384.0 to
+  284.2 µs), every other measurement ok, submit_draws 1.001 and
+  frame_draws 1.016.
+- Checks: fmt; clippy all targets with all features and with none,
+  native and wgpu; workspace tests. A worktree under target/ carried the
+  commits; the main checkout's branch was not switched.
+
 ## V4 — Presentation, device loss and driver cache
 
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,

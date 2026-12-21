@@ -4,6 +4,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore Null copy submission speed lost in 1.1.0: render passes sit
+  beside the validated operations instead of inside each one
+  (`submit_copies/1000` 384 to 284 µs), without a heap call per pass.
+
 ### Added
 
 - Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from
