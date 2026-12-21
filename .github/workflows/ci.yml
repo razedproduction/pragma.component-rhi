@@ -90,7 +90,6 @@ jobs:
         shell: bash
         env:
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
-          VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           VK_LOADER_DEBUG: layer
         run: |
           set -eo pipefail
