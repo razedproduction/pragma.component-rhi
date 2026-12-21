@@ -694,6 +694,29 @@ Use a standalone consumer before integrating any solver.
   private; lavapipe 65.7 and 63.2, 112.9 and 71.4.
 - Gaps: as in the closure record. Not rerun: leaf validation, see above.
 
+### V3 submit_copies regression — 2026-12-21
+
+- Report: the V4 bench gate against origin/main (1f0ef4e) flagged
+  `submission/submit_copies/1000` at 1.31 (291 to 383 µs). V3 records
+  compared with b6b8362, which already carried the shift.
+- Bisect: Null submission bench binaries for each of the 16 revisions
+  touching `pragma_rhi` sources between origin/main and 20924c4, three
+  alternating rounds. 1f0ef4e read 274–284 µs; a812ed3 and every later
+  revision 354–370 µs. Applying only the submit.rs and backend/mod.rs
+  part of a812ed3 to 1f0ef4e reproduced it (357–368); the commands.rs and
+  graph.rs part did not (278–284).
+- Cause: a812ed3 stored one color attachment inline in
+  `RenderPassOp::colors`. That grew the `Op` enum, so every validated copy
+  moved and stored a render-pass-sized value. Moving `ops` or `batches`
+  back to `Vec` alone did not help (365–371).
+- Fix: `colors` is a `Vec` again (decision #52, amends #31). Alternating
+  runs: 1f0ef4e 281–287, before 361–419, after 283–290 µs. Gate against
+  b6b8362, three rounds: submit_copies 0.714 (407.9 to 291.2 µs), every
+  other measurement ok, submit_draws 1.004 and frame_draws 0.984.
+- Checks: fmt, clippy all targets and features, `pragma_rhi` tests.
+  The worktree under target/ carried the commit; the main checkout's
+  branch was not switched.
+
 ## V4 — Presentation, device loss and driver cache
 
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,

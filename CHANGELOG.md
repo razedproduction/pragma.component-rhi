@@ -4,6 +4,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore Null copy submission speed lost in 1.1.0: render pass color
+  operations no longer sit inline in every validated operation
+  (`submit_copies/1000` 361 to 290 µs).
+
 ### Added
 
 - Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from

@@ -225,7 +225,7 @@ pub(crate) enum ComputeOp<'a> {
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct RenderPassOp<'a> {
     pub(crate) label: Option<&'a str>,
-    pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
+    pub(crate) colors: Vec<Option<ColorOp<'a>>>,
     pub(crate) depth: Option<DepthOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
 }

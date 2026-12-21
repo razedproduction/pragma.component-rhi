@@ -800,7 +800,7 @@ impl<'d> Ctx<'d> {
         )?;
         let mut scope = Scope::default();
         let mut shape = None;
-        let mut colors = smallvec::SmallVec::new();
+        let mut colors = Vec::new();
         let mut formats = smallvec::SmallVec::<[_; 1]>::new();
         for attachment in &pass.colors {
             match attachment {
