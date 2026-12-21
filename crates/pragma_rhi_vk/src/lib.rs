@@ -8,7 +8,14 @@ mod slang;
 mod transfer;
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
+pub use transfer::cache::{
+    CacheError, CacheLoad, DriverCache, DriverCacheConfig, DriverCacheReport, Reject,
+};
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
+pub use transfer::present::{
+    Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
+    SurfaceInfo, SurfaceSupport,
+};
 pub use transfer::{Adapter, Device, Transfer};
 pub use transfer::{graphics, scan};
 
@@ -68,6 +75,12 @@ pub enum Error {
     /// Texture compression or sampled transfer support is absent.
     #[error("unsupported native texture format")]
     UnsupportedTile,
+    /// Driver cache persistence failed. The in-memory cache is unaffected.
+    #[error("driver cache persistence failed: {0}")]
+    Cache(String),
+    /// A presentation call failed; the device is intact.
+    #[error("surface: {0}")]
+    Surface(SurfaceFault),
     /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,
@@ -127,7 +140,13 @@ impl Loader {
 
     /// Enumerate headless transfer adapters with Vulkan 1.2 timelines.
     pub fn try_adapters(&self) -> Result<Vec<Adapter>, Error> {
-        transfer::discover(self.entry.clone())
+        transfer::discover(self.entry.clone(), false)
+    }
+
+    /// Enumerate adapters on an instance with the surface extensions, for windows. Fails
+    /// with [`SurfaceFault::Unsupported`] when the loader offers no window system extension.
+    pub fn try_presentation_adapters(&self) -> Result<Vec<Adapter>, Error> {
+        transfer::discover(self.entry.clone(), true)
     }
 }
 

@@ -1,7 +1,9 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
 use super::{Error, TileFeatures};
+pub mod cache;
 pub(crate) mod compute;
 pub mod graphics;
+pub mod present;
 pub mod scan;
 use ash::vk;
 use std::{
@@ -30,6 +32,14 @@ impl From<vk::Result> for Error {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
                 Self::Memory(0)
             }
+            vk::Result::ERROR_SURFACE_LOST_KHR => Self::Surface(present::SurfaceFault::Lost),
+            vk::Result::ERROR_OUT_OF_DATE_KHR => Self::Surface(present::SurfaceFault::Outdated),
+            vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
+                Self::Surface(present::SurfaceFault::InUse)
+            }
+            vk::Result::TIMEOUT | vk::Result::NOT_READY => {
+                Self::Surface(present::SurfaceFault::Timeout)
+            }
             _ => Self::Driver(r.as_raw()),
         }
     }
@@ -38,6 +48,8 @@ impl From<vk::Result> for Error {
 struct Runtime {
     instance: ash::Instance,
     _entry: Arc<ash::Entry>,
+    surface: Option<ash::khr::surface::Instance>,
+    platforms: present::Platforms,
 }
 impl Drop for Runtime {
     #[allow(unsafe_code)]
@@ -65,6 +77,7 @@ pub struct Adapter {
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
     max_alloc: u64,
+    driver_cache: Option<cache::DriverCache>,
 }
 impl std::fmt::Debug for Adapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,14 +88,29 @@ impl std::fmt::Debug for Adapter {
     }
 }
 #[allow(unsafe_code)]
-pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
+pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<Adapter>, Error> {
+    let (names, platforms) = if presenting {
+        present::instance_extensions(&entry)?
+    } else {
+        (Vec::new(), present::Platforms::default())
+    };
+    if presenting && names.is_empty() {
+        return Err(present::SurfaceFault::Unsupported.into());
+    }
+    let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-    let info = vk::InstanceCreateInfo::default().application_info(&app);
-    // SAFETY: borrowed descriptors live through creation, no callbacks or extensions.
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_extension_names(&names);
+    // SAFETY: borrowed descriptors live through creation, no callbacks. Extension names
+    // are static strings the loader just listed (surface and window system only).
     let instance = unsafe { entry.create_instance(&info, None) }?;
+    let surface = presenting.then(|| ash::khr::surface::Instance::new(&entry, &instance));
     let runtime = Arc::new(Runtime {
         instance,
         _entry: entry,
+        surface,
+        platforms,
     });
     let i = &runtime.instance;
     let mut out = Vec::new();
@@ -141,6 +169,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
                 props,
                 memory,
                 max_alloc: maintenance.max_memory_allocation_size,
+                driver_cache: None,
             });
         }
     }
@@ -172,10 +201,15 @@ impl Adapter {
     }
     /// Enable exactly the requested compressed probe formats.
     pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
-        self.open_profile(tiles, false)
+        self.open_profile(tiles, false, false)
     }
     #[allow(unsafe_code)]
-    fn open_profile(&self, tiles: TileFeatures, draw: bool) -> Result<Device, Error> {
+    fn open_profile(
+        &self,
+        tiles: TileFeatures,
+        draw: bool,
+        presenting: bool,
+    ) -> Result<Device, Error> {
         if draw && !self.draw_parameters {
             return Err(Error::Unavailable);
         }
@@ -195,7 +229,9 @@ impl Adapter {
         let enabled = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(tiles.bc1)
             .texture_compression_astc_ldr(tiles.astc_4x4);
+        let extensions = [ash::khr::swapchain::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(if presenting { &extensions } else { &[] })
             .push_next(&mut draw_features)
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
@@ -221,6 +257,9 @@ impl Adapter {
             lost: false,
             tiles,
             graphics: None,
+            cache: cache::Live::none(),
+            epoch: next_id(&NEXT)?,
+            present: present::State::none(),
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
@@ -230,6 +269,13 @@ impl Adapter {
         let sem = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         // SAFETY: timeline enabled, initial value zero. Device owns all partial results.
         d.semaphore = unsafe { d.raw.create_semaphore(&sem, None) }?;
+        d.cache = cache::create(&d.raw, &self.props, self.driver_cache.as_ref())?;
+        if presenting {
+            d.present.enable(ash::khr::swapchain::Device::new(
+                &self.runtime.instance,
+                &d.raw,
+            ));
+        }
         for _ in 0..SLOTS {
             let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
             // SAFETY: same family as the queue. Register pool before fallible allocation.
@@ -304,6 +350,9 @@ pub struct Device {
     scans: [scan::Slot; 2],
     scan_builds: u32,
     graphics: Option<graphics::Resources>,
+    cache: cache::Live,
+    epoch: u64,
+    present: present::State,
     pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
@@ -337,9 +386,11 @@ impl Drop for Device {
                 // Raw ash handles have no destructors. Keep the instance and loader
                 // live too if even the final drain cannot prove retirement.
                 std::mem::forget(self.graphics.take());
+                self.present.forget();
                 std::mem::forget(Arc::clone(&self.adapter.runtime));
                 return;
             }
+            self.present.destroy(&self.raw);
             drop(self.graphics.take());
             if let Some(h) = self.pending_probe.take() {
                 h.destroy(&self.raw);
@@ -353,6 +404,9 @@ impl Drop for Device {
             }
             for (_, b) in self.buffers.drain() {
                 b.destroy(&self.raw)
+            }
+            if self.cache.raw != vk::PipelineCache::null() {
+                cache::destroy(&self.raw, self.cache.raw);
             }
             self.raw.destroy_semaphore(self.semaphore, None);
             self.raw.destroy_device(None);
