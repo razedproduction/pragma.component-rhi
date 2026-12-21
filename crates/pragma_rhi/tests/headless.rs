@@ -147,10 +147,12 @@ fn exercise(provider: Provider) -> Result {
     if provider == Provider::Native {
         let mut bad = CommandEncoder::new(None);
         bad.clear_buffer(dst, 0, None);
-        drop(bad.begin_compute_pass(&ComputePassDescriptor::default()));
+        // A dispatch with no pipeline: rejected whole, before anything is recorded.
+        bad.begin_compute_pass(&ComputePassDescriptor::default())
+            .dispatch_workgroups(1, 1, 1);
         assert!(matches!(
             d.submit([bad.finish()]),
-            Err(RhiError::NativeUnsupported(_))
+            Err(RhiError::InvalidCommand { .. })
         ));
         assert_eq!(d.upload_stats().pending, 32);
         assert_eq!(d.last_submission(), None);

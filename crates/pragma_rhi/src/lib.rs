@@ -352,6 +352,11 @@ pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, Uplo
 /// ```
 pub use pragma_core;
 
+/// The reviewed compute modules the native provider admits (DECISIONS.md #53): their SPIR-V
+/// words, names and host interfaces. Pass [`TrustedModule::words`] as
+/// [`ShaderSource::SpirV`] to `create_shader_module`.
+#[cfg(feature = "native")]
+pub use pragma_rhi_vk::{Access as TrustedAccess, Interface as TrustedInterface, TrustedModule};
 #[cfg(feature = "native")]
 pub mod scan;
 #[cfg(feature = "native")]

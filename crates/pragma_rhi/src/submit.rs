@@ -1175,6 +1175,32 @@ impl<'d> Ctx<'d> {
                     }
                     ComputeOp::Dispatch([*x, *y, *z])
                 }
+                ComputeCommand::DispatchIndirect { buffer, offset } => {
+                    let entry = pipeline.ok_or_else(|| site.fail("no pipeline is set"))?;
+                    self.check_groups(site, entry.info.layout, &entry.meta, &groups)?;
+                    let target = self.buffer(*buffer)?;
+                    site.check(target.info.usage.contains(BufferUsages::INDIRECT), || {
+                        "the indirect buffer lacks INDIRECT usage".to_owned()
+                    })?;
+                    site.check(offset.is_multiple_of(4), || {
+                        format!("the indirect offset {offset} is not a multiple of 4")
+                    })?;
+                    site.check(within(*offset, 12, target.info.size), || {
+                        "the indirect arguments are out of bounds".to_owned()
+                    })?;
+                    let used = self
+                        .pipeline_layouts
+                        .get(entry.info.layout)?
+                        .info
+                        .bind_group_layouts
+                        .len();
+                    let mut scope = Scope::default();
+                    for bound in groups.iter().take(used).flatten() {
+                        self.scope_group(site, &mut scope, *bound)?;
+                    }
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    ComputeOp::DispatchIndirect(&target.obj, *offset)
+                }
             };
             ops.push(op);
         }
