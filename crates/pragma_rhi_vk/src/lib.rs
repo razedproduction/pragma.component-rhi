@@ -155,4 +155,21 @@ mod tests {
         ));
         assert_eq!(Arc::strong_count(&entry), 1);
     }
+
+    #[test]
+    fn a_loader_without_drivers_has_no_adapters() {
+        assert!(matches!(
+            transfer::instance_error(vk::Result::ERROR_INCOMPATIBLE_DRIVER),
+            Error::Unavailable
+        ));
+        // Other creation failures keep their code or type.
+        assert!(matches!(
+            transfer::instance_error(vk::Result::ERROR_INITIALIZATION_FAILED),
+            Error::Driver(-3)
+        ));
+        assert!(matches!(
+            transfer::instance_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            Error::Memory(0)
+        ));
+    }
 }

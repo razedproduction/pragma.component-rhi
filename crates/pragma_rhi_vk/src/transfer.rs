@@ -35,6 +35,15 @@ impl From<vk::Result> for Error {
     }
 }
 
+/// A loader without any usable driver refuses instance creation: there is no adapter here,
+/// which is not a driver failure.
+pub(super) fn instance_error(r: vk::Result) -> Error {
+    match r {
+        vk::Result::ERROR_INCOMPATIBLE_DRIVER => Error::Unavailable,
+        r => r.into(),
+    }
+}
+
 struct Runtime {
     instance: ash::Instance,
     _entry: Arc<ash::Entry>,
@@ -79,7 +88,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
     let info = vk::InstanceCreateInfo::default().application_info(&app);
     // SAFETY: borrowed descriptors live through creation, no callbacks or extensions.
-    let instance = unsafe { entry.create_instance(&info, None) }?;
+    let instance = unsafe { entry.create_instance(&info, None) }.map_err(instance_error)?;
     let runtime = Arc::new(Runtime {
         instance,
         _entry: entry,
