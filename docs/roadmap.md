@@ -699,12 +699,115 @@ Use a standalone consumer before integrating any solver.
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
       minimized windows, resize, timeout, discard, outdated and lost surfaces.
       Verify safe semaphore reuse and old swapchain retirement.
-- [ ] Lose a device during compilation, pending uploads, readbacks and an
+      *Open: Win32 is verified on GTX 650 and lavapipe; Xlib, Xcb and Wayland
+      creation only compiles (Linux target check and clippy). No hardware run
+      produced an acquire timeout, see the review record.*
+- [x] Lose a device during compilation, pending uploads, readbacks and an
       acquired frame. Reject old handles and late results after recreation.
-      Verify resource rebuild and surface takeover.
-- [ ] Review provenance and synchronization of persistent driver data.
+      Verify resource rebuild and surface takeover. *Loss is injected with
+      `Device::lose` and `simulate_device_loss`, not a real driver reset.*
+- [x] Review provenance and synchronization of persistent driver data.
       Demonstrate safe reuse, rejection and independent reset. An in-memory
-      fallback alone leaves persistence unverified.
+      fallback alone leaves persistence unverified. *Reuse is demonstrated on
+      GTX 650 only; lavapipe returns no cache data. Provenance rests on the
+      trust model in decision #50 and needs the owner's review.*
+
+### V4 local review — 2026-12-21
+
+- Range `20924c4..HEAD` on `codex/rhi-v4` (from `codex/rhi-v3`, PR
+  razedproduction/pragma.component-rhi#1 not merged). Decisions #49
+  (presentation), #50 (driver cache), #51 (test-only Win32 window).
+- Scope. The facade's native device still returns `NativeUnsupported` for
+  textures and pipelines, so presentation is a closed leaf profile (clear
+  and present, like V3 graphics). The facade `Surface` stays wgpu and Null
+  until V5. No facade API change; `pragma_rhi_vk` is an unpublished leaf.
+  New leaf API: `Loader::try_presentation_adapters`, `Surface`,
+  `Adapter::{create_surface, surface_support, open_presenting,
+  with_driver_cache}`, `Device::{epoch, surface_extent, configure_surface,
+  acquire_frame, present_clear, discard_frame, frame_probe, release_surface,
+  has_swapchain, parked_swapchains, persist_driver_cache,
+  driver_cache_report, driver_cache_bytes}`, `DriverCache` and its types,
+  `Error::{Surface, Cache}` (the enum was already non-exhaustive). New leaf
+  dependency: `raw-window-handle` 0.6.2 from the workspace.
+- Presentation. One family must serve graphics and present, otherwise
+  `SurfaceFault::QueueFamily`. Completion without present fences follows the
+  table in `docs/architecture.md`. The first run under synchronization
+  validation found three real defects, fixed before the commit: a discarded
+  frame signaled its render-finished semaphore without a present, two
+  consecutive probe copies lacked a transfer barrier, and a
+  present-after-write hazard followed the discard path. Discard is now an
+  empty submission that only consumes the acquire semaphore and leaves the
+  image alone; the hazard did not recur.
+- Driver cache. Every device owns a `VkPipelineCache` (also without
+  persistence) used by the compute, scan and graphics pipeline creations.
+  Entries are `pipeline-cache-<vendor>-<device>-<uuid>.bin` with a 64 byte
+  envelope and an FNV-1a 64 checksum; limits default to 16 MiB per entry and
+  64 MiB total. Persisting happens only from a live device whose cache grew
+  since creation. The checksum covers damage, not a hostile writer; the
+  directory must be per user (decision #50, open question below).
+- Unsafe. Audit against the V3 layers: 51 to 80 occurrences. New:
+  `present.rs` 18 (#49), `cache.rs` 3 (#50), `tests/presentation.rs` 8
+  (#51). `transfer.rs` stays at 26, `lib.rs` at 2; no site was added to the
+  V3 files. Each block has a local `// SAFETY:` comment.
+- Hardware evidence (Windows 10). Real top-level Win32 windows through
+  `crates/pragma_rhi_vk/tests/presentation.rs`: 6 tests on GTX 650 and 6 on
+  lavapipe (software, GDI presentation), clear colors read back through the
+  probe texel for 48 frames over 3 images (semaphore reuse), resize with
+  recreation and old chain retirement, minimize (extent 0x0, `ZeroExtent`,
+  recovery after restore), a destroyed window (GTX 650 reported `Outdated`
+  on present; lavapipe reports nothing), replacement by a surface of a new
+  window on the same instance, discard returning the same image, stale and
+  foreign frames, foreign instance surfaces, headless adapters refusing
+  surfaces. `tests/recovery.rs`: loss with a pending copy, readback, scan
+  in flight and an unprepared kernel, old buffer ids and scan tickets
+  rejected by the new device, and a lost device never persisting data.
+  Facade test `native_loss_and_rebuild` (ignored, native) rebuilds buffers
+  after `simulate_device_loss`. `tests/driver_cache.rs` on GTX 650: cold
+  prepare of the four scan pipelines 6.9-7.1 ms with a 36 byte cache, 11015
+  bytes persisted, warm prepare 1.3-2.0 ms with all 11015 bytes accepted by
+  the driver and identical scan results; one flipped byte, truncation and a
+  foreign file were rejected with `Integrity`, `Length` and `Schema`, the
+  entry deleted and shader entries intact; `clear` removed only the driver
+  entry; four concurrent writer threads left one complete entry
+  and no temporary file; a vanished directory returned `Error::Cache` with
+  the in-memory cache still serving. Lavapipe returns only the 32 byte
+  header, so persistence is a no-op there and the rejection and limit tests
+  skip their driver part (host tests cover the envelope).
+- Validation. A local script (`target/v4-vv.sh`, not committed) ran (Khronos 1.4.370.0 in `target/vvl`,
+  synchronization validation) of all four leaf test executables with
+  `--include-ignored` on both ICDs: 21, 3, 3 and 6 tests per ICD passed and
+  `tools/check_validation.py` found validation active and no errors.
+- Checks: fmt; clippy all targets with `--all-features` and each of none,
+  native, wgpu and both for the facade, `-D warnings`; Linux target
+  `cargo check` and clippy of the leaf; workspace tests all features; rustdoc;
+  MSRV 1.88 tests (139 passed) and doctests; cargo-deny advisories, bans,
+  licenses and sources; cargo-semver-checks against origin/main 202 passed,
+  no update required; host Miri on the leaf lib 16 passed (the two file
+  system store tests are `cfg_attr(miri, ignore)` as isolation forbids
+  files); base audit (80 unsafe occurrences against 51 in the V3 layers,
+  every increase has a new decision for its file).
+- Null bench gate, three rounds. Against `codex/rhi-v3` (20924c4), where the
+  facade source is identical: every measurement ok, largest ratio 1.014,
+  runner noise 0.5%. Against `origin/main` (1f0ef4e) the same facade source
+  reads `submission/submit_copies/1000` at 1.31 (291 to 383 µs) and flags a
+  regression; V4 changes no facade source, so that is inherited from the V1
+  to V3 branch history (the V3 record measured 0.94 against its own base),
+  not from V4. The V3 owner should confirm before merging PR #1.
+- Gaps and caveats. Linux surfaces are unverified at run time. Device loss
+  is injected, not a real TDR. No hardware produced an acquire timeout
+  (GTX 650 under DWM and lavapipe never starve the swapchain, also with a
+  minimized window); the `NOT_READY` and `TIMEOUT` mapping has a unit test.
+  Lavapipe does not report a destroyed window as lost. Pixels are verified
+  through the probe texel, not a screen capture. `VK_EXT_swapchain_maintenance1`
+  is not used. Tests need an interactive desktop session. No new failure
+  injection inside pipeline creation was added beyond the existing scan hooks.
+- Open questions for the coordinator. (1) Is the provenance model of
+  decision #50 (own writer, atomic whole entries, identity and checksum,
+  per-user directory, no defense against a hostile writer) acceptable, or
+  must entries be signed with a per-user key? (2) The facade surface API for
+  native devices belongs to V5 once native textures exist. (3) The presenting
+  adapter list is a separate instance from `try_adapters`; surfaces are
+  foreign across them by design.
 
 ## V5 — Consumer integration
 
