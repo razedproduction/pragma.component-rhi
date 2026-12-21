@@ -974,19 +974,65 @@ Use a standalone consumer before integrating any solver.
   rounds disagreed widely; it runs no compute path); the rest are within
   0.986 to 1.032; runner noise 0.3%. `size_of::<Op>()` still satisfies
   `MAX_OP_BYTES` (the test passes).
-- Gaps. Null does not execute shaders, so "native = Null = CPU oracle" is met
-  as native equals the oracle and Null accepts and rejects identically with
-  byte-exact transfers (open question 1). Indirect counts produced on the GPU
-  are not clamped. No push constants. Barriers are one global memory
-  dependency per data-moving command, not per range. Native pipelines are
-  created synchronously. One descriptor pool per bind group. Linux is
-  compile-checked only. No cost measurement of native dispatch yet (the V5
-  crossover item).
-- Open questions for the coordinator. (1) Confirm the Null interpretation
-  above, or ask for a reference interpreter on Null. (2) Whether to clamp
-  GPU-produced indirect counts in V5b with a device-side check. (3) Version
-  bump policy for the behavioural break (2.0 now or at V6). (4) Whether
-  consumers should get per-group pool batching before V5b.
+- Gaps. Null does not execute shaders by design: "native = Null = CPU
+  oracle" means native equals the CPU oracle, while Null accepts and rejects
+  exactly like native and moves data byte for byte (accepted by the
+  coordinator). No push constants. Barriers are one global memory dependency
+  per data-moving command, not per range, and each bind group owns a
+  descriptor pool (both accepted as recorded gaps). Native pipelines are
+  created synchronously. Linux is compile-checked only (recorded gap). Native
+  layouts and pipelines are permanent per device (L-15). The out-of-range
+  indirect count rule on wgpu relies on wgpu's own validation and was not
+  measured. No cost measurement of native dispatch yet (the V5 crossover item).
+- Review round 1 fixes (coordinator review of `43561df..ff29116`), commit
+  `b54f329` (DECISIONS #55). A: indirect dispatch is sound. The translator
+  copies the three words into a private scratch slot, the reviewed kernel
+  `clampargs` zeroes any triple with a count above 65535, and only the slot
+  is dispatched (barrier after the copy and after the kernel); at most 256
+  indirect dispatches per submission on every provider; the SAFETY comment
+  and the facade docs state the semantics; ledger L-12 is a safety entry.
+  Tests under synchronization validation: 0xFFFFFFFF and 65536 in each
+  dimension from the host and from a kernel (`reduce` writing the arguments),
+  65535 and (1, 1, 1) still run, a skipped and a valid dispatch in one
+  submission in both orders, 256 and 257 per submission. B: `ComputeLimits`
+  checks every set and pipeline layout against the device (sets, per-stage
+  and per-layout buffers, dynamic counts); typed `Error::Layout`; unit tests at
+  each limit and limit + 1, a hardware test with the device's own limits. C:
+  the registry test parses the reflection and the SPIR-V structurally per
+  binding (set, binding, access, minimum range, workgroup size, entry point)
+  and compares both with the table for all six modules. D: the command stream
+  and its offsets live in device-owned storage reused across submissions
+  (`Command` has no lifetime), no SmallVec spill. E: size casts are checked.
+  F: object limits are stated as permanent in L-15. G: typed errors instead of
+  `Error::Invalid`. H: ledger L-16 to L-19 (NativeUnsupported no longer
+  returned, leaf API growth, robustBufferAccess, delayed buffer destruction).
+  Also confirmed: `Error::from(vk::Result)` maps `ERROR_DEVICE_LOST` to
+  `Lost`, which `run` turns into a lost device, and `queue_submit` failures
+  take the same path as the transfer submission (#42); a command buffer left
+  recording by a failure between begin and end is reset with its pool at the
+  next use of the slot. An INDIRECT buffer bound writable in the dispatch that
+  reads it is rejected by the facade usage scope on Null and native (tests).
+  Unsafe counts are unchanged (7 in dispatch.rs, total 87); the clamp
+  recording sits in the existing block.
+- Round 1 checks: fmt; clippy `-D warnings` for the facade with none, native,
+  wgpu and all features, for the leaf and the leaf on the Linux target;
+  rustdoc `-D warnings`; workspace tests (all features) and the four feature
+  combinations (117, 123, 119 and 126 passed); MSRV 1.88 tests (151 passed)
+  and doctests; cargo-deny ok; audit (87, decisions #53 and #55 for
+  dispatch.rs); semver-checks against `43561df` with `native`: no update
+  required (229 passed); Miri on the leaf lib: 23 passed, 6 ignored
+  (hardware). Native tests with `--include-ignored` under synchronization
+  validation on GTX 650 and lavapipe (leaf lib, `dispatch` 4, `driver_cache`,
+  `recovery`, `presentation`, facade `compute` 10 and `headless`): all exit 0,
+  `check_validation.py` clean. `tools/package_slang.py` reproduces `clampargs`.
+  Null bench gate against `43561df`, three rounds: every measurement ok;
+  `submit_copies/1000` reads 1.044 (280.6 to 292.9 µs, the per-submission
+  count of indirect dispatches walks the ops once), runner noise 4.7%.
+- Open questions for the coordinator. (1) Whether the per-submission walk
+  that counts indirect dispatches should be folded into batch validation to
+  recover the 4% of `submit_copies`. (2) Per-group pool batching and
+  per-range barriers before V5b. (3) Whether wgpu parity of the out-of-range
+  indirect rule should get a measured test once wgpu accepts registry SPIR-V.
 
 ## V6 — Vulkan-only release
 
