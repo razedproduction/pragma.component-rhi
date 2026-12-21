@@ -255,6 +255,10 @@ fn native_startup_diagnostics() {
         native_error(Error::Query(-1)),
         ProviderError::Initialization(_)
     ));
+    assert!(matches!(
+        native_error(Error::Unavailable),
+        ProviderError::Unavailable(Provider::Native)
+    ));
 }
 
 /// The entry point: enumerates adapters.

@@ -186,7 +186,7 @@ fn process_memory() -> Option<ProcessMemory> {
                     .parse::<u64>()
                     .ok()
             })
-            .map(|kib| kib * 1024)
+            .map(|kib| kib.saturating_mul(1024))
     };
     Some(ProcessMemory {
         resident: field("VmRSS:")?,

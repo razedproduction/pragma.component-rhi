@@ -724,6 +724,39 @@ Use a standalone consumer before integrating any solver.
   native and wgpu; workspace tests. A worktree under target/ carried the
   commits; the main checkout's branch was not switched.
 
+### V3 hosted CI fixes — 2026-12-22
+
+- Range `603ded6..f8ffcad` on `codex/rhi-v3`, answering CI run
+  50830696033. No public API change.
+- Missing driver (c402c09): vkCreateInstance returns
+  ERROR_INCOMPATIBLE_DRIVER when the loader has no driver. It is now
+  `Unavailable`; other codes stay driver errors. Reproduced on Windows with
+  VK_DRIVER_FILES and VK_ICD_FILENAMES naming a manifest whose library does
+  not exist. With a missing or empty manifest the local 1.2.170 loader
+  returns ERROR_INITIALIZATION_FAILED instead. That stays an
+  initialization error, since real driver failures use the same code.
+- MSRV (e7b4c92): 1.88 calls a constant used only in a const assertion
+  dead. Earlier 1.88 checks ran without `-D warnings`.
+- Linux lint (a42008a): unchecked multiplication in the procfs branch.
+  Cross-linting the workspace from Windows needs stub `cc` and `ar`
+  programs, because criterion's `alloca` build script compiles C.
+- Copy recording (f8ffcad, decision #56): the hosted Linux gate read
+  `encode_copies/1000` at 2.38 and 2.66 against 1f0ef4e. `Command` layout,
+  allocation calls, the bench body and the out-of-line method are the
+  same; only the loop inlined into the bench differed. V3 built every
+  command on the stack and copied it. The two loop bodies run in isolation
+  on Windows took 5.23 and 9.60 µs. The fixed loop matches 1f0ef4e. The
+  V3 change that tipped the optimizer was not isolated.
+  Windows gate against 1f0ef4e, three rounds: `encode_copies` 0.712
+  (15.84 to 11.28 µs), `submit_copies` 0.982, every measurement ok.
+- Checks with the CI flags: fmt; clippy for Windows and
+  x86_64-unknown-linux-gnu; workspace tests and the provider matrix without
+  a driver; both MSRV commands; docs; `rhi_sim --null`; unsafe audit
+  against 1f0ef4e; leaf Miri for the Linux target.
+- Gaps: no Linux binary ran here. The hosted job must still confirm the
+  gate ratio and run its native lavapipe, Slang, SPIR-V and golden steps
+  for the first time. The leaf was not rerun on GPU hardware.
+
 ## V4 — Presentation, device loss and driver cache
 
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
