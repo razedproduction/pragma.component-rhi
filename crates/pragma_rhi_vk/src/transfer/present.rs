@@ -800,7 +800,12 @@ impl Adapter {
         }) {
             return Err(SurfaceFault::Unsupported.into());
         }
-        self.open_profile(super::TileFeatures::default(), false, true)
+        self.open_profile(
+            super::TileFeatures::default(),
+            Default::default(),
+            false,
+            true,
+        )
     }
 }
 

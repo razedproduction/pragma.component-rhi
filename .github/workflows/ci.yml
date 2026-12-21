@@ -82,7 +82,7 @@ jobs:
           cmake -S target/spirv -B target/validator -DSPIRV-Headers_SOURCE_DIR="$PWD/target/spirv/external/spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
           cmake --build target/validator --target spirv-val --parallel 3
           target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
-          for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs; do
+          for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs texsample texstore; do
             target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
           done
       - name: Native headless transfers and compute with synchronization validation

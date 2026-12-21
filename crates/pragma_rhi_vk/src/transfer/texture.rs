@@ -1,0 +1,1833 @@
+//! Native textures, views and samplers with per-subresource image layout tracking
+//! (DECISIONS.md #57).
+//!
+//! Every subresource (one mip of one layer; a 3D mip is one subresource) has the layout the
+//! last accepted submission left it in. A stream records against a tentative copy that
+//! replaces the committed one only after the queue accepted it, so a rejected or failed
+//! submission changes nothing. A subresource in `UNDEFINED` has never been written: it is
+//! zeroed before its first use, unless a copy overwrites all of it.
+use super::{BUDGET, Device, Error, NEXT, next_id, select_memory};
+use ash::vk;
+use std::collections::HashMap;
+use std::ops::Range;
+
+/// Most live texture views per device.
+pub const MAX_VIEWS: usize = 16384;
+/// Most live samplers per device (the device may allow fewer).
+pub const MAX_SAMPLERS: usize = 4000;
+/// Bytes of the private zero source of compressed textures.
+const ZERO_BYTES: u64 = 65_536;
+/// Texels per side of one zeroing tile: 64 by 64 blocks of at most 16 bytes.
+const ZERO_SIDE: u32 = 256;
+
+macro_rules! formats {
+    ($($name:ident = $vk:ident, $side:literal, $size:literal;)*) => {
+        /// A texel format, mirroring the facade's.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        #[allow(missing_docs)]
+        pub enum TexelFormat {
+            $($name,)*
+        }
+
+        impl TexelFormat {
+            /// Width and height of a block in texels.
+            pub const fn block_side(self) -> u32 {
+                match self {
+                    $(Self::$name => $side,)*
+                }
+            }
+
+            /// Bytes per block in a buffer.
+            pub const fn block_size(self) -> u32 {
+                match self {
+                    $(Self::$name => $size,)*
+                }
+            }
+
+            /// The preferred Vulkan format.
+            const fn vk(self) -> vk::Format {
+                match self {
+                    $(Self::$name => vk::Format::$vk,)*
+                }
+            }
+        }
+    };
+}
+
+formats! {
+    R8Unorm = R8_UNORM, 1, 1;
+    Rg8Unorm = R8G8_UNORM, 1, 2;
+    Rgba8Unorm = R8G8B8A8_UNORM, 1, 4;
+    Rgba8UnormSrgb = R8G8B8A8_SRGB, 1, 4;
+    Bgra8Unorm = B8G8R8A8_UNORM, 1, 4;
+    Bgra8UnormSrgb = B8G8R8A8_SRGB, 1, 4;
+    R16Float = R16_SFLOAT, 1, 2;
+    Rgba16Float = R16G16B16A16_SFLOAT, 1, 8;
+    R32Float = R32_SFLOAT, 1, 4;
+    Rg32Float = R32G32_SFLOAT, 1, 8;
+    Rgba32Float = R32G32B32A32_SFLOAT, 1, 16;
+    R32Uint = R32_UINT, 1, 4;
+    Depth32Float = D32_SFLOAT, 1, 4;
+    Depth24Plus = D32_SFLOAT, 1, 4;
+    Depth24PlusStencil8 = D32_SFLOAT_S8_UINT, 1, 4;
+    Bc1RgbaUnorm = BC1_RGBA_UNORM_BLOCK, 4, 8;
+    Bc1RgbaUnormSrgb = BC1_RGBA_SRGB_BLOCK, 4, 8;
+    Bc2RgbaUnorm = BC2_UNORM_BLOCK, 4, 16;
+    Bc2RgbaUnormSrgb = BC2_SRGB_BLOCK, 4, 16;
+    Bc3RgbaUnorm = BC3_UNORM_BLOCK, 4, 16;
+    Bc3RgbaUnormSrgb = BC3_SRGB_BLOCK, 4, 16;
+    Bc4RUnorm = BC4_UNORM_BLOCK, 4, 8;
+    Bc4RSnorm = BC4_SNORM_BLOCK, 4, 8;
+    Bc5RgUnorm = BC5_UNORM_BLOCK, 4, 16;
+    Bc5RgSnorm = BC5_SNORM_BLOCK, 4, 16;
+    Bc6hRgbUfloat = BC6H_UFLOAT_BLOCK, 4, 16;
+    Bc6hRgbFloat = BC6H_SFLOAT_BLOCK, 4, 16;
+    Bc7RgbaUnorm = BC7_UNORM_BLOCK, 4, 16;
+    Bc7RgbaUnormSrgb = BC7_SRGB_BLOCK, 4, 16;
+    Astc4x4Unorm = ASTC_4X4_UNORM_BLOCK, 4, 16;
+    Astc4x4UnormSrgb = ASTC_4X4_SRGB_BLOCK, 4, 16;
+}
+
+/// The values a shader reads through a sampled binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SampleKind {
+    /// Filterable floating point.
+    Float,
+    /// Floating point that must not be filtered.
+    UnfilterableFloat,
+    /// Depth.
+    Depth,
+    /// Unsigned integers.
+    Uint,
+    /// Signed integers.
+    Sint,
+}
+
+impl TexelFormat {
+    const fn has_depth(self) -> bool {
+        matches!(
+            self,
+            Self::Depth32Float | Self::Depth24Plus | Self::Depth24PlusStencil8
+        )
+    }
+    const fn has_stencil(self) -> bool {
+        matches!(self, Self::Depth24PlusStencil8)
+    }
+    const fn astc(self) -> bool {
+        matches!(self, Self::Astc4x4Unorm | Self::Astc4x4UnormSrgb)
+    }
+    const fn compressed(self) -> bool {
+        self.block_side() > 1
+    }
+    fn aspects(self) -> vk::ImageAspectFlags {
+        if self.has_stencil() {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        } else if self.has_depth() {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::COLOR
+        }
+    }
+
+    /// Whether a view of this format and aspect yields `sample` values.
+    pub(super) fn samples_as(self, aspect: ViewAspect, sample: SampleKind) -> bool {
+        use SampleKind as S;
+        if self.has_depth() {
+            let depth =
+                aspect == ViewAspect::Depth || (aspect == ViewAspect::All && !self.has_stencil());
+            return match sample {
+                S::Depth | S::UnfilterableFloat => depth,
+                S::Uint => aspect == ViewAspect::Stencil,
+                S::Float | S::Sint => false,
+            };
+        }
+        match self {
+            Self::R32Uint => sample == S::Uint,
+            Self::R32Float | Self::Rg32Float | Self::Rgba32Float => sample == S::UnfilterableFloat,
+            _ => matches!(sample, S::Float | S::UnfilterableFloat),
+        }
+    }
+}
+
+/// The dimensionality of a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImageKind {
+    /// One-dimensional.
+    D1,
+    /// Two-dimensional, possibly with array layers.
+    D2,
+    /// Three-dimensional.
+    D3,
+}
+
+/// What a texture may be used for. Every texture can be zeroed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ImageUse {
+    /// The source of a copy.
+    pub copy_src: bool,
+    /// The destination of a copy.
+    pub copy_dst: bool,
+    /// Sampled or loaded by a shader.
+    pub sampled: bool,
+    /// Read and written as a storage image.
+    pub storage: bool,
+    /// A color or depth attachment.
+    pub attachment: bool,
+}
+
+impl ImageUse {
+    /// The given usages.
+    #[allow(clippy::fn_params_excessive_bools)]
+    pub const fn new(
+        copy_src: bool,
+        copy_dst: bool,
+        sampled: bool,
+        storage: bool,
+        attachment: bool,
+    ) -> Self {
+        Self {
+            copy_src,
+            copy_dst,
+            sampled,
+            storage,
+            attachment,
+        }
+    }
+}
+
+/// Describes a texture.
+/// ```
+/// use pragma_rhi_vk::{ImageKind, ImageUse, TexelFormat, TextureSpec};
+/// let usage = ImageUse::new(true, true, false, false, false);
+/// let spec = TextureSpec::new(ImageKind::D2, TexelFormat::Rgba8Unorm, [4, 4, 1], 3, 1, usage);
+/// assert_eq!(spec.mips, 3);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextureSpec {
+    /// Dimensionality.
+    pub kind: ImageKind,
+    /// Texel format.
+    pub format: TexelFormat,
+    /// Width, height and depth (3D) or array layers.
+    pub size: [u32; 3],
+    /// Mip levels.
+    pub mips: u32,
+    /// 1 or 4.
+    pub samples: u32,
+    /// Allowed usages.
+    pub usage: ImageUse,
+}
+
+impl TextureSpec {
+    /// A texture description.
+    pub const fn new(
+        kind: ImageKind,
+        format: TexelFormat,
+        size: [u32; 3],
+        mips: u32,
+        samples: u32,
+        usage: ImageUse,
+    ) -> Self {
+        Self {
+            kind,
+            format,
+            size,
+            mips,
+            samples,
+            usage,
+        }
+    }
+
+    const fn layers(&self) -> u32 {
+        match self.kind {
+            ImageKind::D3 => 1,
+            ImageKind::D1 | ImageKind::D2 => self.size[2],
+        }
+    }
+
+    /// Width, height and depth of a mip in texels.
+    fn extent(&self, mip: u32) -> [u32; 3] {
+        let shrink = |side: u32| side.checked_shr(mip).unwrap_or(0).max(1);
+        let [width, height, depth] = self.size;
+        [
+            shrink(width),
+            if self.kind == ImageKind::D1 {
+                1
+            } else {
+                shrink(height)
+            },
+            if self.kind == ImageKind::D3 {
+                shrink(depth)
+            } else {
+                1
+            },
+        ]
+    }
+
+    /// The rules Vulkan and the facade share, before the device's own limits.
+    fn valid(&self) -> bool {
+        let [width, height, depth] = self.size;
+        let largest = match self.kind {
+            ImageKind::D1 => width,
+            ImageKind::D2 => width.max(height),
+            ImageKind::D3 => width.max(height).max(depth),
+        };
+        let shape = width > 0
+            && height > 0
+            && depth > 0
+            && (self.kind != ImageKind::D1 || (height == 1 && depth == 1))
+            && self.mips > 0
+            && self.mips <= u32::BITS.saturating_sub(largest.leading_zeros());
+        let format = self.format;
+        let blocks = !format.compressed()
+            || (self.kind == ImageKind::D2
+                && width.is_multiple_of(format.block_side())
+                && height.is_multiple_of(format.block_side())
+                && !self.usage.storage
+                && !self.usage.attachment);
+        let depth_rules =
+            !format.has_depth() || (self.kind == ImageKind::D2 && !self.usage.storage);
+        let samples = self.samples == 1
+            || (self.samples == 4
+                && self.kind == ImageKind::D2
+                && self.mips == 1
+                && depth == 1
+                && self.usage.attachment
+                && !self.usage.storage
+                && !format.compressed());
+        shape && blocks && depth_rules && samples
+    }
+}
+
+/// The dimension a view presents to shaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum ViewKind {
+    D1,
+    D2,
+    D2Array,
+    Cube,
+    CubeArray,
+    D3,
+}
+
+/// The aspects a view covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ViewAspect {
+    /// Every aspect of the format.
+    All,
+    /// Depth only.
+    Depth,
+    /// Stencil only.
+    Stencil,
+}
+
+/// Describes a view of a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewSpec {
+    /// Presented dimension.
+    pub kind: ViewKind,
+    /// Aspects.
+    pub aspect: ViewAspect,
+    /// First mip and mip count.
+    pub mips: [u32; 2],
+    /// First layer and layer count.
+    pub layers: [u32; 2],
+}
+
+impl ViewSpec {
+    /// A view description.
+    pub const fn new(kind: ViewKind, aspect: ViewAspect, mips: [u32; 2], layers: [u32; 2]) -> Self {
+        Self {
+            kind,
+            aspect,
+            mips,
+            layers,
+        }
+    }
+}
+
+/// How coordinates outside [0, 1] are addressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum Address {
+    ClampToEdge,
+    Repeat,
+    MirrorRepeat,
+}
+
+/// A depth comparison of a comparison sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(missing_docs)]
+pub enum Compare {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+/// Describes a sampler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SamplerSpec {
+    /// Addressing of u, v and w.
+    pub address: [Address; 3],
+    /// Linear magnification, minification and mip filtering.
+    pub linear: [bool; 3],
+    /// Minimum and maximum level of detail.
+    pub lod: [f32; 2],
+    /// Comparison of a comparison sampler.
+    pub compare: Option<Compare>,
+    /// Requested anisotropy, clamped to what the device offers.
+    pub anisotropy: u16,
+}
+
+impl SamplerSpec {
+    /// A sampler description.
+    pub const fn new(
+        address: [Address; 3],
+        linear: [bool; 3],
+        lod: [f32; 2],
+        compare: Option<Compare>,
+        anisotropy: u16,
+    ) -> Self {
+        Self {
+            address,
+            linear,
+            lod,
+            compare,
+            anisotropy,
+        }
+    }
+}
+
+/// The optional block-compressed families a device enables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Compression {
+    /// BC1 to BC7.
+    pub bc: bool,
+    /// ASTC low dynamic range.
+    pub astc: bool,
+}
+
+impl Compression {
+    /// The given families.
+    pub const fn new(bc: bool, astc: bool) -> Self {
+        Self { bc, astc }
+    }
+}
+
+/// Where rows of a copy lie in a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BufferLayout {
+    /// Byte offset of the first block.
+    pub offset: u64,
+    /// Bytes between block rows.
+    pub bytes_per_row: u64,
+    /// Block rows between slices.
+    pub rows_per_image: u64,
+}
+
+impl BufferLayout {
+    /// A buffer layout.
+    pub const fn new(offset: u64, bytes_per_row: u64, rows_per_image: u64) -> Self {
+        Self {
+            offset,
+            bytes_per_row,
+            rows_per_image,
+        }
+    }
+}
+
+/// A position in one mip of a texture: texels in x and y, the layer or depth slice in z.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TexturePoint {
+    /// The texture's id.
+    pub texture: u64,
+    /// Mip level.
+    pub mip: u32,
+    /// Texel x and y and the first layer or slice.
+    pub origin: [u32; 3],
+}
+
+impl TexturePoint {
+    /// A position in a mip.
+    pub const fn new(texture: u64, mip: u32, origin: [u32; 3]) -> Self {
+        Self {
+            texture,
+            mip,
+            origin,
+        }
+    }
+}
+
+/// A copy with a texture on at least one side. Sizes are width and height in texels, block
+/// aligned, and the number of layers or slices.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ImageCopy {
+    FromBuffer(u64, BufferLayout, TexturePoint, [u32; 3]),
+    ToBuffer(TexturePoint, u64, BufferLayout, [u32; 3]),
+    Between(TexturePoint, TexturePoint, [u32; 3]),
+}
+
+struct Image {
+    raw: vk::Image,
+    memory: vk::DeviceMemory,
+    bytes: u64,
+    spec: TextureSpec,
+    format: vk::Format,
+    cube: bool,
+    /// Layout of every subresource after the last accepted submission, layer by layer.
+    layouts: Vec<vk::ImageLayout>,
+    /// The same while a stream is recorded; valid when `stamp` names the stream.
+    pending: Vec<vk::ImageLayout>,
+    stamp: u64,
+    last: u64,
+    dead: bool,
+}
+
+impl Image {
+    fn index(&self, mip: u32, layer: u32) -> Option<usize> {
+        let at = u64::from(layer)
+            .checked_mul(u64::from(self.spec.mips))?
+            .checked_add(u64::from(mip))?;
+        usize::try_from(at).ok()
+    }
+}
+
+pub(super) struct View {
+    pub(super) raw: vk::ImageView,
+    pub(super) texture: u64,
+    pub(super) spec: ViewSpec,
+    pub(super) last: u64,
+    dead: bool,
+}
+
+impl View {
+    /// The mips and layers the view covers.
+    pub(super) fn ranges(&self) -> (Range<u32>, Range<u32>) {
+        let [mip, mips] = self.spec.mips;
+        let [layer, layers] = self.spec.layers;
+        (
+            mip..mip.saturating_add(mips),
+            layer..layer.saturating_add(layers),
+        )
+    }
+}
+
+pub(super) struct Sampler {
+    pub(super) raw: vk::Sampler,
+    pub(super) comparison: bool,
+    pub(super) last: u64,
+    dead: bool,
+}
+
+/// Texture state of a device.
+#[derive(Default)]
+pub(super) struct State {
+    images: HashMap<u64, Image>,
+    views: HashMap<u64, View>,
+    samplers: HashMap<u64, Sampler>,
+    enabled: Compression,
+    anisotropy: bool,
+    cube_array: bool,
+    /// The private zero source of compressed textures, created with the first of them.
+    pub(super) zero: Option<u64>,
+    /// Textures the current stream touched; capacity covers every live texture.
+    touched: Vec<u64>,
+    stream: u64,
+}
+
+impl State {
+    pub(super) fn enable(&mut self, enabled: Compression, anisotropy: bool, cube_array: bool) {
+        self.enabled = enabled;
+        self.anisotropy = anisotropy;
+        self.cube_array = cube_array;
+    }
+
+    pub(super) fn images(&self) -> usize {
+        self.images.len()
+    }
+
+    /// A live view.
+    pub(super) fn view(&self, id: u64) -> Result<&View, Error> {
+        self.views
+            .get(&id)
+            .filter(|v| !v.dead)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    pub(super) fn sampler(&self, id: u64) -> Result<&Sampler, Error> {
+        self.samplers
+            .get(&id)
+            .filter(|s| !s.dead)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// The description of a live texture.
+    pub(super) fn spec(&self, id: u64) -> Result<&TextureSpec, Error> {
+        self.images
+            .get(&id)
+            .filter(|i| !i.dead)
+            .map(|i| &i.spec)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// Mark a view or sampler of a submitted group used at `index`.
+    pub(super) fn used(&mut self, view: Option<u64>, sampler: Option<u64>, index: u64) {
+        if let Some(view) = view.and_then(|id| self.views.get_mut(&id)) {
+            view.last = index;
+            if let Some(image) = self.images.get_mut(&view.texture) {
+                image.last = index;
+            }
+        }
+        if let Some(sampler) = sampler.and_then(|id| self.samplers.get_mut(&id)) {
+            sampler.last = index;
+        }
+    }
+
+    /// Start recording a stream: forget the tentative layouts of the previous one.
+    pub(super) fn begin(&mut self) {
+        self.stream = self.stream.wrapping_add(1);
+        self.touched.clear();
+    }
+
+    /// The queue accepted the stream as submission `index`: the tentative layouts hold.
+    pub(super) fn commit(&mut self, index: u64) {
+        for id in self.touched.drain(..) {
+            if let Some(image) = self.images.get_mut(&id) {
+                image.layouts.copy_from_slice(&image.pending);
+                image.last = index;
+            }
+        }
+    }
+
+    fn touch(&mut self, id: u64) -> Result<&mut Image, Error> {
+        let stream = self.stream;
+        let image = self.images.get_mut(&id).ok_or(Error::ForeignOwner)?;
+        if image.stamp != stream {
+            image.pending.copy_from_slice(&image.layouts);
+            image.stamp = stream;
+            // Never grows past the capacity reserved at creation.
+            self.touched.push(id);
+        }
+        Ok(image)
+    }
+
+    /// Free released objects whose last submission completed. Returns the freed bytes.
+    #[allow(unsafe_code)]
+    fn retire(&mut self, r: &ash::Device, completed: u64) -> u64 {
+        let idle = |dead: bool, last: u64| dead && last <= completed;
+        let mut freed = 0u64;
+        // SAFETY: a released object is unreachable and every submission that used it has
+        // completed (or the device drained). Each handle was created by this device and is
+        // removed from its table as it is destroyed. Views go before their images: a view's
+        // last use also marks its image, so an image never retires before its views.
+        unsafe {
+            self.views.retain(|_, v| {
+                let go = idle(v.dead, v.last);
+                if go {
+                    r.destroy_image_view(v.raw, None);
+                }
+                !go
+            });
+            self.samplers.retain(|_, s| {
+                let go = idle(s.dead, s.last);
+                if go {
+                    r.destroy_sampler(s.raw, None);
+                }
+                !go
+            });
+            self.images.retain(|_, i| {
+                let go = idle(i.dead, i.last);
+                if go {
+                    freed = freed.saturating_add(i.bytes);
+                    r.destroy_image(i.raw, None);
+                    r.free_memory(i.memory, None);
+                }
+                !go
+            });
+        }
+        freed
+    }
+
+    /// Teardown after the device drained.
+    pub(super) fn destroy(&mut self, r: &ash::Device) {
+        self.views.values_mut().for_each(|v| v.dead = true);
+        self.samplers.values_mut().for_each(|s| s.dead = true);
+        self.images.values_mut().for_each(|i| i.dead = true);
+        self.retire(r, u64::MAX);
+    }
+}
+
+/// Records image work into a command buffer that the translator is recording.
+pub(super) struct Recorder<'a> {
+    raw: &'a ash::Device,
+    cmd: vk::CommandBuffer,
+    stages: vk::PipelineStageFlags,
+}
+
+impl<'a> Recorder<'a> {
+    /// # Safety
+    /// `cmd` is a command buffer of `raw` in the recording state, exclusively owned by the
+    /// caller for the recorder's life, on a graphics and compute queue family. Every id later
+    /// passed to the recorder was validated against this device before recording began, and
+    /// `stages` are the stages whose work the stream's dependencies cover.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn new(
+        raw: &'a ash::Device,
+        cmd: vk::CommandBuffer,
+        stages: vk::PipelineStageFlags,
+    ) -> Self {
+        Self { raw, cmd, stages }
+    }
+
+    /// A global memory dependency between the stream's commands.
+    #[allow(unsafe_code)]
+    pub(super) fn sync(&self) {
+        use vk::AccessFlags as A;
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+            .dst_access_mask(
+                A::SHADER_READ
+                    | A::SHADER_WRITE
+                    | A::UNIFORM_READ
+                    | A::TRANSFER_READ
+                    | A::TRANSFER_WRITE
+                    | A::INDIRECT_COMMAND_READ,
+            )];
+        // SAFETY: recording outside a render pass, per the constructor.
+        unsafe {
+            self.raw.cmd_pipeline_barrier(
+                self.cmd,
+                self.stages,
+                self.stages,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn layout_change(
+        &self,
+        image: &Image,
+        mip: u32,
+        layers: Range<u32>,
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+    ) {
+        use vk::AccessFlags as A;
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .image(image.raw)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+            .dst_access_mask(
+                A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: image.spec.format.aspects(),
+                base_mip_level: mip,
+                level_count: 1,
+                base_array_layer: layers.start,
+                layer_count: layers.end.saturating_sub(layers.start),
+            })];
+        // SAFETY: a live image of this device and a subresource range inside it. `old` is the
+        // tracked layout. The source and destination stages chain with the global
+        // dependencies of the stream, so earlier reads and writes finish first.
+        unsafe {
+            self.raw.cmd_pipeline_barrier(
+                self.cmd,
+                self.stages,
+                self.stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+        }
+    }
+
+    /// Move the subresources to `layout`, one barrier per run of layers with one old layout.
+    fn transition(
+        &self,
+        state: &mut State,
+        id: u64,
+        mips: Range<u32>,
+        layers: Range<u32>,
+        layout: vk::ImageLayout,
+    ) -> Result<(), Error> {
+        let image = state.touch(id)?;
+        for mip in mips {
+            let mut run: Option<(u32, vk::ImageLayout)> = None;
+            for layer in layers.clone() {
+                let slot = image
+                    .index(mip, layer)
+                    .and_then(|i| image.pending.get_mut(i))
+                    .ok_or(Error::Invalid)?;
+                let old = std::mem::replace(slot, layout);
+                if let Some((first, before)) = run
+                    && before != old
+                {
+                    if before != layout {
+                        self.layout_change(image, mip, first..layer, before, layout);
+                    }
+                    run = None;
+                }
+                run.get_or_insert((layer, old));
+            }
+            if let Some((first, before)) = run
+                && before != layout
+            {
+                self.layout_change(image, mip, first..layers.end, before, layout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero one subresource that was never written.
+    #[allow(unsafe_code)]
+    fn clear(
+        &self,
+        image: &Image,
+        zero: Option<vk::Buffer>,
+        mip: u32,
+        layer: u32,
+    ) -> Result<(), Error> {
+        let target = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let format = image.spec.format;
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: format.aspects(),
+            base_mip_level: mip,
+            level_count: 1,
+            base_array_layer: layer,
+            layer_count: 1,
+        };
+        if !format.compressed() {
+            // SAFETY: a live image in TRANSFER_DST with TRANSFER_DST usage; the clear
+            // matches its aspects and names one subresource inside it.
+            unsafe {
+                if format.has_depth() {
+                    self.raw.cmd_clear_depth_stencil_image(
+                        self.cmd,
+                        image.raw,
+                        target,
+                        &vk::ClearDepthStencilValue::default(),
+                        &[range],
+                    );
+                } else {
+                    self.raw.cmd_clear_color_image(
+                        self.cmd,
+                        image.raw,
+                        target,
+                        &vk::ClearColorValue::default(),
+                        &[range],
+                    );
+                }
+            }
+            return Ok(());
+        }
+        // Compressed images cannot be cleared: copy tiles of zero blocks.
+        let zero = zero.ok_or(Error::Invalid)?;
+        // Refilled before every use: nothing is assumed about its contents.
+        // SAFETY: the private zero buffer is live, ZERO_BYTES long and a transfer
+        // destination; the dependency below makes the zeros visible to the copies.
+        unsafe { self.raw.cmd_fill_buffer(self.cmd, zero, 0, ZERO_BYTES, 0) };
+        self.sync();
+        let [width, height, _] = image.spec.extent(mip);
+        let step = usize::try_from(ZERO_SIDE).map_err(|_| Error::Invalid)?;
+        for y in (0..height).step_by(step) {
+            for x in (0..width).step_by(step) {
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: ZERO_SIDE,
+                    buffer_image_height: ZERO_SIDE,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    },
+                    image_offset: offset_3d([x, y, 0])?,
+                    image_extent: vk::Extent3D {
+                        width: ZERO_SIDE.min(width.saturating_sub(x)),
+                        height: ZERO_SIDE.min(height.saturating_sub(y)),
+                        depth: 1,
+                    },
+                };
+                // SAFETY: the zero buffer holds one tile of the largest blocks and was
+                // filled above; the region starts at a tile boundary and ends
+                // at the tile or the mip edge, as compressed copies require.
+                unsafe {
+                    self.raw
+                        .cmd_copy_buffer_to_image(self.cmd, zero, image.raw, target, &[region]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the subresources ready for a use in `layout`: zero what was never written unless
+    /// the use overwrites all of it, then transition.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &self,
+        state: &mut State,
+        zero: Option<vk::Buffer>,
+        id: u64,
+        mips: Range<u32>,
+        layers: Range<u32>,
+        layout: vk::ImageLayout,
+        overwrites: bool,
+    ) -> Result<(), Error> {
+        let mut zeroed = false;
+        if !overwrites {
+            for mip in mips.clone() {
+                for layer in layers.clone() {
+                    let image = state.touch(id)?;
+                    let untouched = image
+                        .index(mip, layer)
+                        .and_then(|i| image.pending.get(i))
+                        .is_some_and(|l| *l == vk::ImageLayout::UNDEFINED);
+                    if !untouched {
+                        continue;
+                    }
+                    self.transition(
+                        state,
+                        id,
+                        mip..mip.saturating_add(1),
+                        layer..layer.saturating_add(1),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )?;
+                    let image = state.images.get(&id).ok_or(Error::ForeignOwner)?;
+                    self.clear(image, zero, mip, layer)?;
+                    zeroed = true;
+                }
+            }
+        }
+        if zeroed {
+            self.sync();
+        }
+        self.transition(state, id, mips, layers, layout)
+    }
+
+    /// Record a validated copy with a texture on one or both sides.
+    #[allow(unsafe_code)]
+    pub(super) fn copy(
+        &self,
+        state: &mut State,
+        zero: Option<vk::Buffer>,
+        copy: &ImageCopy,
+        buffer: impl Fn(u64) -> Result<vk::Buffer, Error>,
+    ) -> Result<(), Error> {
+        use vk::ImageLayout as L;
+        let one = |mip: u32| mip..mip.saturating_add(1);
+        match *copy {
+            ImageCopy::FromBuffer(source, layout, to, size) => {
+                let spec = *state.spec(to.texture)?;
+                let (region, layers) = buffer_region(&spec, layout, to, size)?;
+                let whole = covers(&spec, to, size);
+                let target = L::TRANSFER_DST_OPTIMAL;
+                self.prepare(state, zero, to.texture, one(to.mip), layers, target, whole)?;
+                let image = state.images.get(&to.texture).ok_or(Error::ForeignOwner)?;
+                // SAFETY: validated buffer span and image region; the image is in
+                // TRANSFER_DST and both are live on this device.
+                unsafe {
+                    self.raw.cmd_copy_buffer_to_image(
+                        self.cmd,
+                        buffer(source)?,
+                        image.raw,
+                        target,
+                        &[region],
+                    );
+                }
+            }
+            ImageCopy::ToBuffer(from, target, layout, size) => {
+                let spec = *state.spec(from.texture)?;
+                let (region, layers) = buffer_region(&spec, layout, from, size)?;
+                let source = L::TRANSFER_SRC_OPTIMAL;
+                self.prepare(
+                    state,
+                    zero,
+                    from.texture,
+                    one(from.mip),
+                    layers,
+                    source,
+                    false,
+                )?;
+                let image = state.images.get(&from.texture).ok_or(Error::ForeignOwner)?;
+                // SAFETY: as above, with the image in TRANSFER_SRC.
+                unsafe {
+                    self.raw.cmd_copy_image_to_buffer(
+                        self.cmd,
+                        image.raw,
+                        source,
+                        buffer(target)?,
+                        &[region],
+                    );
+                }
+            }
+            ImageCopy::Between(from, to, size) => {
+                let (src, dst) = (*state.spec(from.texture)?, *state.spec(to.texture)?);
+                let region = image_region(&src, from, &dst, to, size)?;
+                let (source, target) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
+                let layers = layer_range(&src, from, size);
+                self.prepare(
+                    state,
+                    zero,
+                    from.texture,
+                    one(from.mip),
+                    layers,
+                    source,
+                    false,
+                )?;
+                let layers = layer_range(&dst, to, size);
+                let whole = covers(&dst, to, size);
+                self.prepare(state, zero, to.texture, one(to.mip), layers, target, whole)?;
+                let first = state.images.get(&from.texture).ok_or(Error::ForeignOwner)?;
+                let second = state.images.get(&to.texture).ok_or(Error::ForeignOwner)?;
+                // SAFETY: validated regions of two live images of one format, in the transfer
+                // layouts, without overlap inside one image.
+                unsafe {
+                    self.raw.cmd_copy_image(
+                        self.cmd,
+                        first.raw,
+                        source,
+                        second.raw,
+                        target,
+                        &[region],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn offset_3d([x, y, z]: [u32; 3]) -> Result<vk::Offset3D, Error> {
+    let to = |v: u32| i32::try_from(v).map_err(|_| Error::Invalid);
+    Ok(vk::Offset3D {
+        x: to(x)?,
+        y: to(y)?,
+        z: to(z)?,
+    })
+}
+
+/// The array layers a copy touches (a 3D mip is one subresource).
+fn layer_range(spec: &TextureSpec, at: TexturePoint, size: [u32; 3]) -> Range<u32> {
+    match spec.kind {
+        ImageKind::D3 => 0..1,
+        ImageKind::D1 | ImageKind::D2 => at.origin[2]..at.origin[2].saturating_add(size[2]),
+    }
+}
+
+/// Whether a copy writes every texel of the subresources it touches.
+fn covers(spec: &TextureSpec, at: TexturePoint, size: [u32; 3]) -> bool {
+    let [width, height, depth] = spec.extent(at.mip);
+    at.origin[0] == 0
+        && at.origin[1] == 0
+        && size[0] >= width
+        && size[1] >= height
+        && (spec.kind != ImageKind::D3 || (at.origin[2] == 0 && size[2] == depth))
+}
+
+const MISFIT: Error = Error::Texture("a copy region outside its mip or not block aligned");
+const LAYOUT: Error = Error::Texture("a buffer layout does not fit the copy");
+
+/// Checks that a region is block aligned and inside its mip, whose size is rounded up to
+/// whole blocks.
+fn check_region(spec: &TextureSpec, at: TexturePoint, size: [u32; 3]) -> Result<(), Error> {
+    if at.mip >= spec.mips || size.contains(&0) || spec.samples != 1 || spec.format.has_depth() {
+        return Err(Error::Texture(
+            "a copy of a missing mip, an empty size, or a depth or multisampled texture",
+        ));
+    }
+    let side = spec.format.block_side();
+    let [width, height, depth] = spec.extent(at.mip);
+    let slices = if spec.kind == ImageKind::D3 {
+        depth
+    } else {
+        spec.layers()
+    };
+    let bounds = [
+        width.checked_next_multiple_of(side).ok_or(MISFIT)?,
+        height.checked_next_multiple_of(side).ok_or(MISFIT)?,
+        slices,
+    ];
+    let aligned = [at.origin[0], at.origin[1], size[0], size[1]]
+        .iter()
+        .all(|v| v.is_multiple_of(side));
+    let inside = at
+        .origin
+        .iter()
+        .zip(size)
+        .zip(bounds)
+        .all(|((o, s), b)| o.checked_add(s).is_some_and(|end| end <= b));
+    if aligned && inside {
+        Ok(())
+    } else {
+        Err(MISFIT)
+    }
+}
+
+/// The buffer-image copy of a validated region, and the layers it touches. The extent is
+/// cut at the mip's real edge.
+fn buffer_region(
+    spec: &TextureSpec,
+    layout: BufferLayout,
+    at: TexturePoint,
+    size: [u32; 3],
+) -> Result<(vk::BufferImageCopy, Range<u32>), Error> {
+    let side = spec.format.block_side();
+    let block = u64::from(spec.format.block_size());
+    let [width, height, _] = spec.extent(at.mip);
+    let row_length = layout
+        .bytes_per_row
+        .checked_div(block)
+        .and_then(|n| n.checked_mul(u64::from(side)))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(LAYOUT)?;
+    let image_height = layout
+        .rows_per_image
+        .checked_mul(u64::from(side))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(LAYOUT)?;
+    let volume = spec.kind == ImageKind::D3;
+    let layers = layer_range(spec, at, size);
+    let region = vk::BufferImageCopy {
+        buffer_offset: layout.offset,
+        buffer_row_length: row_length,
+        buffer_image_height: image_height,
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: at.mip,
+            base_array_layer: layers.start,
+            layer_count: layers.end.saturating_sub(layers.start),
+        },
+        image_offset: offset_3d([
+            at.origin[0],
+            at.origin[1],
+            if volume { at.origin[2] } else { 0 },
+        ])?,
+        image_extent: vk::Extent3D {
+            width: size[0].min(width.saturating_sub(at.origin[0])),
+            height: size[1].min(height.saturating_sub(at.origin[1])),
+            depth: if volume { size[2] } else { 1 },
+        },
+    };
+    Ok((region, layers))
+}
+
+/// The image-image copy of validated regions. A compressed mip smaller than its block can
+/// only be copied to one that ends at the same place.
+fn image_region(
+    src: &TextureSpec,
+    from: TexturePoint,
+    dst: &TextureSpec,
+    to: TexturePoint,
+    size: [u32; 3],
+) -> Result<vk::ImageCopy, Error> {
+    let side = src.format.block_side();
+    let (a, b) = (src.extent(from.mip), dst.extent(to.mip));
+    let cut = |want: u32, ao: u32, ae: u32, bo: u32, be: u32| -> Result<u32, Error> {
+        let (left, right) = (ae.saturating_sub(ao), be.saturating_sub(bo));
+        let cut = want.min(left).min(right);
+        // Vulkan takes whole blocks, or an extent that reaches the edge of both mips.
+        if (cut == want && cut.is_multiple_of(side)) || (cut == left && cut == right) {
+            Ok(cut)
+        } else {
+            Err(Error::Texture(
+                "a compressed mip smaller than its block cannot be copied to another size",
+            ))
+        }
+    };
+    let volume = src.kind == ImageKind::D3;
+    let subresource = |mip, layers: Range<u32>| vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: mip,
+        base_array_layer: layers.start,
+        layer_count: layers.end.saturating_sub(layers.start),
+    };
+    let offset = |at: TexturePoint| {
+        offset_3d([
+            at.origin[0],
+            at.origin[1],
+            if volume { at.origin[2] } else { 0 },
+        ])
+    };
+    Ok(vk::ImageCopy {
+        src_subresource: subresource(from.mip, layer_range(src, from, size)),
+        src_offset: offset(from)?,
+        dst_subresource: subresource(to.mip, layer_range(dst, to, size)),
+        dst_offset: offset(to)?,
+        extent: vk::Extent3D {
+            width: cut(size[0], from.origin[0], a[0], to.origin[0], b[0])?,
+            height: cut(size[1], from.origin[1], a[1], to.origin[1], b[1])?,
+            depth: if volume { size[2] } else { 1 },
+        },
+    })
+}
+
+/// Where the last byte a copy reads or writes ends in its buffer.
+fn buffer_end(spec: &TextureSpec, layout: BufferLayout, size: [u32; 3]) -> Option<u64> {
+    let side = spec.format.block_side();
+    let block = u64::from(spec.format.block_size());
+    let row = u64::from(size[0].div_ceil(side)).checked_mul(block)?;
+    let height = u64::from(size[1].div_ceil(side));
+    if !layout.offset.is_multiple_of(block)
+        || !layout.bytes_per_row.is_multiple_of(block)
+        || layout.bytes_per_row < row
+        || layout.rows_per_image < height
+    {
+        return None;
+    }
+    u64::from(size[2].checked_sub(1)?)
+        .checked_mul(layout.rows_per_image)?
+        .checked_add(height.checked_sub(1)?)?
+        .checked_mul(layout.bytes_per_row)?
+        .checked_add(row)?
+        .checked_add(layout.offset)
+}
+
+impl Device {
+    /// Validate a copy against the live textures and buffers before recording.
+    pub(super) fn check_image_copy(&self, copy: &ImageCopy) -> Result<(), Error> {
+        let textures = &self.dispatch.textures;
+        match *copy {
+            ImageCopy::FromBuffer(buffer, layout, at, size)
+            | ImageCopy::ToBuffer(at, buffer, layout, size) => {
+                let spec = textures.spec(at.texture)?;
+                let used = match copy {
+                    ImageCopy::FromBuffer(..) => spec.usage.copy_dst,
+                    _ => spec.usage.copy_src,
+                };
+                if !used {
+                    return Err(Error::Texture("the texture lacks the copy usage"));
+                }
+                check_region(spec, at, size)?;
+                let buffer = self.get(buffer)?;
+                if buffer_end(spec, layout, size).is_none_or(|end| end > buffer.size) {
+                    return Err(LAYOUT);
+                }
+                buffer_region(spec, layout, at, size).map(|_| ())
+            }
+            ImageCopy::Between(from, to, size) => {
+                let (src, dst) = (textures.spec(from.texture)?, textures.spec(to.texture)?);
+                if !src.usage.copy_src
+                    || !dst.usage.copy_dst
+                    || src.format != dst.format
+                    || src.kind != dst.kind
+                {
+                    return Err(Error::Texture(
+                        "textures of different formats or dimensions, or without the copy usage",
+                    ));
+                }
+                check_region(src, from, size)?;
+                check_region(dst, to, size)?;
+                if from.texture == to.texture && from.mip == to.mip {
+                    let (a, b) = (layer_range(src, from, size), layer_range(dst, to, size));
+                    if src.kind == ImageKind::D3 || (a.start < b.end && b.start < a.end) {
+                        return Err(Error::Texture("the copy overlaps itself"));
+                    }
+                }
+                image_region(src, from, dst, to, size).map(|_| ())
+            }
+        }
+    }
+
+    /// Create a texture. Its contents read as zero until written. Ids are never recycled.
+    #[allow(unsafe_code)]
+    pub fn create_texture(&mut self, spec: &TextureSpec) -> Result<u64, Error> {
+        const UNSUPPORTED: Error =
+            Error::Texture("the device does not support this format, size and usage");
+        if !spec.valid() {
+            return Err(Error::Texture("an invalid texture description"));
+        }
+        let spec = *spec;
+        let format = spec.format;
+        if format.compressed() {
+            let enabled = self.dispatch.textures.enabled;
+            if !(if format.astc() {
+                enabled.astc
+            } else {
+                enabled.bc
+            }) {
+                return Err(UNSUPPORTED);
+            }
+            if self.dispatch.textures.zero.is_none() {
+                let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+                let (zero, _) = self.allocate_flags(ZERO_BYTES, false, usage)?;
+                self.dispatch.textures.zero = Some(zero);
+            }
+        }
+        self.run(|d| {
+            let kind = match spec.kind {
+                ImageKind::D1 => vk::ImageType::TYPE_1D,
+                ImageKind::D2 => vk::ImageType::TYPE_2D,
+                ImageKind::D3 => vk::ImageType::TYPE_3D,
+            };
+            // Every image can be zeroed, so it is always a transfer destination.
+            let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            for (on, flag) in [
+                (spec.usage.sampled, vk::ImageUsageFlags::SAMPLED),
+                (spec.usage.storage, vk::ImageUsageFlags::STORAGE),
+                (
+                    spec.usage.attachment,
+                    if format.has_depth() {
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    } else {
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    },
+                ),
+            ] {
+                if on {
+                    usage |= flag;
+                }
+            }
+            let [width, height, depth] = spec.size;
+            let cube = spec.kind == ImageKind::D2
+                && width == height
+                && spec.layers() >= 6
+                && spec.samples == 1;
+            let flags = if cube {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            };
+            let samples = if spec.samples == 4 {
+                vk::SampleCountFlags::TYPE_4
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            };
+            let query = |format| {
+                // SAFETY: a live adapter of this instance and core enum values.
+                unsafe {
+                    d.adapter
+                        .runtime
+                        .instance
+                        .get_physical_device_image_format_properties(
+                            d.adapter.physical,
+                            format,
+                            kind,
+                            vk::ImageTiling::OPTIMAL,
+                            usage,
+                            flags,
+                        )
+                }
+            };
+            let mut raw_format = format.vk();
+            let mut caps = query(raw_format);
+            if format.has_stencil() && matches!(caps, Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)) {
+                raw_format = vk::Format::D24_UNORM_S8_UINT;
+                caps = query(raw_format);
+            }
+            let caps = match caps {
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Err(UNSUPPORTED),
+                other => other?,
+            };
+            let extent = vk::Extent3D {
+                width,
+                height,
+                depth: if spec.kind == ImageKind::D3 { depth } else { 1 },
+            };
+            if caps.max_extent.width < extent.width
+                || caps.max_extent.height < extent.height
+                || caps.max_extent.depth < extent.depth
+                || caps.max_array_layers < spec.layers()
+                || caps.max_mip_levels < spec.mips
+                || !caps.sample_counts.contains(samples)
+            {
+                return Err(UNSUPPORTED);
+            }
+            let subresources = u64::from(spec.mips)
+                .checked_mul(u64::from(spec.layers()))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Memory(0))?;
+            let mut layouts = Vec::new();
+            let mut pending = Vec::new();
+            for list in [&mut layouts, &mut pending] {
+                list.try_reserve_exact(subresources)
+                    .map_err(|_| Error::Memory(0))?;
+                list.resize(subresources, vk::ImageLayout::UNDEFINED);
+            }
+            let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
+            if d.allocation_count() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+                return Err(Error::Memory(0));
+            }
+            let state = &mut d.dispatch.textures;
+            state.images.try_reserve(1).map_err(|_| Error::Memory(0))?;
+            // A stream touches each live texture at most once.
+            let room = state.images.len().saturating_add(1);
+            state
+                .touched
+                .try_reserve(room.saturating_sub(state.touched.len()))
+                .map_err(|_| Error::Memory(0))?;
+            let id = next_id(&NEXT)?;
+            let info = vk::ImageCreateInfo::default()
+                .flags(flags)
+                .image_type(kind)
+                .format(raw_format)
+                .extent(extent)
+                .mip_levels(spec.mips)
+                .array_layers(spec.layers())
+                .samples(samples)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let allocated = d.allocated;
+            let max = d.adapter.max_alloc;
+            let memory = &d.adapter.memory;
+            let device = &d.raw;
+            // SAFETY: the format, type, usage, flags, extent, mips, layers and samples were
+            // queried above. The dedicated allocation matches the image's requirements and is
+            // bound at offset zero. Every failure destroys what was created.
+            let (raw, allocation, bytes) = unsafe {
+                let raw = device.create_image(&info, None)?;
+                let bound = (|| {
+                    let req = device.get_image_memory_requirements(raw);
+                    if req.size > max || allocated.checked_add(req.size).is_none_or(|t| t > BUDGET)
+                    {
+                        return Err(Error::Memory(req.size));
+                    }
+                    let mut local = 0u32;
+                    for (i, ty) in (0u32..).zip(
+                        memory
+                            .memory_types
+                            .iter()
+                            .take(usize::try_from(memory.memory_type_count).unwrap_or(0)),
+                    ) {
+                        if ty
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                        {
+                            local |= 1u32.checked_shl(i).unwrap_or(0);
+                        }
+                    }
+                    let preferred = vk::MemoryRequirements {
+                        memory_type_bits: req.memory_type_bits & local,
+                        ..req
+                    };
+                    let index = select_memory(memory, preferred, false, false)
+                        .or_else(|_| select_memory(memory, req, false, false))?;
+                    let allocation = device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(index),
+                        None,
+                    )?;
+                    if let Err(e) = device.bind_image_memory(raw, allocation, 0) {
+                        device.free_memory(allocation, None);
+                        return Err(Error::from(e));
+                    }
+                    Ok((allocation, req.size))
+                })();
+                match bound {
+                    Ok((allocation, bytes)) => (raw, allocation, bytes),
+                    Err(e) => {
+                        device.destroy_image(raw, None);
+                        return Err(e);
+                    }
+                }
+            };
+            d.allocated = d.allocated.saturating_add(bytes);
+            d.dispatch.textures.images.insert(
+                id,
+                Image {
+                    raw,
+                    memory: allocation,
+                    bytes,
+                    spec,
+                    format: raw_format,
+                    cube,
+                    layouts,
+                    pending,
+                    stamp: 0,
+                    last: 0,
+                    dead: false,
+                },
+            );
+            Ok(id)
+        })
+    }
+
+    /// Invalidate a texture and its views now and free them after their last submission.
+    pub fn release_texture(&mut self, id: u64) {
+        let state = &mut self.dispatch.textures;
+        if let Some(image) = state.images.get_mut(&id) {
+            image.dead = true;
+            for view in state.views.values_mut().filter(|v| v.texture == id) {
+                view.dead = true;
+            }
+        }
+        self.retire_images();
+    }
+
+    /// Create a view of a live texture.
+    #[allow(unsafe_code)]
+    pub fn create_texture_view(&mut self, texture: u64, spec: &ViewSpec) -> Result<u64, Error> {
+        const BAD: Error = Error::Texture("the view does not fit its texture");
+        let spec = *spec;
+        self.run(|d| {
+            let state = &mut d.dispatch.textures;
+            let image = state
+                .images
+                .get(&texture)
+                .filter(|i| !i.dead)
+                .ok_or(Error::ForeignOwner)?;
+            let [mip, mips] = spec.mips;
+            let [layer, layers] = spec.layers;
+            let inside = |base: u32, count: u32, total: u32| {
+                count > 0 && base.checked_add(count).is_some_and(|end| end <= total)
+            };
+            if !inside(mip, mips, image.spec.mips) || !inside(layer, layers, image.spec.layers()) {
+                return Err(BAD);
+            }
+            let kind = image.spec.kind;
+            let fits = match spec.kind {
+                ViewKind::D1 => kind == ImageKind::D1 && layers == 1,
+                ViewKind::D2 => kind == ImageKind::D2 && layers == 1,
+                ViewKind::D2Array => kind == ImageKind::D2 && image.spec.samples == 1,
+                ViewKind::Cube => image.cube && layers == 6,
+                ViewKind::CubeArray => image.cube && state.cube_array && layers.is_multiple_of(6),
+                ViewKind::D3 => kind == ImageKind::D3,
+            };
+            if !fits {
+                return Err(BAD);
+            }
+            let format = image.spec.format;
+            let aspect = match spec.aspect {
+                ViewAspect::All => format.aspects(),
+                ViewAspect::Depth if format.has_depth() => vk::ImageAspectFlags::DEPTH,
+                ViewAspect::Stencil if format.has_stencil() => vk::ImageAspectFlags::STENCIL,
+                ViewAspect::Depth | ViewAspect::Stencil => return Err(BAD),
+            };
+            if state.views.len() >= MAX_VIEWS {
+                return Err(Error::Memory(0));
+            }
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image.raw)
+                .format(image.format)
+                .view_type(match spec.kind {
+                    ViewKind::D1 => vk::ImageViewType::TYPE_1D,
+                    ViewKind::D2 => vk::ImageViewType::TYPE_2D,
+                    ViewKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+                    ViewKind::Cube => vk::ImageViewType::CUBE,
+                    ViewKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                    ViewKind::D3 => vk::ImageViewType::TYPE_3D,
+                })
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: mip,
+                    level_count: mips,
+                    base_array_layer: layer,
+                    layer_count: layers,
+                });
+            state.views.try_reserve(1).map_err(|_| Error::Memory(0))?;
+            let id = next_id(&NEXT)?;
+            // SAFETY: a live image of this device; the view type, format, aspect and ranges
+            // were checked against it above.
+            let raw = unsafe { d.raw.create_image_view(&info, None) }?;
+            state.views.insert(
+                id,
+                View {
+                    raw,
+                    texture,
+                    spec,
+                    last: 0,
+                    dead: false,
+                },
+            );
+            Ok(id)
+        })
+    }
+
+    /// Invalidate a view now and free it after its last submission.
+    pub fn release_texture_view(&mut self, id: u64) {
+        if let Some(view) = self.dispatch.textures.views.get_mut(&id) {
+            view.dead = true;
+        }
+        self.retire_images();
+    }
+
+    /// Create a sampler.
+    #[allow(unsafe_code)]
+    pub fn create_sampler(&mut self, spec: &SamplerSpec) -> Result<u64, Error> {
+        let spec = *spec;
+        let [min, max] = spec.lod;
+        if !(min.is_finite() && max.is_finite() && min >= 0.0 && max >= min) {
+            return Err(Error::Texture("an invalid level of detail range"));
+        }
+        self.run(|d| {
+            let limits = d.adapter.props.limits;
+            let most = usize::try_from(limits.max_sampler_allocation_count)
+                .unwrap_or(usize::MAX)
+                .min(MAX_SAMPLERS);
+            let state = &mut d.dispatch.textures;
+            if state.samplers.len() >= most {
+                return Err(Error::Memory(0));
+            }
+            state
+                .samplers
+                .try_reserve(1)
+                .map_err(|_| Error::Memory(0))?;
+            let filter = |linear| {
+                if linear {
+                    vk::Filter::LINEAR
+                } else {
+                    vk::Filter::NEAREST
+                }
+            };
+            let address = spec.address.map(|a| match a {
+                Address::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                Address::Repeat => vk::SamplerAddressMode::REPEAT,
+                Address::MirrorRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            });
+            let [mag, minify, mip] = spec.linear;
+            let anisotropy = f32::from(spec.anisotropy).min(limits.max_sampler_anisotropy);
+            let mut info = vk::SamplerCreateInfo::default()
+                .mag_filter(filter(mag))
+                .min_filter(filter(minify))
+                .mipmap_mode(if mip {
+                    vk::SamplerMipmapMode::LINEAR
+                } else {
+                    vk::SamplerMipmapMode::NEAREST
+                })
+                .address_mode_u(address[0])
+                .address_mode_v(address[1])
+                .address_mode_w(address[2])
+                .anisotropy_enable(state.anisotropy && anisotropy > 1.0)
+                .max_anisotropy(anisotropy)
+                .min_lod(min)
+                .max_lod(max);
+            if let Some(compare) = spec.compare {
+                info = info.compare_enable(true).compare_op(match compare {
+                    Compare::Never => vk::CompareOp::NEVER,
+                    Compare::Less => vk::CompareOp::LESS,
+                    Compare::Equal => vk::CompareOp::EQUAL,
+                    Compare::LessEqual => vk::CompareOp::LESS_OR_EQUAL,
+                    Compare::Greater => vk::CompareOp::GREATER,
+                    Compare::NotEqual => vk::CompareOp::NOT_EQUAL,
+                    Compare::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
+                    Compare::Always => vk::CompareOp::ALWAYS,
+                });
+            }
+            let id = next_id(&NEXT)?;
+            // SAFETY: core filter and address modes, a finite LOD range, and anisotropy only
+            // with the feature enabled and within the device limit.
+            let raw = unsafe { d.raw.create_sampler(&info, None) }?;
+            state.samplers.insert(
+                id,
+                Sampler {
+                    raw,
+                    comparison: spec.compare.is_some(),
+                    last: 0,
+                    dead: false,
+                },
+            );
+            Ok(id)
+        })
+    }
+
+    /// Invalidate a sampler now and free it after its last submission.
+    pub fn release_sampler(&mut self, id: u64) {
+        if let Some(sampler) = self.dispatch.textures.samplers.get_mut(&id) {
+            sampler.dead = true;
+        }
+        self.retire_images();
+    }
+
+    /// Free released textures, views and samplers whose submissions completed. A lost device
+    /// keeps them until teardown.
+    pub(super) fn retire_images(&mut self) {
+        if self.lost {
+            return;
+        }
+        let freed = self.dispatch.textures.retire(&self.raw, self.completed);
+        self.allocated = self.allocated.saturating_sub(freed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(kind: ImageKind, format: TexelFormat, size: [u32; 3], mips: u32) -> TextureSpec {
+        let usage = ImageUse::new(true, true, true, false, false);
+        TextureSpec::new(kind, format, size, mips, 1, usage)
+    }
+
+    #[test]
+    fn descriptions_are_checked_before_the_device() {
+        use TexelFormat as F;
+        assert!(spec(ImageKind::D2, F::Rgba8Unorm, [8, 4, 3], 4).valid());
+        for bad in [
+            spec(ImageKind::D2, F::Rgba8Unorm, [8, 4, 3], 5),
+            spec(ImageKind::D2, F::Rgba8Unorm, [8, 0, 1], 1),
+            spec(ImageKind::D1, F::Rgba8Unorm, [8, 2, 1], 1),
+            spec(ImageKind::D3, F::Bc7RgbaUnorm, [8, 8, 8], 1),
+            spec(ImageKind::D2, F::Bc7RgbaUnorm, [6, 8, 1], 1),
+            spec(ImageKind::D3, F::Depth32Float, [8, 8, 8], 1),
+        ] {
+            assert!(!bad.valid(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn regions_and_layouts_are_checked() -> Result<(), Error> {
+        let bc = spec(ImageKind::D2, TexelFormat::Bc7RgbaUnorm, [8, 8, 2], 4);
+        let at = |mip, x, y, z| TexturePoint::new(1, mip, [x, y, z]);
+        // Mip 2 is 2 by 2 texels, one physical block.
+        assert!(check_region(&bc, at(2, 0, 0, 0), [4, 4, 2]).is_ok());
+        for (from, size) in [
+            (at(2, 0, 0, 0), [8, 4, 1]),
+            (at(0, 2, 0, 0), [4, 4, 1]),
+            (at(0, 0, 0, 1), [4, 4, 2]),
+            (at(4, 0, 0, 0), [4, 4, 1]),
+            (at(0, u32::MAX - 3, 0, 0), [4, 4, 1]),
+        ] {
+            assert!(check_region(&bc, from, size).is_err(), "{from:?} {size:?}");
+        }
+        let layout = BufferLayout::new(16, 256, 2);
+        // Two slices of one block row: one stride of two rows, then one block.
+        assert_eq!(buffer_end(&bc, layout, [4, 4, 2]), Some(16 + 512 + 16));
+        for (layout, size) in [
+            (BufferLayout::new(8, 256, 2), [4, 4, 1]),
+            (BufferLayout::new(0, 8, 2), [4, 4, 1]),
+            (BufferLayout::new(0, 256, u64::MAX), [4, 4, 2]),
+        ] {
+            assert_eq!(buffer_end(&bc, layout, size), None, "{layout:?}");
+        }
+        // The extent is cut at the real edge of a small mip.
+        let (region, layers) = buffer_region(&bc, layout, at(2, 0, 0, 0), [4, 4, 2])?;
+        assert_eq!(
+            (region.image_extent.width, region.image_extent.height),
+            (2, 2)
+        );
+        assert_eq!(
+            (region.buffer_row_length, region.buffer_image_height),
+            (64, 8)
+        );
+        assert_eq!(layers, 0..2);
+        // Mips of different real sizes with the same blocks cannot copy into each other.
+        assert!(image_region(&bc, at(2, 0, 0, 0), &bc, at(2, 0, 0, 1), [4, 4, 1]).is_ok());
+        assert!(image_region(&bc, at(3, 0, 0, 0), &bc, at(2, 0, 0, 1), [4, 4, 1]).is_err());
+        Ok(())
+    }
+
+    /// A failed queue submission leaves every layout as the last accepted one left it, and
+    /// the private zero buffer cannot be released by a caller.
+    #[test]
+    #[ignore = "requires Vulkan 1.2 with timelines"]
+    fn failed_submission_keeps_layouts() -> Result<(), Error> {
+        use super::super::{FAILURE, Fault};
+        use crate::{Command, Loader};
+        let adapter = Loader::load()?
+            .try_adapters()?
+            .into_iter()
+            .next()
+            .ok_or(Error::Unavailable)?;
+        let compression = adapter.compression();
+        let mut d = adapter.open_with_features(Default::default(), compression)?;
+        let usage = ImageUse::new(true, true, false, false, false);
+        let rgba = TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [4, 4, 1],
+            1,
+            1,
+            usage,
+        );
+        let (first, second) = (d.create_texture(&rgba)?, d.create_texture(&rgba)?);
+        let source = d.allocate(64)?;
+        let out = d.allocate(64)?;
+        let rows = BufferLayout::new(0, 16, 4);
+        let upload = |texture| Command::ToTexture {
+            src: source,
+            layout: rows,
+            dst: TexturePoint::new(texture, 0, [0; 3]),
+            size: [4, 4, 1],
+        };
+        let download = |texture| Command::FromTexture {
+            src: TexturePoint::new(texture, 0, [0; 3]),
+            dst: out,
+            layout: rows,
+            size: [4, 4, 1],
+        };
+        d.write(source, 0, &[7; 64])?;
+        d.submit_commands(&[upload(first)], &[], 1)?;
+        let layouts = |d: &Device, id| {
+            d.dispatch
+                .textures
+                .images
+                .get(&id)
+                .map(|i| i.layouts.clone())
+        };
+        let before = (layouts(&d, first), layouts(&d, second));
+        assert!(
+            before
+                == (
+                    Some(vec![vk::ImageLayout::TRANSFER_DST_OPTIMAL]),
+                    Some(vec![vk::ImageLayout::UNDEFINED])
+                )
+        );
+        FAILURE.set(Some(Fault::Submit));
+        assert!(matches!(
+            d.submit_commands(&[download(first), upload(second)], &[], 2),
+            Err(Error::Memory(0))
+        ));
+        assert!((layouts(&d, first), layouts(&d, second)) == before);
+        // The untouched texture still reads as zero, the written one as written.
+        d.submit_commands(&[download(second)], &[], 2)?;
+        assert_eq!(d.read(out, 0, 64)?, [0; 64]);
+        d.submit_commands(&[download(first)], &[], 3)?;
+        assert_eq!(d.read(out, 0, 64)?, [7; 64]);
+        if compression.bc {
+            let bc = TextureSpec::new(
+                ImageKind::D2,
+                TexelFormat::Bc1RgbaUnorm,
+                [8, 8, 1],
+                1,
+                1,
+                usage,
+            );
+            d.create_texture(&bc)?;
+            let zero = d.dispatch.textures.zero.ok_or(Error::Invalid)?;
+            d.release(zero);
+            assert!(d.get(zero).is_ok(), "the zero buffer is private");
+        }
+        // Released while submitted work may still use it: freed once that work completed.
+        let before = d.allocation_count();
+        d.submit_commands(&[upload(first)], &[], 4)?;
+        d.release_texture(first);
+        assert!(matches!(
+            d.submit_commands(&[upload(first)], &[], 5),
+            Err(Error::ForeignOwner)
+        ));
+        d.poll(Some(4))?;
+        assert_eq!(d.allocation_count(), before.saturating_sub(1));
+        Ok(())
+    }
+}

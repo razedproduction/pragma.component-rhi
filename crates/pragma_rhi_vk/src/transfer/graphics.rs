@@ -246,8 +246,12 @@ impl Adapter {
         vertices: &[u8],
     ) -> Result<Prepared, Error> {
         scene.validate(vertices.len())?;
-        let mut device =
-            self.open_profile(super::TileFeatures::default(), scene == Scene::Quad, false)?;
+        let mut device = self.open_profile(
+            super::TileFeatures::default(),
+            Default::default(),
+            scene == Scene::Quad,
+            false,
+        )?;
         let (id, _) = device.allocate_profile(65536, false, true, true)?;
         if !vertices.is_empty() {
             device.write(id, VERTICES, vertices)?;

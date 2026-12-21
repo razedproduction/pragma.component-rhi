@@ -1,0 +1,1 @@
+texsample.slang -entry main -target spirv -profile spirv_1_5 -o texsample.spv -reflection-json texsample.json -depfile deps

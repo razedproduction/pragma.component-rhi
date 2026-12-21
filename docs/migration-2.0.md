@@ -175,3 +175,17 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Destroy groups first, then buffers.
 - **Verify.** `native_destroy_while_pending`, `*_rejects_binding_mismatches`.
 - **Status.** open.
+
+## V5b part A entries (native textures)
+
+### L-22 Leaf binding and group types carry textures and samplers
+
+- **Change.** In the unpublished `pragma_rhi_vk`, `LayoutBinding::kind` is now
+  `BindingKind` (was `BufferKind`), `GroupEntry` holds `resource: GroupResource` (was
+  `buffer`, `offset`, `size`), `Command` gains the texture copies, `ComputeLimits` gains the
+  image and sampler limits, `Access` gains `Sampled`, `Sampler` and `StorageImage`, and
+  `Error` gains `Texture`. `LayoutBinding::new` and `GroupEntry::new` are unchanged.
+- **Affects.** Direct users of the leaf (none among the consumers).
+- **Rework.** Match on the new enums; build entries with the constructors.
+- **Verify.** `crates/pragma_rhi_vk/tests/dispatch.rs`.
+- **Status.** open.
