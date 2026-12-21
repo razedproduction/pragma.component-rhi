@@ -75,15 +75,14 @@ fn measure<T>(op: impl FnOnce() -> T) -> (T, usize, usize) {
     )
 }
 
+/// One test: another test thread releasing memory during the window would lower the live
+/// count below its base.
 #[test]
-fn meter_tracks_live_bytes() {
+fn meter_tracks_live_bytes_and_process_memory_is_measured() -> Result<(), Box<dyn std::error::Error>>
+{
     let (bytes, n, peak) = measure(|| vec![0u8; 4096]);
     assert_eq!(std::hint::black_box(bytes).len(), 4096);
     assert!(n > 0 && peak >= 4096);
-}
-
-#[test]
-fn process_memory_is_measured() -> Result<(), Box<dyn std::error::Error>> {
     let memory = process_memory().ok_or("process memory unavailable")?;
     assert!(memory.peak_resident >= memory.resident && memory.resident > 0);
     Ok(())
@@ -295,10 +294,7 @@ fn matched() -> Result<(), Box<dyn std::error::Error>> {
                 let mut device =
                     adapter.request_device_with_features(&DeviceDescriptor::default(), features)?;
                 if timed {
-                    let support = device.enable_pass_timing(&PassTimingDescriptor {
-                        max_passes: 1,
-                        slots: 4,
-                    })?;
+                    let support = device.enable_pass_timing(&PassTimingDescriptor::new(1, 4))?;
                     println!("{name} wgpu timestamps={support:?}");
                 }
                 Some(device)
