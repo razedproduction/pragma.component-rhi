@@ -417,14 +417,23 @@ buffers per slot. Each later submission that finds a free slot records the
 open frame, every render and compute pass by command buffer and position,
 and CPU phases: validation and translation, backend execution, backend
 recording and the queue call alone. wgpu writes beginning- and end-of-pass
-timestamps for the first `max_passes` passes, resolves and copies them in an
-extra command buffer and maps the copy after submission.
+timestamps for the first `max_passes` passes of the caller's buffers (never
+uploads), resolves and copies them at the end of the last command buffer and
+maps the copy only after the queue accepted the submission. A rejected
+submission or a failed readback returns the slot to idle and the ring goes
+on. The backend counts the passes it timed; when that differs from the
+facade's pass list every time in the report is `Missed`.
 `Device::poll_pass_times` delivers the oldest finished report without
 blocking and swaps storage with the caller's report, so steady-state delivery
-does not allocate. A full ring counts skipped submissions instead of growing.
-Pass times are `Measured` (zero is valid), `Unsupported` (Null, native,
-adapters without timestamps or devices without the feature) or `Missed`.
-Null never synthesizes a zero. The clock is read only while timing is on.
+does not allocate; submissions with timing on still allocate inside wgpu.
+A full ring counts skipped submissions instead of growing; the count goes to
+the next report that gets a slot. Pass times are `Measured` (zero is valid),
+`Unsupported` (Null, native, adapters without timestamps or devices without
+the feature) or `Missed`: a failed readback, a count mismatch, an unwritten
+pair or an interval that is reversed or longer than half the 36-bit range
+wgpu guarantees. Intervals are taken modulo 2^36, so bits above the valid
+ones do not matter. Null never synthesizes a zero. The clock is read only
+while timing is on.
 
 `Device::memory_report` returns wgpu's allocator totals (live
 sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and
