@@ -710,7 +710,8 @@ Use a standalone consumer before integrating any solver.
       Demonstrate safe reuse, rejection and independent reset. An in-memory
       fallback alone leaves persistence unverified. *Reuse is demonstrated on
       GTX 650 only; lavapipe returns no cache data. Provenance rests on the
-      trust model in decision #50 and needs the owner's review.*
+      trust model in decision #50; the residual risk is owner-accepted on
+      2026-12-21 (no keyed MAC).*
 
 ### V4 local review — 2026-12-21
 
@@ -827,7 +828,9 @@ Use a standalone consumer before integrating any solver.
   directory can feed arbitrary bytes to the driver. Mitigation is the
   caller's duty to place the directory in an owner-only location (ACL or
   mode 0700), which `DriverCache::open` cannot enforce and only verifies to
-  be a plain directory. A keyed MAC is an owner decision, pending.
+  be a plain directory. Owner decision 2026-12-21: no keyed MAC or signing;
+  the keyless FNV-1a integrity check stays and this residual risk is
+  accepted by the owner.
 - Gaps and caveats. Linux surfaces are unverified at run time. Device loss
   is injected, not a real TDR. No hardware produced an acquire timeout
   (GTX 650 under DWM and lavapipe never starve the swapchain, also with a
@@ -836,10 +839,8 @@ Use a standalone consumer before integrating any solver.
   through the probe texel, not a screen capture. `VK_EXT_swapchain_maintenance1`
   is not used. Tests need an interactive desktop session. No new failure
   injection inside pipeline creation was added beyond the existing scan hooks.
-- Open questions for the coordinator. (1) Is the provenance model of
-  decision #50 (own writer, atomic whole entries, identity and checksum,
-  per-user directory, no defense against a hostile writer) acceptable, or
-  must entries be signed with a per-user key? (2) The facade surface API for
+- Open questions for the coordinator. (1) Answered 2026-12-21: the
+  provenance model of decision #50 is accepted without signing. (2) The facade surface API for
   native devices belongs to V5 once native textures exist. (3) The presenting
   adapter list is a separate instance from `try_adapters`; surfaces are
   foreign across them by design.
