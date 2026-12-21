@@ -908,6 +908,86 @@ Use a standalone consumer before integrating any solver.
 | Missing compiler on a miss, timeout or bad output | Bounded failure with diagnostics, retry succeeds after repair |
 | Steady gameplay | No compiler launches or blocking compilation |
 
+### V5a local review: native resources, bindings and compute translator — 2026-12-22
+
+- Range `43561df..HEAD` on `codex/rhi-v5a` (from `codex/rhi-v4`, PRs #1 and #2
+  not merged). Commits `7197a7c` (leaf registry and translator, DECISIONS
+  #53) and `fc4392b` (facade, DECISIONS #54, `docs/migration-2.0.md`), plus
+  this record. Not pushed; no PR.
+- Scope. Only the first V5 checkbox is touched, and only in part: compute-only
+  startup without renderer, surface, texture or graphics object is verified;
+  shared compute and render buffers, the CPU and GPU crossover, the Physis
+  harness, renderer shader porting and the cache matrix are later V5 sessions
+  and stay unchecked.
+- API added. Leaf: `TrustedModule`, `Interface`, `Slot`, `Access`, `Command`,
+  `BufferUse`, `BufferKind`, `Stages`, `LayoutBinding`, `GroupEntry`,
+  `Error::Interface`, and on `Device` `allocate_buffer`, `create_set_layout`,
+  `create_pipeline_layout`, `create_compute_pipeline`, `create_bind_group`,
+  `release_group`, `submit_commands`. Facade: `ComputePass::dispatch_workgroups_indirect`,
+  `RhiError::UntrustedShader`, native re-exports `TrustedModule`,
+  `TrustedAccess`, `TrustedInterface`.
+- API impact and breaks (all in `docs/migration-2.0.md`, L-09 to L-15). Native
+  `create_shader_module` accepts only registry modules (WGSL rejected);
+  native supports buffers and compute only; no push constants; pipelines are
+  built synchronously on native; counts of 256 layouts and pipelines and 4096
+  groups; Null runs no kernel. cargo-semver-checks finds no source break
+  (229 passed, default and `native` features): the new error variant is
+  `#[non_exhaustive]` and the new method is additive, so the break is
+  behavioural and the 2.0 version bump is the coordinator's decision.
+- Unsafe. `transfer/dispatch.rs` is new with 7 sites (#53); `transfer.rs` stays
+  at 26 and `lib.rs` at 2 (flags and usage fields are safe code). The audit
+  against the V4 `layers.toml` reports 87 occurrences in 10 files (80 before).
+  `pragma_rhi` keeps `#![forbid(unsafe_code)]`. Each block has a `// SAFETY:`
+  comment. Host Miri on the leaf lib: 19 passed, 6 ignored (hardware).
+- Kernels. `reduce`, `scanblock`, `scanadd` and `particle` are reviewed
+  sources reproduced byte for byte by `tools/package_slang.py` (Slang
+  2026.24.2) and validated by `spirv-val --target-env vulkan1.2` (CI list
+  extended). Bounds argument per kernel in `docs/architecture.md`.
+- Hardware evidence (Windows 10). `tests/compute.rs`: native equals the CPU
+  oracle for reduce, multi-level scan and three particle steps (direct and
+  indirect) at 2^8 to 2^20 words plus 257, 1000, 65537 and 300001 words, on
+  GTX 650 and on lavapipe; destroy of groups and buffers while 64 dispatches
+  are pending retires cleanly and the handles are stale at once; unregistered
+  words and WGSL are refused on native. Binding mismatches (usage, missing
+  binding, layout vs module interface, read-only vs writable, dynamic offset
+  count, alignment and range, workgroup count, indirect usage, alignment and
+  bounds, destroyed group, a group pinning its buffers and layout) are rejected
+  with the same errors on Null and native. `tests/dispatch.rs` (leaf): the
+  particle kernel step, dedupe of layouts and pipelines, rejected streams that
+  consume no submission index, release while pending, foreign device ids.
+- Validation. `target/v5a-vv.sh` (not committed; adapted from the V4 script)
+  ran leaf lib, `dispatch`, `driver_cache`, `recovery`, `presentation` and
+  facade `compute` and `headless` with `--include-ignored` under
+  synchronization validation on GTX 650 and lavapipe: all exit 0 and
+  `tools/check_validation.py` reports validation active and no errors. The
+  first run found an outdated `headless` assertion (an empty native compute
+  pass is now valid); it now uses a pipeline-less dispatch instead.
+- Checks: fmt; clippy `-D warnings` all targets for the facade with none,
+  native, wgpu and all features and for the leaf, Linux target clippy of the
+  leaf; workspace tests (all features) and the four feature combinations of
+  the CI job (117, 122, 119 and 125 passed; no wgpu in the native tree);
+  rustdoc `-D warnings`; MSRV 1.88 tests and doctests; cargo-deny (advisories,
+  bans, licenses, sources ok; one unmatched-license warning, already present);
+  audit; Miri; semver-checks against `43561df`.
+- Null bench gate, three rounds against `43561df`: every measurement ok.
+  `recording/encode_copies/1000` read 1.135 with a limit of 1.596 (the
+  rounds disagreed widely; it runs no compute path); the rest are within
+  0.986 to 1.032; runner noise 0.3%. `size_of::<Op>()` still satisfies
+  `MAX_OP_BYTES` (the test passes).
+- Gaps. Null does not execute shaders, so "native = Null = CPU oracle" is met
+  as native equals the oracle and Null accepts and rejects identically with
+  byte-exact transfers (open question 1). Indirect counts produced on the GPU
+  are not clamped. No push constants. Barriers are one global memory
+  dependency per data-moving command, not per range. Native pipelines are
+  created synchronously. One descriptor pool per bind group. Linux is
+  compile-checked only. No cost measurement of native dispatch yet (the V5
+  crossover item).
+- Open questions for the coordinator. (1) Confirm the Null interpretation
+  above, or ask for a reference interpreter on Null. (2) Whether to clamp
+  GPU-produced indirect counts in V5b with a device-side check. (3) Version
+  bump policy for the behavioural break (2.0 now or at V6). (4) Whether
+  consumers should get per-group pool batching before V5b.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
