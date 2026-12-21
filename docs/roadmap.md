@@ -514,9 +514,36 @@ Use a standalone consumer before integrating any solver.
   test harness teardown reported a Stacked Borrows violation in
   std/sys/alloc/windows.rs:189, reproduced with System alone and a
   trivial test. No Vulkan execution under Miri.
+- Matched cost run on 7c5106e with the release profile. Ran
+  `golden_cost` three times per ICD: Triangles, Blend and sRGB at
+  64x64, 31 timed rounds after one warm-up and the median of each.
+  The table gives the middle of the three run medians in µs. Every
+  round compared full bytes.
+
+  | Adapter | Scene | wgpu submit | native submit | native GPU |
+  |---|---|---|---|---|
+  | GTX 650 | Triangles | 72.2 | 22.4 | 12.0 |
+  | GTX 650 | Blend | 73.0 | 22.3 | 12.0 |
+  | GTX 650 | sRGB | 72.7 | 22.6 | 12.0 |
+  | lavapipe | Triangles | 54.5 | 3.2 | 263.7 |
+  | lavapipe | Blend | 63.9 | 3.2 | 297.1 |
+  | lavapipe | sRGB | 62.0 | 3.2 | 339.9 |
+
+  The windows differ. wgpu `submit_ref` includes facade validation,
+  translation and wgpu recording. Native times only `vkQueueSubmit` of
+  the resident batch, so that column is the driver submission cost.
+  This is not a provider speed ratio. Native GPU covers the draw and
+  image copy. The facade has no timestamps, so wgpu GPU time is absent.
+  Rust heap per frame, including readback: wgpu 126 allocations and a
+  33171-byte peak, native one allocation and 16384 bytes, on both ICDs.
+  Each native scene holds 81920 bytes of Vulkan memory. The facade
+  reports no wgpu device memory. Process driver heaps are unmeasured.
+  Null `submission` smoke: 1000 draws 55.0 µs, 1000 copies 359.0 µs,
+  frame 53.4 µs, HashMap reference 54.6 µs. No library code changed.
 - Gaps include Linux GPU and hosted CI runs, renderer FrameReport delivery,
   arbitrary draw streams, validated bundles and cross-component asset and
-  pose tests. No presentation, recovery or shared-device integration here.
+  pose tests. The cost item stays open for wgpu GPU time, wgpu device
+  memory, process driver heaps and an equal-work submission window. No presentation, recovery or shared-device integration here.
 
 ## V4 — Presentation, device loss and driver cache
 
