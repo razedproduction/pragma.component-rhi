@@ -468,7 +468,7 @@ Use a standalone consumer before integrating any solver.
 - [x] Compare both Vulkan providers on the same lavapipe runner. Repeat on
       fresh resources. Investigate every difference before changing hashes.
       Use reviewed CI artifacts per decision #26. Keep WARP results separate.
-- [ ] Compare CPU submission, GPU time where available, allocations and peak
+- [x] Compare CPU submission, GPU time where available, allocations and peak
       memory on matched hardware and workloads. Retain the Null benchmark
       gate and report driver costs separately.
 
@@ -544,6 +544,84 @@ Use a standalone consumer before integrating any solver.
   arbitrary draw streams, validated bundles and cross-component asset and
   pose tests. The cost item stays open for wgpu GPU time, wgpu device
   memory, process driver heaps and an equal-work submission window. No presentation, recovery or shared-device integration here.
+
+### V3 cost closure — 2026-12-21
+
+- Implementation `b6b8362..ca78f1f` on `codex/rhi-v3`: 8b0caf7 times the
+  native golden render pass alone, 01495bc adds facade pass timing and
+  memory reports, ca78f1f reworks the harness. Decision #47.
+- API (additive, semver-checks against 1f0ef4e: 202 pass, no update
+  required): `DeviceFeatures::PASS_TIMESTAMPS`, `Device::timestamp_support`,
+  `enable_pass_timing`, `poll_pass_times` and `memory_report`, with
+  `PassTimingDescriptor`, `PassTimes`, `PassTiming`, `PassKind`,
+  `PassTime`, `SubmitCpuTime`, `TimestampSupport`, `MemoryReport`,
+  `MAX_TIMED_PASSES` and `MAX_TIMING_SLOTS`. Reports carry submission,
+  open frame, buffer and pass position, kind, CPU phases and
+  `Measured`, `Unsupported` or `Missed`. Null and native report
+  `Unsupported`, never a zero. Leaf `Output` gains `pass_ns`.
+- Equal windows. wgpu `queue` is `wgpu::Queue::submit` alone, compared
+  with native `vkQueueSubmit` of the resident batch. wgpu `submit` adds
+  validation and translation (`validate`), recording (`record`), error
+  scopes and bookkeeping. Native records once at prepare, so it has no
+  per-frame recording cost. GPU pass time on both uses pass-boundary
+  timestamps at TOP_OF_PIPE and BOTTOM_OF_PIPE; native `GPU all` also
+  covers transitions and the image copy. `tools/golden_cost.py` ran three
+  matched runs per ICD plus one process per provider. Middle of the run
+  medians in µs, every round compared full bytes, and single-provider
+  hashes matched the matched runs.
+
+  | Adapter | Scene | wgpu submit | validate | record | queue | native queue | wgpu GPU pass | native GPU pass | native GPU all |
+  |---|---|---|---|---|---|---|---|---|---|
+  | GTX 650 | Triangles | 96.8 | 2.7 | 41.1 | 48.7 | 22.2 | 3.3 | 6.7 | 16.8 |
+  | GTX 650 | Blend | 104.1 | 3.0 | 43.4 | 50.8 | 23.5 | 3.4 | 4.7 | 14.5 |
+  | GTX 650 | sRGB | 96.8 | 2.7 | 40.5 | 49.2 | 22.0 | 3.5 | 4.7 | 14.6 |
+  | lavapipe | Triangles | 74.7 | 4.4 | 45.0 | 20.1 | 3.1 | 220.9 | 217.7 | 312.9 |
+  | lavapipe | Blend | 73.4 | 4.3 | 43.6 | 19.8 | 3.2 | 228.8 | 234.7 | 328.6 |
+  | lavapipe | sRGB | 75.7 | 4.7 | 45.3 | 20.0 | 3.1 | 260.5 | 258.9 | 349.4 |
+
+  GTX 650 native GPU times are bimodal between runs (pass 4.0–7.0,
+  all 13.2–21.2), likely clock states; lavapipe pass times agree within
+  3%. Timing on costs wgpu 23–30 µs per submit on GTX 650 and 12–20 µs on
+  lavapipe and 32 Rust allocations: with `PRAGMA_COST_TIMING=off` three
+  runs gave 72.3/73.8/73.4 and 54.5/61.8/56.1 µs and 126 allocations,
+  matching the previous record. Rust heap per round with timing: wgpu 158
+  allocations and a 33171-byte peak, native one and 16384, on both ICDs.
+- Memory. wgpu allocator after each scene: GTX 650 1.59–1.72 MB live in
+  402653184 reserved bytes, lavapipe 1.59–1.62 MB in 67108864. The first
+  scene adds 1064960 bytes including one-time staging, later scenes
+  65792 (GTX 650) and about 16500 (lavapipe). Each native scene holds 81920
+  bytes in its private device. Process memory, Windows working set and
+  commit via PowerShell, one provider per process:
+
+  | ICD | Process | peak WS | peak private | end WS | end private |
+  |---|---|---|---|---|---|
+  | GTX 650 | wgpu | 188.6 MiB | 437.2 MiB | 182.4 MiB | 398.4 MiB |
+  | GTX 650 | native | 59.2 MiB | 53.8 MiB | 53.6 MiB | 47.4 MiB |
+  | lavapipe | wgpu | 65.8 MiB | 113.7 MiB | 46.8 MiB | 13.4 MiB |
+  | lavapipe | native | 63.8 MiB | 71.4 MiB | 48.8 MiB | 16.6 MiB |
+
+  Each process starts at 6.4 MiB working set and 1.3 MiB private. The
+  NVIDIA wgpu commit includes host-visible allocator blocks. Combined
+  runs peaked at 206.8 and 459.5 MiB (GTX 650), 90.3 and 154.2 MiB
+  (lavapipe).
+- Checks: fmt; clippy all targets and features `-D warnings`, also
+  no-default, native and default feature sets; workspace tests; provider
+  matrix (none, native, wgpu, both) and no wgpu in the native tree;
+  `rhi_sim --null`; rustdoc; MSRV 1.88 tests and doctests; audit against
+  the main layers with 51 unsafe occurrences, unchanged; cargo-deny
+  advisories, bans, licenses and sources; host Miri 11 leaf tests.
+  cargo-audit is not installed; cargo-deny covered advisories. Ignored
+  timing tests passed on GTX 650 and lavapipe through wgpu, and on native.
+  The leaf suite passed 15 of 15 per ICD with synchronization validation
+  active and no messages (`check_validation.py`).
+- Null bench gate against b6b8362: three rounds flagged
+  `recording/encode_draws/1000` at 1.22 (7.38 to 9.04 µs). The recording
+  code is unchanged. Five rounds passed every measurement with it at
+  1.09; submit_draws 1.02, frame_draws 1.01, submit_copies 0.94.
+- Gaps: Linux GPU and hosted CI runs, so procfs process memory is
+  untested on hardware. Linux reports no peak private bytes. Driver
+  heaps are per process, not per allocation. No D3D12 timing run. The
+  renderer FrameReport and profiler P3 integration remain consumer work.
 
 ## V4 — Presentation, device loss and driver cache
 
