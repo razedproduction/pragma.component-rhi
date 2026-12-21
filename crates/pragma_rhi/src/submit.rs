@@ -1277,8 +1277,12 @@ impl Device {
         // Pass timing (DECISIONS.md #47) reads the clock only when enabled.
         let started = self.timing.as_mut().map(crate::timing::Timing::start);
         if let Err(err) = self.submit_timed(uploads, buffers, index, started) {
-            if let (Some(started), Some(timing)) = (started, self.timing.as_mut()) {
-                timing.abandon(started);
+            let slot = match (started, self.timing.as_mut()) {
+                (Some(started), Some(timing)) => timing.abandon(started),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                self.backend.reset_timestamps(slot);
             }
             return Err(err);
         }
@@ -1323,7 +1327,12 @@ impl Device {
         }
         let mut probe = match (started, self.timing.as_ref()) {
             (Some(started), Some(timing)) => {
-                Some((started, std::time::Instant::now(), timing.probe(&started)))
+                let first = usize::from(uploads.is_some());
+                Some((
+                    started,
+                    std::time::Instant::now(),
+                    timing.probe(&started, first),
+                ))
             }
             _ => None,
         };

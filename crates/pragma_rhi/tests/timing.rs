@@ -99,10 +99,7 @@ fn null_delivers_identity_late_and_in_order() -> Result {
 fn full_ring_skips_and_counts() -> Result {
     let mut device = null(0)?;
     let view = target(&mut device)?;
-    device.enable_pass_timing(&PassTimingDescriptor {
-        max_passes: 1,
-        slots: 1,
-    })?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
     let first = device.submit([passes(view, "a")])?;
     device.submit([passes(view, "b")])?;
     device.submit([passes(view, "c")])?;
@@ -114,15 +111,16 @@ fn full_ring_skips_and_counts() -> Result {
     let mut report = PassTimes::default();
     assert!(device.poll_pass_times(&mut report)?);
     assert_eq!(report.submission(), Some(first));
-    assert_eq!(report.skipped_submissions(), 2);
+    // Skips after the first slotted submission belong to the next report.
+    assert_eq!(report.skipped_submissions(), 0);
     assert_eq!((report.passes().len(), report.untimed_passes()), (1, 1));
     assert!(!device.poll_pass_times(&mut report)?);
-    // The slot is free again; the next report has nothing skipped.
+    // The slot is free again; the next report owns the two skips before it.
     let fourth = device.submit([passes(view, "d")])?;
     assert!(device.poll_pass_times(&mut report)?);
     assert_eq!(
         (report.submission(), report.skipped_submissions()),
-        (Some(fourth), 0)
+        (Some(fourth), 2)
     );
     Ok(())
 }
@@ -131,10 +129,7 @@ fn full_ring_skips_and_counts() -> Result {
 fn rejected_submissions_and_uploads_take_no_identity() -> Result {
     let mut device = null(0)?;
     let view = target(&mut device)?;
-    device.enable_pass_timing(&PassTimingDescriptor {
-        max_passes: 4,
-        slots: 1,
-    })?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(4, 1))?;
     let usage = BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
     let a = device.create_buffer(&BufferDescriptor {
         label: None,
@@ -170,10 +165,7 @@ fn timing_is_opt_in_and_memory_reports_are_backend_specific() -> Result {
     assert_eq!(report.submission(), None);
     assert_eq!(device.memory_report(), None);
     assert!(matches!(
-        device.enable_pass_timing(&PassTimingDescriptor {
-            max_passes: MAX_TIMED_PASSES + 1,
-            slots: 1
-        }),
+        device.enable_pass_timing(&PassTimingDescriptor::new(MAX_TIMED_PASSES + 1, 1)),
         Err(RhiError::LimitExceeded { .. })
     ));
     device.simulate_device_loss();
@@ -252,10 +244,7 @@ fn wgpu_measures_passes_and_reports_memory() -> Result {
         &DeviceDescriptor::default(),
         DeviceFeatures::PASS_TIMESTAMPS,
     )?;
-    let support = device.enable_pass_timing(&PassTimingDescriptor {
-        max_passes: 3,
-        slots: 2,
-    })?;
+    let support = device.enable_pass_timing(&PassTimingDescriptor::new(3, 2))?;
     assert!(matches!(support, TimestampSupport::Measured { period_ns } if period_ns > 0.0));
     let memory = device.memory_report().ok_or("no allocator report")?;
     assert!(memory.allocated > 0 && memory.reserved >= memory.allocated);

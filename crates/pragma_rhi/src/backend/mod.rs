@@ -16,6 +16,8 @@ use core::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(all(feature = "wgpu", test))]
+pub(crate) use gpu::FailMap;
 #[cfg(feature = "wgpu")]
 pub(crate) use gpu::{GpuDevice, capabilities as gpu_surface_capabilities, map_backend};
 pub(crate) use null::NullDevice;
@@ -782,7 +784,10 @@ impl DeviceBackend {
         }
     }
 }
-#[cfg_attr(not(feature = "wgpu"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "wgpu"),
+    expect(unused_variables, reason = "only the wgpu backend has timestamp slots")
+)]
 impl DeviceBackend {
     /// Whether the backend can time passes once the device has the feature (DECISIONS.md #47).
     pub(crate) fn timestamp_support(&self) -> crate::TimestampSupport {
@@ -803,6 +808,14 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.enable_timestamps(max_passes, slots),
             _ => Err(RhiError::backend("this backend has no timestamps")),
+        }
+    }
+
+    /// Returns a timestamp slot to idle after a failed submission.
+    pub(crate) fn reset_timestamps(&mut self, slot: usize) {
+        #[cfg(feature = "wgpu")]
+        if let Self::Wgpu(device) = self {
+            device.reset_timestamps(slot);
         }
     }
 

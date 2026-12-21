@@ -167,6 +167,25 @@ pub(crate) struct GpuDevice {
     pending: VecDeque<(u64, wgpu::SubmissionIndex)>,
     /// Pass timestamp storage, once enabled (DECISIONS.md #47).
     timing: Option<GpuTiming>,
+    /// Test hook: the next `execute` submits, then reports an error, as a failed scope does.
+    #[cfg(test)]
+    pub(crate) fail_execute: bool,
+    /// Test hook: how the next timestamp readback fails.
+    #[cfg(test)]
+    pub(crate) fail_map: FailMap,
+}
+
+/// A failure injected into the next timestamp readback.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FailMap {
+    #[default]
+    No,
+    /// The buffer maps, but the callback reports a failure.
+    Mapped,
+    /// No mapping is requested and the callback reports a failure, leaving the buffer idle as
+    /// a failed mapping does.
+    Idle,
 }
 
 /// Query sets and readback buffers for a fixed ring of timed submissions.
@@ -270,6 +289,10 @@ impl GpuDevice {
             completed: Arc::new(AtomicU64::new(0)),
             pending: VecDeque::new(),
             timing: None,
+            #[cfg(test)]
+            fail_execute: false,
+            #[cfg(test)]
+            fail_map: FailMap::No,
         })
     }
 
@@ -459,102 +482,146 @@ impl GpuDevice {
 
     /// Encodes every validated command buffer and submits them in order, inside error scopes,
     /// as our submission `index`. A probe receives the recording and queue submission times;
-    /// with a slot, every pass up to the slot's capacity writes timestamps, which are resolved,
-    /// copied and mapped for [`Self::read_timestamps`].
+    /// with a slot, the first passes of the caller's buffers (from `probe.first`) write
+    /// timestamps, which the last command buffer resolves and copies. The copy is mapped only
+    /// after the submission succeeded, for [`Self::read_timestamps`].
     pub(crate) fn execute(
         &mut self,
         batches: &[Batch<'_>],
         index: u64,
-        mut probe: Option<&mut crate::timing::Probe>,
+        probe: Option<&mut crate::timing::Probe>,
     ) -> Result<(), RhiError> {
         self.pending
             .try_reserve(1)
             .map_err(|_| RhiError::OutOfMemory { bytes: 16 })?;
-        let timed = probe
-            .as_ref()
-            .and_then(|probe| probe.slot)
-            .and_then(|slot| {
-                let timing = self.timing.as_ref()?;
-                Some((timing.slots.get(slot)?, timing.max_passes))
-            });
+        let slot_index = probe.as_ref().and_then(|probe| probe.slot);
+        let first = probe.as_ref().map_or(0, |probe| probe.first);
+        if let Some(slot) = slot_index {
+            self.reset_timestamps(slot);
+        }
+        let timed = slot_index.and_then(|slot| {
+            let timing = self.timing.as_ref()?;
+            Some((timing.slots.get(slot)?, timing.max_passes))
+        });
         let measure = probe.is_some();
+        #[cfg(test)]
+        let fail = core::mem::take(&mut self.fail_execute);
         let queue = &self.queue;
         let completed = &self.completed;
         let (submission, used, record, submit) = self.context.scoped(0, |device| {
             let start = measure.then(std::time::Instant::now);
             let mut buffers = Vec::new();
             buffers
-                .try_reserve_exact(batches.len().saturating_add(1))
+                .try_reserve_exact(batches.len())
                 .map_err(|_| RhiError::OutOfMemory {
                     bytes: batches.len() as u64,
                 })?;
             let mut timer = PassTimer {
-                queries: timed.map(|(slot, _)| &slot.queries),
+                queries: None,
                 next: 0,
                 max: timed.map_or(0, |(_, max)| max),
             };
-            for batch in batches {
+            let last = batches.len().checked_sub(1);
+            for (position, batch) in batches.iter().enumerate() {
+                // Uploads precede the caller's buffers and are never timed.
+                timer.queries = timed
+                    .filter(|_| position >= first)
+                    .map(|(slot, _)| &slot.queries);
                 let mut encoder = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: batch.label });
                 for op in &batch.ops {
                     encode(&mut encoder, op, &mut timer)?;
                 }
-                buffers.push(encoder.finish());
-            }
-            let used = timer.next;
-            if let Some((slot, _)) = timed.filter(|_| used > 0) {
-                let bytes = u64::from(used).saturating_mul(16);
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("pass timestamps"),
-                });
-                encoder.resolve_query_set(
-                    &slot.queries,
-                    0..used.saturating_mul(2),
-                    &slot.resolve,
-                    0,
-                );
-                encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, Some(bytes));
+                // Resolve in the last buffer: no extra encoder per submission.
+                if Some(position) == last
+                    && let Some((slot, _)) = timed.filter(|_| timer.next > 0)
+                {
+                    let used = timer.next;
+                    encoder.resolve_query_set(
+                        &slot.queries,
+                        0..used.saturating_mul(2),
+                        &slot.resolve,
+                        0,
+                    );
+                    let bytes = u64::from(used).saturating_mul(16);
+                    encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, Some(bytes));
+                }
                 buffers.push(encoder.finish());
             }
             let recorded = measure.then(std::time::Instant::now);
             let submission = queue.submit(buffers);
             let submitted = measure.then(std::time::Instant::now);
-            if let Some((slot, _)) = timed.filter(|_| used > 0) {
-                slot.flag.reset();
-                let flag = slot.flag.clone();
-                slot.read
-                    .slice(..u64::from(used).saturating_mul(16))
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        flag.resolve(result.is_ok())
-                    });
-            }
             let completed = Arc::clone(completed);
             queue.on_submitted_work_done(move || {
                 completed.fetch_max(index, Ordering::AcqRel);
             });
+            #[cfg(test)]
+            if fail {
+                return Err(RhiError::backend("injected execute failure"));
+            }
             let span = |from: Option<std::time::Instant>, to: Option<std::time::Instant>| {
                 from.zip(to)
                     .map(|(from, to)| to.saturating_duration_since(from))
             };
             Ok::<_, RhiError>((
                 submission,
-                used,
+                timer.next,
                 span(start, recorded),
                 span(recorded, submitted),
             ))
         })??;
-        if let Some(probe) = probe.as_deref_mut() {
+        if let Some(probe) = probe {
             probe.record = record;
             probe.queue = submit;
+            probe.timed = used;
         }
-        if let (Some(slot), Some(timing)) =
-            (probe.and_then(|probe| probe.slot), self.timing.as_mut())
+        #[cfg(test)]
+        let fail_map = core::mem::take(&mut self.fail_map);
+        // Map only once the submission is accepted: a failed one leaves the slot idle.
+        if let (Some(slot), Some(timing)) = (slot_index, self.timing.as_mut())
             && let Some(slot) = timing.slots.get_mut(slot)
+            && used > 0
         {
             slot.used = used;
+            let flag = slot.flag.clone();
+            #[cfg(test)]
+            if fail_map == FailMap::Idle {
+                flag.resolve(false);
+                self.pending.push_back((index, submission));
+                return Ok(());
+            }
+            #[cfg(test)]
+            let ok = fail_map == FailMap::No;
+            #[cfg(not(test))]
+            let ok = true;
+            slot.read
+                .slice(..u64::from(used).saturating_mul(16))
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    flag.resolve(ok && result.is_ok());
+                });
         }
         self.pending.push_back((index, submission));
         Ok(())
+    }
+
+    /// Returns a slot to idle: unmaps its readback if a mapping was requested and forgets
+    /// its pass count. Errors of the unmap are absorbed by an error scope.
+    pub(crate) fn reset_timestamps(&mut self, slot: usize) {
+        let Some(entry) = self
+            .timing
+            .as_mut()
+            .and_then(|timing| timing.slots.get_mut(slot))
+        else {
+            return;
+        };
+        if entry.used > 0 {
+            let read = &entry.read;
+            // Unmapping also aborts a pending mapping. An unmapped buffer (a failed mapping)
+            // reports NotMapped, which the scope absorbs.
+            let _ = self.context.scoped(0, |_| read.unmap());
+        }
+        entry.used = 0;
+        entry.flag.reset();
     }
 
     /// What this device measures, given that it was created with timestamp queries.
@@ -624,8 +691,9 @@ impl GpuDevice {
         Ok(())
     }
 
-    /// Converts a finished slot's timestamps into pass times; `Ok(false)` while the readback
-    /// is still mapping. `passes` lists the timed passes first, in recording order.
+    /// Converts a finished slot's timestamps into pass times and returns the slot to idle;
+    /// `Ok(false)` while the readback is still mapping. `passes` lists the timed passes first,
+    /// in recording order. A failed mapping marks them [`PassTime::Missed`](crate::PassTime::Missed).
     pub(crate) fn read_timestamps(
         &mut self,
         slot: usize,
@@ -639,34 +707,43 @@ impl GpuDevice {
             .slots
             .get(slot)
             .ok_or_else(|| RhiError::backend("unknown timestamp slot"))?;
-        if entry.used == 0 {
-            return Ok(true);
-        }
+        let used = entry.used as usize;
+        let period_ns = timing.period_ns;
         match entry.flag.state() {
+            _ if used == 0 => {}
             super::MapState::Pending => return Ok(false),
             super::MapState::Failed => {
-                return Err(RhiError::backend("the pass timestamp readback failed"));
+                for pass in passes.iter_mut().take(used) {
+                    pass.time = crate::PassTime::Missed;
+                }
             }
-            super::MapState::Ready => {}
-        }
-        let bytes = u64::from(entry.used).saturating_mul(16);
-        {
-            let view = entry
-                .read
-                .get_mapped_range(..bytes)
-                .map_err(|err| RhiError::backend(err.to_string()))?;
-            let tick = |chunk: &[u8]| {
-                <[u8; 8]>::try_from(chunk)
-                    .map(u64::from_le_bytes)
-                    .unwrap_or_default()
-            };
-            for (pass, pair) in passes.iter_mut().zip(view.as_chunks::<16>().0) {
-                let (begin, end) = pair.split_at(8);
-                pass.time = crate::timing::pass_time(tick(begin), tick(end), timing.period_ns);
+            super::MapState::Ready => {
+                let bytes = u64::from(entry.used).saturating_mul(16);
+                match entry.read.get_mapped_range(..bytes) {
+                    Ok(view) => {
+                        let pairs = view.as_chunks::<16>().0;
+                        for (pass, pair) in passes.iter_mut().zip(pairs).take(used) {
+                            let (begin, end) = pair.split_at(8);
+                            pass.time = match (<[u8; 8]>::try_from(begin), <[u8; 8]>::try_from(end))
+                            {
+                                (Ok(begin), Ok(end)) => crate::timing::pass_time(
+                                    u64::from_le_bytes(begin),
+                                    u64::from_le_bytes(end),
+                                    period_ns,
+                                ),
+                                _ => crate::PassTime::Missed,
+                            };
+                        }
+                    }
+                    Err(_) => {
+                        for pass in passes.iter_mut().take(used) {
+                            pass.time = crate::PassTime::Missed;
+                        }
+                    }
+                }
             }
         }
-        entry.read.unmap();
-        entry.flag.reset();
+        self.reset_timestamps(slot);
         Ok(true)
     }
 
