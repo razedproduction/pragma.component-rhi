@@ -756,6 +756,14 @@ Use a standalone consumer before integrating any solver.
 - Gaps: no Linux binary ran here. The hosted job must still confirm the
   gate ratio and run its native lavapipe, Slang, SPIR-V and golden steps
   for the first time. The leaf was not rerun on GPU hardware.
+- Follow-up: CI run 50902454634 confirmed the Linux gate and ran the native
+  lavapipe step. Every test and image comparison passed; only
+  `check_validation.py` failed, on the layer's own warning that
+  VK_LAYER_ENABLES is deprecated and cannot be mixed with the settings
+  file. The variable is gone and `validate_sync` in the settings file
+  enables the check. The script is unchanged and still demands evidence of
+  active synchronization validation. The wgpu headless and golden steps
+  after it have yet to run.
 
 ## V4 — Presentation, device loss and driver cache
 
