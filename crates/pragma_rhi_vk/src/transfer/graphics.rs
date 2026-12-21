@@ -246,7 +246,8 @@ impl Adapter {
         vertices: &[u8],
     ) -> Result<Prepared, Error> {
         scene.validate(vertices.len())?;
-        let mut device = self.open_profile(super::TileFeatures::default(), scene == Scene::Quad)?;
+        let mut device =
+            self.open_profile(super::TileFeatures::default(), scene == Scene::Quad, false)?;
         let (id, _) = device.allocate_profile(65536, false, true, true)?;
         if !vertices.is_empty() {
             device.write(id, VERTICES, vertices)?;
@@ -327,7 +328,7 @@ impl Adapter {
         }
         let buffer = device.get(id)?.raw;
         h.bindings(&device.raw, scene, buffer)?;
-        h.pipeline(&device.raw, scene, fmt, shaders)?;
+        h.pipeline(&device.raw, device.cache.raw, scene, fmt, shaders)?;
         h.record(&device, scene, buffer)?;
         device.graphics = Some(resources);
         Ok(Prepared {
@@ -467,6 +468,7 @@ impl Handles {
     fn pipeline(
         &mut self,
         d: &ash::Device,
+        cache: vk::PipelineCache,
         s: Scene,
         fmt: vk::Format,
         shaders: &crate::GoldenShaders,
@@ -509,7 +511,7 @@ impl Handles {
                         .layout(self.layout)
                         .stage(stage(*m, vk::ShaderStageFlags::COMPUTE));
                     self.pipeline = *d
-                        .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                        .create_compute_pipelines(cache, &[info], None)
                         .map_err(cleanup)?
                         .first()
                         .ok_or(Error::Invalid)?;
@@ -650,7 +652,7 @@ impl Handles {
                 .color_blend_state(&blending)
                 .dynamic_state(&dynamic);
             self.pipeline = *d
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(cache, &[info], None)
                 .map_err(cleanup)?
                 .first()
                 .ok_or(Error::Invalid)?;

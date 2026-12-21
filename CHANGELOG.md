@@ -19,6 +19,23 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Present on native Vulkan windows in the leaf crate: `Surface` keeps the
+  engine's window (raw-window-handle 0.6) alive, `Adapter::surface_support`
+  reports unsupported queue-family combinations, and a device owns one
+  swapchain with acquire timeouts, discard, resize, minimize, outdated and
+  lost surfaces, replacement and takeover after device loss. Frames of an
+  earlier acquire, swapchain or device are stale. The profile clears an
+  image to a color; the facade surface stays wgpu and Null until V5.
+  Win32 is verified on hardware, Xlib, Xcb and Wayland only compile.
+
+- Reuse Vulkan pipeline data across launches with `DriverCache` and
+  `Adapter::with_driver_cache`. Every native device owns a pipeline cache;
+  `persist_driver_cache` writes complete driver output per adapter behind a
+  checked envelope with atomic replacement, size limits and eviction.
+  Damaged, truncated or incompatible entries are deleted and reported
+  without touching shader entries; `DriverCache::clear` resets only driver
+  entries. Persistence failures leave the in-memory cache working.
+
 - Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from
   `Device::poll_pass_times` carry the submission, open frame, each pass's
   buffer and position, CPU phases and `PassTime::Measured`, `Unsupported` or

@@ -450,6 +450,60 @@ separately from queue retirement before reusing present semaphores or
 destroying old swapchains. Handle timeout, resize, outdated and lost surfaces
 without treating every surface error as device loss.
 
+### V4 native presentation profile
+
+Decision #49. `pragma_rhi_vk::Surface` retains the engine's window (`Arc` of
+anything with raw-window-handle 0.6 handles), so the handle outlives the
+Vulkan surface. `Loader::try_presentation_adapters` enables
+`VK_KHR_surface` and the Win32, Xlib, Xcb and Wayland extensions that the
+loader offers. `Adapter::surface_support` requires one family for graphics
+and present (`SurfaceFault::QueueFamily` otherwise) and lists formats, modes,
+image counts, the window extent and transfer usages. `open_presenting`
+enables `VK_KHR_swapchain` on that device only. The profile is closed: it
+clears the acquired image to a color, copies the first texel into a probe
+buffer when the surface allows `TRANSFER_SRC`, and presents. The facade's
+`Surface` stays wgpu and Null until V5 supplies native textures.
+
+A device holds one swapchain. `Frame` names the device epoch and a serial, so
+a frame of an earlier acquire, swapchain or device is `StaleFrame`.
+`acquire_frame` takes a timeout; `Timeout`, `Outdated` (resize, or after a
+frame was consumed by a present that reported it), `Lost` (window destroyed)
+and `ZeroExtent` (minimized) are typed and leave the device usable. Without
+present fences, completion is tracked on the host:
+
+| Object | Reused or destroyed when |
+|---|---|
+| Render-finished semaphore of image *i* | image *i* is acquired again |
+| Acquire semaphore | the submission that waited it completed on the timeline |
+| Old swapchain | no frame acquired, all its submissions complete, queue drained; otherwise parked until teardown |
+| Discarded frame | its acquire semaphore is consumed by an empty submission; the image stays with the application and the next acquire returns it |
+
+`VK_EXT_swapchain_maintenance1` would add per-present fences and a release
+operation; it is not required and not used. A surface has one owning device
+epoch. A new device, including one that replaces a lost device, configures
+the surface after the old epoch calls `release_surface` or is dropped
+(`SurfaceFault::InUse` before that); the old frames and buffers are foreign
+or stale there.
+
+### V4 driver pipeline cache
+
+Decision #50. Every native device owns one `VkPipelineCache` that serves all
+its compute and graphics pipeline creations, whether or not anything is
+persisted; per-device RHI pipeline objects and their invalidation are
+unchanged. `Adapter::with_driver_cache(&DriverCache)` makes the device start
+from, and `persist_driver_cache` write, an entry per adapter identity. The
+provenance argument is in `transfer/cache.rs`: only bytes this component
+wrote from the same adapter, atomically and whole, pass a 64 byte envelope
+(magic, schema, header version, vendor, device, driver and API version,
+`pipelineCacheUUID`, length, FNV-1a 64 checksum) and the payload's own header
+check before the driver sees them. The checksum covers damage, not a hostile
+writer of the directory, which already controls the trusted driver search
+path (#35). Writers use a unique temporary name, `sync_all` and rename over
+the entry, then evict the oldest entries beyond the total limit; stale
+temporary files from interrupted writes are removed. Rejections delete only
+the driver entry, are reported through `take_issues`, and never touch shader
+entries. Drivers that return only a header (lavapipe) persist nothing.
+
 After device loss, terminate pending waits and reject late results for the
 lost device. Release native dependencies safely, rebuild from engine-owned
 descriptions and reconfigure the surface. Old handles are foreign on the
