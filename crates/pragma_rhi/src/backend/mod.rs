@@ -240,6 +240,8 @@ pub(crate) struct RenderPassOp<'a> {
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: Vec<ComputeOp<'a>>,
+    /// How many of `ops` are indirect dispatches.
+    pub(crate) indirect: usize,
 }
 
 /// A validated command, resolved to backend objects.
@@ -288,6 +290,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
     /// The render passes `Op::RenderPass` indexes; one is stored inline.
     pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
+    /// Indirect dispatches in its compute passes, counted while validating.
+    pub(crate) indirect: usize,
 }
 
 impl<'a> Batch<'a> {

@@ -220,14 +220,24 @@ impl<'d> Ctx<'d> {
                 bytes: buffer.commands.len() as u64,
             })?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
+        let mut indirect = 0usize;
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
-            ops.push(self.command(site, command, &mut passes)?);
+            let op = self.command(site, command, &mut passes)?;
+            if let Op::ComputePass(pass) = &op {
+                indirect = indirect.saturating_add(pass.indirect);
+            }
+            ops.push(op);
         }
-        Ok(Batch { label, ops, passes })
+        Ok(Batch {
+            label,
+            ops,
+            passes,
+            indirect,
+        })
     }
 
     fn command(
@@ -1204,9 +1214,14 @@ impl<'d> Ctx<'d> {
             };
             ops.push(op);
         }
+        let indirect = ops
+            .iter()
+            .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
+            .count();
         Ok(ComputePassOp {
             label: pass.label.as_deref(),
             ops,
+            indirect,
         })
     }
 }
@@ -1372,18 +1387,9 @@ impl Device {
         }
         // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
         // the first to refuse a stream.
-        let indirect: usize = batches
+        let indirect = batches
             .iter()
-            .flat_map(|batch| &batch.ops)
-            .map(|op| match op {
-                Op::ComputePass(pass) => pass
-                    .ops
-                    .iter()
-                    .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
-                    .count(),
-                _ => 0,
-            })
-            .sum();
+            .fold(0usize, |sum, batch| sum.saturating_add(batch.indirect));
         if indirect > MAX_INDIRECT_DISPATCHES {
             return Err((
                 RhiError::InvalidCommand {

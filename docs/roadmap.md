@@ -1061,11 +1061,21 @@ Use a standalone consumer before integrating any solver.
   Null bench gate against `43561df`, three rounds: every measurement ok;
   `submit_copies/1000` reads 1.044 (280.6 to 292.9 µs, the per-submission
   count of indirect dispatches walks the ops once), runner noise 4.7%.
-- Open questions for the coordinator. (1) Whether the per-submission walk
-  that counts indirect dispatches should be folded into batch validation to
-  recover the 4% of `submit_copies`. (2) Per-group pool batching and
-  per-range barriers before V5b. (3) Whether wgpu parity of the out-of-range
-  indirect rule should get a measured test once wgpu accepts registry SPIR-V.
+- Open questions for the coordinator. (1) Per-group pool batching and
+  per-range barriers before V5b.
+- Recorded gap (coordinator decision): the behaviour of over-limit indirect
+  counts on the wgpu reference provider is documented as "dispatches
+  nothing" but is not measured or tested; wgpu relies on its own indirect
+  validation. No work is planned now.
+- Round 2 (coordinator review of `96880cc`). `codex/rhi-v4` (with the V3
+  hosted CI fixes, DECISIONS #56) is merged into this branch (`f35824c`),
+  the decision log stays in numeric order (#53 to #56). The indirect dispatch
+  count is now taken while each command buffer is validated
+  (`Batch::indirect`, limit 256 and the error unchanged, still refused before
+  anything is submitted, same on every provider). `release_group` ignores the
+  private clamp group's id as `release` ignores the scratch buffer; test
+  `the_indirect_scratch_survives_release_attempts` releases every foreign id
+  and still runs an indirect dispatch (it fails with the guard removed).
 
 ## V6 — Vulkan-only release
 

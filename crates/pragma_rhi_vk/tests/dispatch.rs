@@ -296,3 +296,72 @@ fn recorded_streams_are_reused_and_bounded() -> T {
     d.record_reset();
     Ok(())
 }
+
+/// A leaf caller that releases every id it did not create (including the translator's private
+/// indirect scratch buffer and group) cannot break later indirect dispatches.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn the_indirect_scratch_survives_release_attempts() -> T {
+    let a = adapter()?;
+    let mut d = a.open()?;
+    let particles = d.allocate_buffer(64 * 16, storage())?;
+    let params = d.allocate_buffer(256, BufferUse::new(false, true, false))?;
+    let args = d.allocate_buffer(12, BufferUse::new(false, false, true))?;
+    let layout = particle_layout(&mut d)?;
+    let pipeline_layout = d.create_pipeline_layout(&[layout])?;
+    let module = TrustedModule::named("particle").ok_or(Error::Invalid)?;
+    let pipeline = d.create_compute_pipeline(pipeline_layout, module)?;
+    let group = d.create_bind_group(
+        layout,
+        &[
+            GroupEntry::new(0, particles, 0, 1024),
+            GroupEntry::new(1, params, 0, 16),
+        ],
+    )?;
+    let start: Vec<u8> = (0..64i32)
+        .flat_map(|_| [0i32, 100, 1, 0].map(i32::to_le_bytes).concat())
+        .collect();
+    d.write(particles, 0, &start)?;
+    let words = |w: [u32; 4]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    d.write(params, 0, &words([64, 0, 0, 0]))?;
+    d.write(args, 0, &words([1, 1, 1, 0])[..12])?;
+    let run = [
+        Command::Pipeline(pipeline),
+        Command::Group {
+            index: 0,
+            group,
+            first: 0,
+            count: 0,
+        },
+        Command::DispatchIndirect(args, 0),
+    ];
+    d.submit_commands(&run, &[], 1)?;
+    d.poll(Some(1))?;
+    // Every id up to a fresh one that is not ours: release it as a buffer and as a group.
+    let upper = d.allocate(4)?;
+    let ours = [
+        particles,
+        params,
+        args,
+        layout,
+        pipeline_layout,
+        pipeline,
+        group,
+        upper,
+    ];
+    for id in 1..=upper {
+        if !ours.contains(&id) {
+            d.release(id);
+            d.release_group(id);
+        }
+    }
+    d.write(particles, 0, &start)?;
+    d.submit_commands(&run, &[], 2)?;
+    d.poll(Some(2))?;
+    let moved = d.read(particles, 0, 16)?;
+    let y = i32::from_le_bytes([moved[4], moved[5], moved[6], moved[7]]);
+    assert_eq!(y, 100, "gravity 0: y stays, x moves");
+    let x = i32::from_le_bytes([moved[0], moved[1], moved[2], moved[3]]);
+    assert_eq!(x, 1, "one step ran after the release attempts");
+    Ok(())
+}

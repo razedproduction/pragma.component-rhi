@@ -27,6 +27,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   device's descriptor limits (`Error::Layout`). The leaf records command streams
   in device-owned, reused storage (`record`, `submit_recorded`). The registry
   test reads the reviewed reflection and SPIR-V per binding (DECISIONS.md #55).
+  The count of indirect dispatches per submission is taken while validating
+  each command buffer (no second walk), and `release_group` leaves the private
+  indirect scratch group alone, as `release` does the scratch buffer.
 
 ### Fixed
 

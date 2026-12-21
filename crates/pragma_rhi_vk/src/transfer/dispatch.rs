@@ -346,6 +346,11 @@ impl State {
     pub(super) fn is_scratch(&self, id: u64) -> bool {
         self.clamp.is_some_and(|c| c.args == id)
     }
+
+    /// Whether the id is the private scratch group, which `release_group` must not free.
+    fn is_scratch_group(&self, id: u64) -> bool {
+        self.clamp.is_some_and(|c| c.group == id)
+    }
 }
 
 impl State {
@@ -796,6 +801,10 @@ impl Device {
 
     /// Invalidate a bind group now and free it after its last submission.
     pub fn release_group(&mut self, id: u64) {
+        // The indirect scratch group belongs to the translator.
+        if self.dispatch.is_scratch_group(id) {
+            return;
+        }
         if let Some(group) = self.dispatch.groups.get_mut(&id) {
             group.dead = true;
         }
