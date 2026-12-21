@@ -724,3 +724,230 @@ fn native_admits_only_registered_modules() -> Result {
     })?;
     Ok(())
 }
+
+/// Whether an indirect particle dispatch with these counts moved any particle. The counts
+/// come from the host or, with `from_kernel`, from the `reduce` kernel's block sums.
+fn indirect_moves(d: &mut Device, kit: &Kit, counts: [u32; 3], from_kernel: bool) -> Result<bool> {
+    let start: Vec<u32> = (0..64).flat_map(|_| [0u32, 100, 1, 0]).collect();
+    let particles = storage(d, start.len())?;
+    d.write_buffer(particles, 0, &bytes(&start))?;
+    let uniform = params(d, &[[64, 0, 0, 0]])?;
+    let args = d.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 12,
+        usage: BufferUsages::STORAGE
+            | BufferUsages::INDIRECT
+            | BufferUsages::COPY_DST
+            | BufferUsages::COPY_SRC,
+    })?;
+    let g = group(
+        d,
+        &kit.particle,
+        &[range(particles, None), range(uniform, Some(16))],
+    )?;
+    let mut encoder = CommandEncoder::new(None);
+    let mut keep = Vec::new();
+    if from_kernel {
+        // Three blocks of 256 words whose sums are the three counts.
+        let mut input = vec![0u32; 768];
+        for (block, count) in counts.iter().enumerate() {
+            input[block * 256] = *count;
+        }
+        let source = storage(d, 768)?;
+        d.write_buffer(source, 0, &bytes(&input))?;
+        let block = params(d, &[[768, 0, 0, 0]])?;
+        let reduce = group(
+            d,
+            &kit.reduce,
+            &[
+                range(source, None),
+                range(args, None),
+                range(block, Some(16)),
+            ],
+        )?;
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+        pass.set_pipeline(kit.reduce.pipeline);
+        pass.set_bind_group(0, reduce, &[0]);
+        pass.dispatch_workgroups(3, 1, 1);
+        drop(pass);
+        keep.push((reduce, [source, block]));
+    } else {
+        d.write_buffer(args, 0, &bytes(&counts))?;
+    }
+    {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+        pass.set_pipeline(kit.particle.pipeline);
+        pass.set_bind_group(0, g, &[]);
+        pass.dispatch_workgroups_indirect(args, 0);
+    }
+    d.submit([encoder.finish()])?;
+    let out = words(&d.read_buffer(particles, 0, 16)?);
+    let moved = out != [0, 100, 1, 0];
+    d.destroy_bind_group(g)?;
+    for (reduce, buffers) in keep {
+        d.destroy_bind_group(reduce)?;
+        for b in buffers {
+            d.destroy_buffer(b)?;
+        }
+    }
+    for b in [particles, uniform, args] {
+        d.destroy_buffer(b)?;
+    }
+    d.wait_idle()?;
+    Ok(moved)
+}
+
+/// Indirect counts above the limit dispatch nothing: out-of-range arguments from the host
+/// and from a kernel never reach the driver (DECISIONS.md #53).
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_clamps_indirect_counts() -> Result {
+    let mut d = device(Provider::Native)?;
+    let kit = Kit::new(&mut d)?;
+    for from_kernel in [false, true] {
+        for (counts, runs) in [
+            ([1, 1, 1], true),
+            ([65535, 1, 1], true),
+            ([0, 1, 1], false),
+            ([65536, 1, 1], false),
+            ([1, 65536, 1], false),
+            ([1, 1, 65536], false),
+            ([u32::MAX, 1, 1], false),
+            ([1, u32::MAX, 1], false),
+            ([1, 1, u32::MAX], false),
+            ([u32::MAX; 3], false),
+        ] {
+            assert_eq!(
+                indirect_moves(&mut d, &kit, counts, from_kernel)?,
+                runs,
+                "{counts:?} from_kernel={from_kernel}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Each indirect dispatch of one submission owns its scratch slot: a skipped one and a valid
+/// one in the same pass give exactly one particle step, in either order, at 256 per submission.
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_indirect_slots() -> Result {
+    let mut d = device(Provider::Native)?;
+    let kit = Kit::new(&mut d)?;
+    let start: Vec<i32> = (0..64).flat_map(|_| [0, 100, 1, 0]).collect();
+    let mut expected = start.clone();
+    cpu_particles(&mut expected, 1, 0);
+    for order in [[true, false], [false, true]] {
+        let raw: Vec<u32> = start.iter().map(|v| *v as u32).collect();
+        let particles = storage(&mut d, raw.len())?;
+        d.write_buffer(particles, 0, &bytes(&raw))?;
+        let uniform = params(&mut d, &[[64, 0, 0, 0]])?;
+        let g = group(
+            &mut d,
+            &kit.particle,
+            &[range(particles, None), range(uniform, Some(16))],
+        )?;
+        let mut args = Vec::new();
+        for good in order {
+            let buffer = d.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 12,
+                usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            })?;
+            let counts = if good { [1, 1, 1] } else { [u32::MAX, 1, 1] };
+            d.write_buffer(buffer, 0, &bytes(&counts))?;
+            args.push(buffer);
+        }
+        let mut encoder = CommandEncoder::new(None);
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+            pass.set_pipeline(kit.particle.pipeline);
+            pass.set_bind_group(0, g, &[]);
+            for buffer in &args {
+                pass.dispatch_workgroups_indirect(*buffer, 0);
+            }
+        }
+        d.submit([encoder.finish()])?;
+        let out: Vec<i32> = words(&d.read_buffer(particles, 0, raw.len() as u64 * 4)?)
+            .into_iter()
+            .map(|w| w as i32)
+            .collect();
+        assert_eq!(out, expected, "{order:?}");
+    }
+    // 256 indirect dispatches fit one submission, 257 are refused on every provider.
+    for provider in [Provider::Native, Provider::Null] {
+        let mut d = device(provider)?;
+        let kit = Kit::new(&mut d)?;
+        let particles = storage(&mut d, 256)?;
+        let uniform = params(&mut d, &[[64, 0, 0, 0]])?;
+        let g = group(
+            &mut d,
+            &kit.particle,
+            &[range(particles, None), range(uniform, Some(16))],
+        )?;
+        let args = d.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 12,
+            usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+        })?;
+        for (count, fits) in [(256, true), (257, false)] {
+            let mut encoder = CommandEncoder::new(None);
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                pass.set_pipeline(kit.particle.pipeline);
+                pass.set_bind_group(0, g, &[]);
+                for _ in 0..count {
+                    pass.dispatch_workgroups_indirect(args, 0);
+                }
+            }
+            let result = d.submit([encoder.finish()]);
+            assert_eq!(result.is_ok(), fits, "{provider:?} {count}");
+            if !fits {
+                assert!(matches!(result, Err(RhiError::InvalidCommand { .. })));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A buffer that is the indirect argument of a dispatch cannot also be bound writable in
+/// it: the facade's usage scope rejects the conflict on every provider.
+fn rejects_indirect_alias(provider: Provider) -> Result {
+    let mut d = device(provider)?;
+    let kit = Kit::new(&mut d)?;
+    let both = d.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 1024,
+        usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+    })?;
+    let uniform = params(&mut d, &[[64, 0, 0, 0]])?;
+    let g = group(
+        &mut d,
+        &kit.particle,
+        &[range(both, None), range(uniform, Some(16))],
+    )?;
+    let mut encoder = CommandEncoder::new(None);
+    {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+        pass.set_pipeline(kit.particle.pipeline);
+        pass.set_bind_group(0, g, &[]);
+        pass.dispatch_workgroups_indirect(both, 0);
+    }
+    let result = d.submit([encoder.finish()]);
+    assert!(
+        matches!(result, Err(RhiError::InvalidCommand { .. })),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn null_rejects_an_indirect_buffer_bound_writable() -> Result {
+    rejects_indirect_alias(Provider::Null)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_rejects_an_indirect_buffer_bound_writable() -> Result {
+    rejects_indirect_alias(Provider::Native)
+}

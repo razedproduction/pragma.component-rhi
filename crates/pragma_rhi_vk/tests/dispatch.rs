@@ -103,11 +103,12 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
         Command::Group {
             index: 0,
             group,
-            offsets: &[],
+            first: 0,
+            count: 0,
         },
         Command::Dispatch([1, 1, 1]),
     ];
-    d.submit_commands(&run, 1)?;
+    d.submit_commands(&run, &[], 1)?;
     d.poll(Some(1))?;
     let out = d.read(particles, 0, 16)?;
     // One step: velocity.y -= gravity, position += velocity.
@@ -117,7 +118,7 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
         .collect();
     assert_eq!(q, [3, 998, 3, -2]);
     // Rejected streams leave the device usable and record nothing.
-    let bad: [&[Command<'_>]; 8] = [
+    let bad: [&[Command]; 8] = [
         &[Command::Dispatch([1, 1, 1])],
         &[Command::Pipeline(pipeline), Command::Dispatch([1, 1, 1])],
         &[Command::Pipeline(u64::MAX)],
@@ -126,7 +127,8 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             Command::Group {
                 index: 0,
                 group: u64::MAX,
-                offsets: &[],
+                first: 0,
+                count: 0,
             },
         ],
         &[
@@ -134,7 +136,8 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             Command::Group {
                 index: 0,
                 group,
-                offsets: &[0],
+                first: 0,
+                count: 1,
             },
             Command::Dispatch([1, 1, 1]),
         ],
@@ -143,7 +146,8 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             Command::Group {
                 index: 9,
                 group,
-                offsets: &[],
+                first: 0,
+                count: 0,
             },
         ],
         &[
@@ -151,7 +155,8 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             Command::Group {
                 index: 0,
                 group,
-                offsets: &[],
+                first: 0,
+                count: 0,
             },
             Command::Dispatch([u32::MAX, 1, 1]),
         ],
@@ -160,26 +165,27 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             Command::Group {
                 index: 0,
                 group,
-                offsets: &[],
+                first: 0,
+                count: 0,
             },
             Command::DispatchIndirect(particles, 0),
         ],
     ];
     for (i, stream) in bad.iter().enumerate() {
-        assert!(d.submit_commands(stream, 2).is_err(), "stream {i}");
+        assert!(d.submit_commands(stream, &[0], 2).is_err(), "stream {i}");
     }
     // The failed submissions did not consume index 2.
-    d.submit_commands(&run, 2)?;
+    d.submit_commands(&run, &[], 2)?;
     // Release while pending, then the id is stale.
     d.release_group(group);
-    assert!(d.submit_commands(&run, 3).is_err());
+    assert!(d.submit_commands(&run, &[], 3).is_err());
     d.poll(Some(2))?;
     // A foreign device rejects every id of this one.
     let mut other = a.open()?;
     assert!(other.create_pipeline_layout(&[layout]).is_err());
     assert!(
         other
-            .submit_commands(&[Command::Pipeline(pipeline)], 1)
+            .submit_commands(&[Command::Pipeline(pipeline)], &[], 1)
             .is_err()
     );
     Ok(())
@@ -196,4 +202,97 @@ fn unregistered_words_are_not_modules() {
     words.push(0);
     assert!(TrustedModule::find(&words).is_none());
     assert!(TrustedModule::find(&[]).is_none());
+}
+
+/// Layouts beyond what the device declares are refused before Vulkan sees them; the limit
+/// itself (up to the crate's cap) is accepted.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn layouts_follow_the_device_limits() -> T {
+    let a = adapter()?;
+    let mut d = a.open()?;
+    let limits = d.compute_limits();
+    eprintln!("{limits:?}");
+    let cs = Stages::new(true, false, false);
+    let storage = |n: u32, dynamic: bool| -> Vec<LayoutBinding> {
+        (0..n)
+            .map(|i| LayoutBinding::new(i, BufferKind::Storage, dynamic, cs))
+            .collect()
+    };
+    // The largest count of storage buffers a stage may see, within the crate's cap of 32.
+    let most = limits.stage_storage.min(limits.layout_storage).min(32);
+    d.create_set_layout(&storage(most, false))?;
+    if most < 32 {
+        assert!(matches!(
+            d.create_set_layout(&storage(most + 1, false)),
+            Err(Error::Layout(_))
+        ));
+    } else {
+        assert!(d.create_set_layout(&storage(33, false)).is_err());
+    }
+    // Dynamic storage buffers: the layout limit, then one more.
+    let dynamic = limits.layout_storage_dynamic.min(32);
+    d.create_set_layout(&storage(dynamic, true))?;
+    if dynamic < 32 && dynamic < limits.stage_storage {
+        assert!(matches!(
+            d.create_set_layout(&storage(dynamic + 1, true)),
+            Err(Error::Layout(_))
+        ));
+    }
+    // Pipeline layouts: as many sets as the device binds (at most 8), then one more.
+    let sets = limits.bound_sets.min(8);
+    let layout = d.create_set_layout(&storage(1, false))?;
+    let mut others = Vec::new();
+    for i in 0..sets.saturating_sub(1) {
+        // Distinct layouts so that no set is shared.
+        others.push(d.create_set_layout(&[LayoutBinding::new(
+            i + 1,
+            BufferKind::Storage,
+            false,
+            cs,
+        )])?);
+    }
+    let mut all = vec![layout];
+    all.extend(others);
+    d.create_pipeline_layout(&all)?;
+    all.push(layout);
+    assert!(d.create_pipeline_layout(&all).is_err() || sets >= 8);
+    if sets >= 8 {
+        assert!(matches!(
+            d.create_pipeline_layout(&all),
+            Err(Error::Layout(_))
+        ));
+    }
+    Ok(())
+}
+
+/// The recorded stream reuses its storage and is cleared after every submission.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn recorded_streams_are_reused_and_bounded() -> T {
+    let a = adapter()?;
+    let mut d = a.open()?;
+    let id = d.allocate(64)?;
+    for index in 1..=4u64 {
+        for _ in 0..16 {
+            d.record(Command::Clear(id, 0, 64))?;
+        }
+        d.submit_recorded(index)?;
+    }
+    d.poll(Some(4))?;
+    // A rejected stream is cleared too and consumes no index.
+    d.record(Command::Dispatch([1, 1, 1]))?;
+    assert!(d.submit_recorded(5).is_err());
+    d.record(Command::Clear(id, 0, 64))?;
+    d.submit_recorded(5)?;
+    // The stream is bounded.
+    for _ in 0..pragma_rhi_vk::MAX_COMMANDS {
+        d.record(Command::Clear(id, 0, 4))?;
+    }
+    assert!(matches!(
+        d.record(Command::Clear(id, 0, 4)),
+        Err(Error::Interface(_))
+    ));
+    d.record_reset();
+    Ok(())
 }

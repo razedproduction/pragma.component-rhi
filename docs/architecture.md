@@ -431,6 +431,10 @@ reproduced byte for byte by `tools/package_slang.py`):
   accesses touch `particles[i]` only. Integer fixed-point arithmetic is wrapping, so results
   are deterministic and equal to the CPU oracle in the test.
 
+`clampargs` (64 threads) is the translator's own kernel: it treats the scratch buffer as
+triples and replaces every triple with a count above 65535 in any dimension by (0, 0, 0);
+thread `i` touches only words `3i..3i+2` and only when `i < length / 3`.
+
 Every storage access is therefore bounded by `i < n` and by the bound range, independent of
 the dispatch size, and `robustBufferAccess` is enabled where available as a second layer.
 
@@ -441,7 +445,8 @@ usage and bounds. It then records one command buffer with a global memory depend
 each data-moving command and a host barrier at the end, and submits on the timeline.
 Layouts and pipelines are structural and device-lifetime; bind groups own one descriptor
 pool each and retire after their last submission. Known tradeoffs: no per-range barriers,
-indirect counts produced on the GPU are not clamped, no push constants, pipelines are built
+indirect counts are copied into private scratch and clamped on the device before the
+indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
 synchronously on native.
 
 ## Pass timing and memory reports

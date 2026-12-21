@@ -65,15 +65,25 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   samplers.
 - **Status.** open.
 
-### L-12 `ComputePass::dispatch_workgroups_indirect` (additive)
+### L-12 `ComputePass::dispatch_workgroups_indirect`: bounded on the device (safety)
 
-- **Change.** New method on every provider. Needs `BufferUsages::INDIRECT`, an offset that is
-  a multiple of 4, and 12 bytes inside the buffer. GPU-produced counts are **not clamped**:
-  producers must stay within `Limits::max_compute_workgroups_per_dimension`.
-- **Affects.** Physics and any GPU-driven producer.
-- **Rework.** None required; new code must bound counts itself.
-- **Verify.** `null_rejects_binding_mismatches`, `native_rejects_binding_mismatches`,
-  `native_matches_the_cpu_oracle` (indirect variants).
+- **Change.** New method on every provider (additive). Needs `BufferUsages::INDIRECT`, an
+  offset that is a multiple of 4 and 12 bytes inside the buffer; the buffer must not be bound
+  writable in the same dispatch (usage conflict, `InvalidCommand`). **Semantics, identical
+  for every provider:** a triple with any count above
+  `Limits::max_compute_workgroups_per_dimension` (65535) dispatches nothing, as (0, 0, 0);
+  it is never an error and never undefined behaviour. At most 256 indirect dispatches per
+  submission (`InvalidCommand` above, checked on Null as well). Native enforces the bound
+  on the device with a reviewed kernel (`clampargs`, DECISIONS #55): the counts are copied
+  into private scratch, clamped there and only the copy is dispatched. wgpu relies on its own
+  indirect validation (not measured). Null runs no dispatch.
+- **Affects.** Physics and any GPU-driven producer of dispatch arguments.
+- **Rework.** None for correct producers. Producers that relied on a count above the limit
+  doing work must split the dispatch; none can exist, the limit already applied to direct
+  dispatch.
+- **Verify.** `native_clamps_indirect_counts` (host and kernel produced 0xFFFFFFFF and limit
+  + 1 in each dimension), `native_indirect_slots` (256 and 257), `*_rejects_an_indirect_buffer_bound_writable`
+  on Null and native, all under synchronization validation.
 - **Status.** open.
 
 ### L-13 New `RhiError::UntrustedShader` (additive, `#[non_exhaustive]`)
@@ -98,10 +108,70 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 ### L-15 Native resource lifetimes and limits
 
 - **Change.** Native set layouts, pipeline layouts and pipelines are deduplicated and live as
-  long as the device (at most 256 of each); bind groups hold a private descriptor pool each
-  (at most 4096 live). Exceeding a limit is an error, not a fallback. A global memory barrier
-  precedes every data-moving command (no per-range tracking).
-- **Affects.** Consumers that create many distinct pipelines or groups per frame.
-- **Rework.** Reuse groups across frames; bind per-dispatch values through dynamic offsets.
-- **Verify.** `native_destroy_while_pending`.
+  long as the device (at most 256 of each, **permanent**: destroying the facade object does not
+  free them); bind groups hold a private descriptor pool each (at most 4096 live). Exceeding a
+  limit is an error (`Memory`), not a fallback. Layouts are checked against the device's
+  descriptor limits before Vulkan sees them (`Error::Layout`: sets, per-stage and per-layout
+  uniform and storage buffers, dynamic counts), so a layout valid on wgpu can be refused on a
+  device with smaller limits. A global memory barrier precedes every data-moving command (no
+  per-range tracking). The stream is bounded (262144 commands, 262144 dynamic offsets per
+  submission).
+- **Affects.** Consumers that create many distinct pipelines or groups per frame, or layouts
+  near the device limits.
+- **Rework.** Reuse groups and layouts across frames; bind per-dispatch values through
+  dynamic offsets.
+- **Verify.** `native_destroy_while_pending`, `layouts_follow_the_device_limits`, the layout
+  limit unit tests.
+- **Status.** open.
+
+### L-16 Native compute calls no longer return `NativeUnsupported`
+
+- **Change.** On native, `create_buffer` with storage, uniform or indirect usage,
+  `create_shader_module`, bind group and pipeline layouts, bind groups, compute pipelines and
+  compute passes executed as `NativeUnsupported` before; they now work, and invalid use is an
+  `InvalidCommand` or `InvalidDescriptor` from the facade checks (for example a dispatch
+  without a pipeline). `tests/headless.rs` changed its expectation accordingly.
+- **Affects.** Consumers or tests that used `NativeUnsupported` as a capability probe.
+- **Rework.** Probe by creating the object; `NativeUnsupported` remains only for textures,
+  views, samplers, render pipelines and render commands.
+- **Verify.** `native_transfer` in `tests/headless.rs`.
+- **Status.** open.
+
+### L-17 Public API growth of `pragma_rhi_vk` (leaf)
+
+- **Change.** New public items: `TrustedModule`, `Interface`, `Slot`, `Access`, `Command`
+  (no lifetime; group offsets are a range of a table), `BufferUse`, `BufferKind`, `Stages`,
+  `LayoutBinding`, `GroupEntry`, `ComputeLimits`, `Error::{Interface, Layout}`,
+  `MAX_COMMANDS`, `MAX_OFFSETS`, `MAX_INDIRECT`, `INDIRECT_LIMIT`, and on `Device`
+  `allocate_buffer`, `create_set_layout`, `create_pipeline_layout`,
+  `create_compute_pipeline`, `create_bind_group`, `release_group`, `submit_commands`,
+  `record`, `record_group`, `record_reset`, `submit_recorded`, `compute_limits`. The enum
+  and structs are `#[non_exhaustive]`.
+- **Affects.** Direct users of the unpublished leaf (none among the consumers; the facade is
+  the supported surface).
+- **Rework.** None for facade users. Direct users call the translator with ids of this
+  device; ids of another device or a released object are rejected.
+- **Verify.** `crates/pragma_rhi_vk/tests/dispatch.rs`.
+- **Status.** open.
+
+### L-18 Native devices enable `robustBufferAccess` where offered
+
+- **Change.** The native device requests `robustBufferAccess` when the adapter reports it.
+  Out-of-range buffer accesses by shaders then return zero or are dropped instead of being
+  undefined. It may cost shader performance (not measured here), and does not cover indirect
+  dispatch arguments (see L-12).
+- **Affects.** Any consumer measuring native compute performance; behaviour of out-of-range
+  access in registry kernels (none occur: every access is guarded).
+- **Rework.** Re-measure when the crossover item of V5 runs.
+- **Verify.** Hardware tests on GTX 650 and lavapipe pass with the feature on.
+- **Status.** open.
+
+### L-19 Buffer destruction waits while a bind group references it
+
+- **Change.** On native, destroying a buffer that a live bind group references fails with
+  `ResourceInUse` at the facade (as on every provider); the memory is freed after the last
+  submission that used the buffer or any group over it (`deferred_destructions`).
+- **Affects.** Consumers that destroy buffers before their groups.
+- **Rework.** Destroy groups first, then buffers.
+- **Verify.** `native_destroy_while_pending`, `*_rejects_binding_mismatches`.
 - **Status.** open.

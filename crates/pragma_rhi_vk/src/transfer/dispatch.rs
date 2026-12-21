@@ -14,8 +14,17 @@ use std::collections::HashMap;
 pub const MAX_OBJECTS: usize = 256;
 /// Most live bind groups per device.
 pub const MAX_GROUPS: usize = 4096;
-/// Most descriptor sets in a pipeline layout.
+/// Most descriptor sets in a pipeline layout (the device may allow fewer).
 pub const MAX_SETS: usize = 8;
+/// Most commands recorded for one submission.
+pub const MAX_COMMANDS: usize = 1 << 18;
+/// Most dynamic offsets recorded for one submission.
+pub const MAX_OFFSETS: usize = 1 << 18;
+/// Most indirect dispatches in one submission: each owns a clamped copy of its arguments.
+pub const MAX_INDIRECT: usize = 256;
+/// Indirect counts above this in any dimension dispatch nothing: the Vulkan-guaranteed
+/// minimum of `maxComputeWorkGroupCount`, equal to the facade's limit.
+pub const INDIRECT_LIMIT: u32 = 65_535;
 /// Most bindings in one descriptor set layout.
 pub const MAX_BINDINGS: usize = 32;
 
@@ -148,7 +157,8 @@ impl GroupEntry {
     }
 }
 
-/// One queue command. Ids come from the device that submits them.
+/// One queue command. Ids come from the device that submits them; the dynamic offsets of a
+/// group command are a range of the offsets table passed with the stream.
 /// ```
 /// use pragma_rhi_vk::Command;
 /// let commands = [Command::Clear(1, 0, 16), Command::Dispatch([1, 1, 1])];
@@ -156,26 +166,124 @@ impl GroupEntry {
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
-pub enum Command<'a> {
+pub enum Command {
     /// Source, source offset, destination, destination offset, bytes.
     Copy(u64, u64, u64, u64, u64),
     /// Destination, offset, bytes.
     Clear(u64, u64, u64),
     /// Binds a compute pipeline.
     Pipeline(u64),
-    /// Binds a group at a set index with its dynamic offsets, in binding order.
+    /// Binds a group at a set index with dynamic offsets `offsets[first..first + count]`, in
+    /// binding order.
     Group {
         /// Set index.
         index: u32,
         /// The group's id.
         group: u64,
+        /// First offset in the offsets table of the stream.
+        first: u32,
         /// One offset per dynamic binding of the group's layout.
-        offsets: &'a [u32],
+        count: u32,
     },
     /// Dispatches workgroups.
     Dispatch([u32; 3]),
-    /// Dispatches with counts read from a buffer: id and offset of three words.
+    /// Dispatches with counts read from a buffer: id and offset of three words. The words
+    /// are copied and any count above [`INDIRECT_LIMIT`] turns the whole dispatch into
+    /// (0, 0, 0) on the device before it runs (DECISIONS.md #53).
     DispatchIndirect(u64, u64),
+}
+
+/// What the device allows layouts to declare, from `VkPhysicalDeviceLimits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ComputeLimits {
+    /// Descriptor sets in a pipeline layout.
+    pub bound_sets: u32,
+    /// Uniform buffers visible to one stage, dynamic included.
+    pub stage_uniform: u32,
+    /// Storage buffers visible to one stage, dynamic included.
+    pub stage_storage: u32,
+    /// Resources of every kind visible to one stage.
+    pub stage_resources: u32,
+    /// Uniform buffers in a pipeline layout, dynamic included.
+    pub layout_uniform: u32,
+    /// Dynamic uniform buffers in a pipeline layout.
+    pub layout_uniform_dynamic: u32,
+    /// Storage buffers in a pipeline layout, dynamic included.
+    pub layout_storage: u32,
+    /// Dynamic storage buffers in a pipeline layout.
+    pub layout_storage_dynamic: u32,
+}
+
+impl ComputeLimits {
+    fn from_vk(l: &vk::PhysicalDeviceLimits) -> Self {
+        Self {
+            bound_sets: l.max_bound_descriptor_sets,
+            stage_uniform: l.max_per_stage_descriptor_uniform_buffers,
+            stage_storage: l.max_per_stage_descriptor_storage_buffers,
+            stage_resources: l.max_per_stage_resources,
+            layout_uniform: l.max_descriptor_set_uniform_buffers,
+            layout_uniform_dynamic: l.max_descriptor_set_uniform_buffers_dynamic,
+            layout_storage: l.max_descriptor_set_storage_buffers,
+            layout_storage_dynamic: l.max_descriptor_set_storage_buffers_dynamic,
+        }
+    }
+
+    /// Checks the descriptor sets of one pipeline layout (or one set layout alone, as a
+    /// lower bound) against the device before Vulkan sees them.
+    pub fn check(&self, sets: &[&[LayoutBinding]]) -> Result<(), Error> {
+        let most_sets = usize::try_from(self.bound_sets)
+            .unwrap_or(usize::MAX)
+            .min(MAX_SETS);
+        if sets.len() > most_sets {
+            return Err(Error::Layout("more descriptor sets than the device binds"));
+        }
+        let (mut uniform, mut uniform_dynamic) = (0u64, 0u64);
+        let (mut storage, mut storage_dynamic) = (0u64, 0u64);
+        // Per stage: compute, vertex, fragment; (uniform, storage).
+        let mut stage = [(0u64, 0u64); 3];
+        for binding in sets.iter().flat_map(|set| set.iter()) {
+            let (total, dynamic) = match binding.kind {
+                BufferKind::Uniform => (&mut uniform, &mut uniform_dynamic),
+                BufferKind::Storage => (&mut storage, &mut storage_dynamic),
+            };
+            *total = total.saturating_add(1);
+            *dynamic = dynamic.saturating_add(u64::from(binding.dynamic));
+            let seen = [
+                binding.stages.compute,
+                binding.stages.vertex,
+                binding.stages.fragment,
+            ];
+            for (counts, on) in stage.iter_mut().zip(seen) {
+                if on {
+                    match binding.kind {
+                        BufferKind::Uniform => counts.0 = counts.0.saturating_add(1),
+                        BufferKind::Storage => counts.1 = counts.1.saturating_add(1),
+                    }
+                }
+            }
+        }
+        if uniform > u64::from(self.layout_uniform)
+            || storage > u64::from(self.layout_storage)
+            || uniform_dynamic > u64::from(self.layout_uniform_dynamic)
+            || storage_dynamic > u64::from(self.layout_storage_dynamic)
+        {
+            return Err(Error::Layout(
+                "more descriptors than the device allows in a layout",
+            ));
+        }
+        for (u, st) in stage {
+            if u > u64::from(self.stage_uniform)
+                || st > u64::from(self.stage_storage)
+                || u.saturating_add(st) > u64::from(self.stage_resources)
+            {
+                return Err(Error::Layout(
+                    "more descriptors than the device allows per stage",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SetLayout {
@@ -204,6 +312,9 @@ struct Group {
     dead: bool,
 }
 
+/// Bytes of the private indirect scratch: MAX_INDIRECT triples of three words.
+const SCRATCH_BYTES: u64 = 3072;
+
 /// The device's compute translator state.
 #[derive(Default)]
 pub(super) struct State {
@@ -214,6 +325,27 @@ pub(super) struct State {
     pipelines: HashMap<u64, Pipeline>,
     pipeline_keys: HashMap<(u64, u8), u64>,
     groups: HashMap<u64, Group>,
+    /// The scratch of indirect dispatches, created at the first one.
+    clamp: Option<Clamp>,
+    /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).
+    commands: Vec<Command>,
+    offsets: Vec<u32>,
+}
+
+/// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
+/// over it and the reviewed `clampargs` pipeline.
+#[derive(Clone, Copy)]
+struct Clamp {
+    args: u64,
+    group: u64,
+    pipeline: u64,
+}
+
+impl State {
+    /// Whether the id is the private scratch buffer, which `release` must not free.
+    pub(super) fn is_scratch(&self, id: u64) -> bool {
+        self.clamp.is_some_and(|c| c.args == id)
+    }
 }
 
 impl State {
@@ -269,7 +401,7 @@ impl Device {
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
             if bindings.is_empty() || bindings.len() > MAX_BINDINGS {
-                return Err(Error::Invalid);
+                return Err(Error::Layout("a set layout needs 1 to 32 bindings"));
             }
             let mut key = Vec::new();
             key.try_reserve_exact(bindings.len())
@@ -284,8 +416,11 @@ impl Device {
                 .iter()
                 .any(|b| !b.stages.compute && !b.stages.vertex && !b.stages.fragment)
             {
-                return Err(Error::Invalid);
+                return Err(Error::Layout(
+                    "duplicate binding numbers or a binding without stage",
+                ));
             }
+            ComputeLimits::from_vk(&d.adapter.props.limits).check(&[&key])?;
             if let Some(id) = d.dispatch.set_keys.get(&key) {
                 return Ok(*id);
             }
@@ -337,9 +472,7 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_pipeline_layout(&mut self, sets: &[u64]) -> Result<u64, Error> {
         self.run(|d| {
-            if sets.len() > MAX_SETS {
-                return Err(Error::Invalid);
-            }
+            let limits = ComputeLimits::from_vk(&d.adapter.props.limits);
             let mut raw_sets = Vec::new();
             raw_sets
                 .try_reserve_exact(sets.len())
@@ -353,6 +486,21 @@ impl Device {
                         .raw,
                 );
             }
+            let mut tables = Vec::new();
+            tables
+                .try_reserve_exact(sets.len())
+                .map_err(|_| Error::Memory(0))?;
+            for set in sets {
+                tables.push(
+                    d.dispatch
+                        .set_layouts
+                        .get(set)
+                        .ok_or(Error::ForeignOwner)?
+                        .bindings
+                        .as_slice(),
+                );
+            }
+            limits.check(&tables)?;
             if let Some(id) = d.dispatch.layout_keys.get(sets) {
                 return Ok(*id);
             }
@@ -472,7 +620,9 @@ impl Device {
                 let made = d.raw.create_compute_pipelines(d.cache.raw, &[info], None);
                 d.raw.destroy_shader_module(shader, None);
                 match made {
-                    Ok(list) => *list.first().ok_or(Error::Invalid)?,
+                    Ok(list) => *list
+                        .first()
+                        .ok_or(Error::Interface("the driver returned no pipeline"))?,
                     Err((partial, e)) => {
                         for p in partial {
                             d.raw.destroy_pipeline(p, None);
@@ -505,8 +655,11 @@ impl Device {
                 .set_layouts
                 .get(&layout)
                 .ok_or(Error::ForeignOwner)?;
-            if entries.len() != set_layout.bindings.len() || d.dispatch.groups.len() >= MAX_GROUPS {
-                return Err(Error::Invalid);
+            if entries.len() != set_layout.bindings.len() {
+                return Err(Error::Interface("one entry per binding of the layout"));
+            }
+            if d.dispatch.groups.len() >= MAX_GROUPS {
+                return Err(Error::Memory(0));
             }
             let limits = d.adapter.props.limits;
             let mut sizes: [u32; 4] = [0; 4];
@@ -522,7 +675,7 @@ impl Device {
                 let entry = entries
                     .iter()
                     .find(|e| e.binding == binding.binding)
-                    .ok_or(Error::Invalid)?;
+                    .ok_or(Error::Interface("an entry names no binding of the layout"))?;
                 let buffer = d.get(entry.buffer)?;
                 let (needed, range, alignment) = match binding.kind {
                     BufferKind::Uniform => (
@@ -546,7 +699,9 @@ impl Device {
                         .checked_add(entry.size)
                         .is_none_or(|end| end > buffer.size)
                 {
-                    return Err(Error::Invalid);
+                    return Err(Error::Interface(
+                        "a group range lacks the usage, size or alignment its binding needs",
+                    ));
                 }
                 let slot = match (binding.kind, binding.dynamic) {
                     (BufferKind::Uniform, false) => 0,
@@ -607,7 +762,7 @@ impl Device {
                 };
                 let Some(set) = set else {
                     d.raw.destroy_descriptor_pool(pool, None);
-                    return Err(Error::Invalid);
+                    return Err(Error::Interface("the driver allocated no descriptor set"));
                 };
                 let writes: Vec<_> = set_layout
                     .bindings
@@ -673,7 +828,7 @@ impl Device {
         let state = &self.dispatch;
         let pipeline = state
             .pipelines
-            .get(&pipeline.ok_or(Error::Invalid)?)
+            .get(&pipeline.ok_or(Error::Interface("a dispatch without a pipeline"))?)
             .ok_or(Error::ForeignOwner)?;
         let layout = state
             .pipeline_layouts
@@ -706,9 +861,13 @@ impl Device {
                     .entries
                     .iter()
                     .find(|e| e.binding == binding.binding)
-                    .ok_or(Error::Invalid)?;
+                    .ok_or(Error::Interface("a group lacks an entry of its layout"))?;
                 let extra = if binding.dynamic {
-                    u64::from(*next.next().ok_or(Error::Invalid)?)
+                    u64::from(
+                        *next
+                            .next()
+                            .ok_or(Error::Interface("wrong number of dynamic offsets"))?,
+                    )
                 } else {
                     0
                 };
@@ -716,10 +875,11 @@ impl Device {
                     BufferKind::Uniform => limits.min_uniform_buffer_offset_alignment,
                     BufferKind::Storage => limits.min_storage_buffer_offset_alignment,
                 };
-                let start = entry.offset.checked_add(extra).ok_or(Error::Invalid)?;
-                let end = start.checked_add(entry.size).ok_or(Error::Invalid)?;
+                const LEAVES: Error = Error::Interface("a dynamic offset leaves its buffer");
+                let start = entry.offset.checked_add(extra).ok_or(LEAVES)?;
+                let end = start.checked_add(entry.size).ok_or(LEAVES)?;
                 if !aligned(extra, alignment) || end > self.get(entry.buffer)?.size {
-                    return Err(Error::Interface("a dynamic offset leaves its buffer"));
+                    return Err(LEAVES);
                 }
             }
         }
@@ -742,19 +902,86 @@ impl Device {
 
     /// Validate the whole stream, then record and submit it as timeline value `index`.
     /// A rejected stream changes nothing. Barriers are global between commands (#37, #53).
-    pub fn submit_commands(&mut self, commands: &[Command<'_>], index: u64) -> Result<(), Error> {
-        self.run(|d| d.execute_commands(commands, index))
+    /// `offsets` is the table the group commands index.
+    pub fn submit_commands(
+        &mut self,
+        commands: &[Command],
+        offsets: &[u32],
+        index: u64,
+    ) -> Result<(), Error> {
+        self.run(|d| d.execute_commands(commands, offsets, index))
     }
 
-    fn validate_commands(&self, commands: &[Command<'_>]) -> Result<(), Error> {
+    /// Forget the recorded stream, keeping its storage.
+    pub fn record_reset(&mut self) {
+        self.dispatch.commands.clear();
+        self.dispatch.offsets.clear();
+    }
+
+    /// Append a command to the device's recorded stream (bounded by [`MAX_COMMANDS`]). The
+    /// storage is reused by every stream, so steady-state recording allocates nothing.
+    pub fn record(&mut self, command: Command) -> Result<(), Error> {
+        let list = &mut self.dispatch.commands;
+        if list.len() >= MAX_COMMANDS {
+            return Err(Error::Interface("too many commands in one stream"));
+        }
+        list.try_reserve(1).map_err(|_| Error::Memory(0))?;
+        list.push(command);
+        Ok(())
+    }
+
+    /// Append a group command with its dynamic offsets to the recorded stream.
+    pub fn record_group(&mut self, index: u32, group: u64, offsets: &[u32]) -> Result<(), Error> {
+        const TOO_MANY: Error = Error::Interface("too many dynamic offsets in one stream");
+        let table = &mut self.dispatch.offsets;
+        let first = u32::try_from(table.len()).map_err(|_| TOO_MANY)?;
+        let count = u32::try_from(offsets.len()).map_err(|_| TOO_MANY)?;
+        if table.len().saturating_add(offsets.len()) > MAX_OFFSETS {
+            return Err(TOO_MANY);
+        }
+        table
+            .try_reserve(offsets.len())
+            .map_err(|_| Error::Memory(0))?;
+        table.extend_from_slice(offsets);
+        self.record(Command::Group {
+            index,
+            group,
+            first,
+            count,
+        })
+    }
+
+    /// Submit the recorded stream as timeline value `index` and clear it, whatever the
+    /// outcome.
+    pub fn submit_recorded(&mut self, index: u64) -> Result<(), Error> {
+        let commands = std::mem::take(&mut self.dispatch.commands);
+        let offsets = std::mem::take(&mut self.dispatch.offsets);
+        let result = self.run(|d| d.execute_commands(&commands, &offsets, index));
+        self.dispatch.commands = commands;
+        self.dispatch.offsets = offsets;
+        self.record_reset();
+        result
+    }
+
+    /// What the device allows layouts to declare.
+    pub fn compute_limits(&self) -> ComputeLimits {
+        ComputeLimits::from_vk(&self.adapter.props.limits)
+    }
+
+    /// Validates the stream and returns how many indirect dispatches it holds.
+    fn validate_commands(&self, commands: &[Command], offsets: &[u32]) -> Result<usize, Error> {
+        if commands.len() > MAX_COMMANDS || offsets.len() > MAX_OFFSETS {
+            return Err(Error::Interface("the stream is too long"));
+        }
         let limits = self.adapter.props.limits;
         let mut pipeline = None;
         let mut bound: [Option<(u64, &[u32])>; MAX_SETS] = [None; MAX_SETS];
+        let mut indirect = 0usize;
         for command in commands {
             match *command {
                 Command::Copy(a, x, b, y, n) => {
                     if a == b {
-                        return Err(Error::Invalid);
+                        return Err(Error::Interface("a copy inside one buffer"));
                     }
                     self.range(a, x, n)?;
                     self.range(b, y, n)?;
@@ -772,18 +999,19 @@ impl Device {
                 Command::Group {
                     index,
                     group,
-                    offsets,
+                    first,
+                    count,
                 } => {
                     let slot = usize::try_from(index)
                         .ok()
                         .and_then(|i| bound.get_mut(i))
-                        .ok_or(Error::Invalid)?;
+                        .ok_or(Error::Interface("a group set index beyond the layout"))?;
                     self.dispatch
                         .groups
                         .get(&group)
                         .filter(|g| !g.dead)
                         .ok_or(Error::ForeignOwner)?;
-                    *slot = Some((group, offsets));
+                    *slot = Some((group, slice_of(offsets, first, count)?));
                 }
                 Command::Dispatch(counts) => {
                     self.check_dispatch(pipeline, &bound)?;
@@ -802,32 +1030,92 @@ impl Device {
                         || offset & 3 != 0
                         || offset.checked_add(12).is_none_or(|end| end > b.size)
                     {
-                        return Err(Error::Invalid);
+                        return Err(Error::Interface(
+                            "indirect arguments need the INDIRECT usage, 4-byte alignment and 12 bytes",
+                        ));
+                    }
+                    indirect = indirect.saturating_add(1);
+                    if indirect > MAX_INDIRECT {
+                        return Err(Error::Interface(
+                            "too many indirect dispatches in one submission",
+                        ));
                     }
                 }
             }
         }
-        Ok(())
+        Ok(indirect)
+    }
+
+    /// The private scratch that bounds indirect arguments: created at the first indirect
+    /// dispatch from the reviewed `clampargs` module. Nothing the caller names reaches it
+    /// except through the copy the translator itself records.
+    fn ensure_clamp(&mut self) -> Result<Clamp, Error> {
+        if let Some(clamp) = self.dispatch.clamp {
+            return Ok(clamp);
+        }
+        let module = TrustedModule::named("clampargs")
+            .ok_or(Error::Interface("the clampargs module is not registered"))?;
+        let set = self.create_set_layout(&[LayoutBinding::new(
+            0,
+            BufferKind::Storage,
+            false,
+            Stages::new(true, false, false),
+        )])?;
+        let layout = self.create_pipeline_layout(&[set])?;
+        let pipeline = self.create_compute_pipeline(layout, module)?;
+        let args = self.allocate_buffer(SCRATCH_BYTES, BufferUse::new(true, false, true))?;
+        let group = match self.create_bind_group(set, &[GroupEntry::new(0, args, 0, SCRATCH_BYTES)])
+        {
+            Ok(group) => group,
+            Err(e) => {
+                self.release(args);
+                return Err(e);
+            }
+        };
+        let clamp = Clamp {
+            args,
+            group,
+            pipeline,
+        };
+        self.dispatch.clamp = Some(clamp);
+        Ok(clamp)
     }
 
     #[allow(unsafe_code)]
-    fn execute_commands(&mut self, commands: &[Command<'_>], index: u64) -> Result<(), Error> {
+    fn execute_commands(
+        &mut self,
+        commands: &[Command],
+        offsets: &[u32],
+        index: u64,
+    ) -> Result<(), Error> {
         if self.submitted.checked_add(1) != Some(index) {
-            return Err(Error::Invalid);
+            return Err(Error::Interface("submission indices must be consecutive"));
         }
-        self.validate_commands(commands)?;
+        let indirect = self.validate_commands(commands, offsets)?;
+        let clamp = if indirect > 0 {
+            Some(self.ensure_clamp()?)
+        } else {
+            None
+        };
         let at = self
             .slots
             .iter()
             .enumerate()
             .min_by_key(|(_, s)| s.until)
             .map(|(i, _)| i)
-            .ok_or(Error::Invalid)?;
-        let until = self.slots.get(at).ok_or(Error::Invalid)?.until;
+            .ok_or(Error::Interface("no command pool slot"))?;
+        let until = self
+            .slots
+            .get(at)
+            .ok_or(Error::Interface("no command pool slot"))?
+            .until;
         if until > self.completed {
             self.poll(Some(until))?;
         }
-        let slot = self.slots.get(at).ok_or(Error::Invalid)?;
+        let slot = self
+            .slots
+            .get(at)
+            .ok_or(Error::Interface("no command pool slot"))?;
         let cmd = slot.cmd;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -850,29 +1138,43 @@ impl Device {
             .dst_access_mask(A::HOST_READ | A::HOST_WRITE)];
         let mut pipeline = None;
         let mut bound: [Option<(u64, &[u32])>; MAX_SETS] = [None; MAX_SETS];
+        let mut used = 0u64;
         // SAFETY: the stream was validated above: every id names a live buffer, group or
         // pipeline of this device, ranges and counts are within bounds and limits, and the
         // groups match the pipeline layout with the right number of dynamic offsets. The
         // slot's pool was drained (timeline wait above), so reset and recording are
-        // exclusive. A global dependency orders every command after all earlier writes, and
-        // the queue is exclusive. Buffers, groups and pipelines are pinned until the
-        // timeline value `index` below completes, by their last-use indices.
+        // exclusive; a command buffer left recording by an earlier failed attempt is reset
+        // with its pool here. A global dependency orders every command after all earlier
+        // writes, and the queue is exclusive. Buffers, groups and pipelines are pinned until
+        // the timeline value `index` below completes, by their last-use indices.
+        //
+        // Indirect dispatch: Vulkan requires each count to be at most maxComputeWorkGroupCount
+        // (VUID-VkDispatchIndirectCommand-x-00417..00419) and robustBufferAccess does not cover
+        // dispatch arguments. The caller's words are never read by `vkCmdDispatchIndirect`.
+        // They are copied into a private slot of the scratch buffer (at most MAX_INDIRECT per
+        // submission, checked above), the reviewed `clampargs` kernel replaces any triple with
+        // a count above 65535 (<= the guaranteed minimum limit) by (0, 0, 0), and only that
+        // slot is dispatched, with a global dependency after the copy and after the kernel.
+        // The slot is rewritten before every use, so no earlier content matters.
         unsafe {
             self.raw
                 .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
             self.raw.begin_command_buffer(cmd, &begin)?;
+            let sync = || {
+                self.raw.cmd_pipeline_barrier(
+                    cmd,
+                    stages,
+                    stages,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            };
             for command in commands {
                 let moves = !matches!(command, Command::Pipeline(_) | Command::Group { .. });
                 if moves {
-                    self.raw.cmd_pipeline_barrier(
-                        cmd,
-                        stages,
-                        stages,
-                        vk::DependencyFlags::empty(),
-                        &barrier,
-                        &[],
-                        &[],
-                    );
+                    sync();
                 }
                 match *command {
                     Command::Copy(a, x, b, y, n) => self.raw.cmd_copy_buffer(
@@ -889,7 +1191,11 @@ impl Device {
                         self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
                     }
                     Command::Pipeline(id) => {
-                        let p = self.dispatch.pipelines.get(&id).ok_or(Error::Invalid)?;
+                        let p = self
+                            .dispatch
+                            .pipelines
+                            .get(&id)
+                            .ok_or(Error::ForeignOwner)?;
                         self.raw
                             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
                         pipeline = Some(id);
@@ -897,47 +1203,116 @@ impl Device {
                     Command::Group {
                         index,
                         group,
-                        offsets,
+                        first,
+                        count,
                     } => {
                         let slot = usize::try_from(index)
                             .ok()
                             .and_then(|i| bound.get_mut(i))
-                            .ok_or(Error::Invalid)?;
-                        *slot = Some((group, offsets));
+                            .ok_or(Error::Interface("a group set index beyond the layout"))?;
+                        *slot = Some((group, slice_of(offsets, first, count)?));
                     }
                     Command::Dispatch(_) | Command::DispatchIndirect(..) => {
                         let p = self
                             .dispatch
                             .pipelines
-                            .get(&pipeline.ok_or(Error::Invalid)?)
-                            .ok_or(Error::Invalid)?;
+                            .get(&pipeline.ok_or(Error::Interface("no pipeline is set"))?)
+                            .ok_or(Error::ForeignOwner)?;
                         let layout = self
                             .dispatch
                             .pipeline_layouts
                             .get(&p.layout)
-                            .ok_or(Error::Invalid)?;
+                            .ok_or(Error::ForeignOwner)?;
+                        let mut args = None;
+                        if let (Command::DispatchIndirect(buffer, offset), Some(clamp)) =
+                            (*command, clamp)
+                        {
+                            let at = used.checked_mul(12).ok_or(Error::Interface(
+                                "too many indirect dispatches in one submission",
+                            ))?;
+                            let scratch = self.get(clamp.args)?.raw;
+                            self.raw.cmd_copy_buffer(
+                                cmd,
+                                self.get(buffer)?.raw,
+                                scratch,
+                                &[vk::BufferCopy {
+                                    src_offset: offset,
+                                    dst_offset: at,
+                                    size: 12,
+                                }],
+                            );
+                            sync();
+                            let clamp_pipeline = self
+                                .dispatch
+                                .pipelines
+                                .get(&clamp.pipeline)
+                                .ok_or(Error::ForeignOwner)?;
+                            let clamp_layout = self
+                                .dispatch
+                                .pipeline_layouts
+                                .get(&clamp_pipeline.layout)
+                                .ok_or(Error::ForeignOwner)?;
+                            let clamp_group = self
+                                .dispatch
+                                .groups
+                                .get(&clamp.group)
+                                .ok_or(Error::ForeignOwner)?;
+                            self.raw.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                clamp_pipeline.raw,
+                            );
+                            self.raw.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                clamp_layout.raw,
+                                0,
+                                &[clamp_group.set],
+                                &[],
+                            );
+                            // One thread per triple, 64 per group, up to this slot.
+                            let groups = u32::try_from(used / 64)
+                                .ok()
+                                .and_then(|g| g.checked_add(1))
+                                .ok_or(Error::Interface(
+                                    "too many indirect dispatches in one submission",
+                                ))?;
+                            self.raw.cmd_dispatch(cmd, groups, 1, 1);
+                            sync();
+                            // The user's pipeline replaces the clamp's; its sets follow.
+                            self.raw
+                                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
+                            args = Some((scratch, at));
+                            used = used.saturating_add(1);
+                        }
                         for set_index in 0..layout.sets.len() {
-                            let (id, offsets) = bound
-                                .get(set_index)
-                                .copied()
-                                .flatten()
-                                .ok_or(Error::Invalid)?;
-                            let group = self.dispatch.groups.get(&id).ok_or(Error::Invalid)?;
+                            let (id, offsets) =
+                                bound
+                                    .get(set_index)
+                                    .copied()
+                                    .flatten()
+                                    .ok_or(Error::Interface(
+                                        "a bind group of the pipeline is not set",
+                                    ))?;
+                            let group = self.dispatch.groups.get(&id).ok_or(Error::ForeignOwner)?;
                             self.raw.cmd_bind_descriptor_sets(
                                 cmd,
                                 vk::PipelineBindPoint::COMPUTE,
                                 layout.raw,
-                                set_index as u32,
+                                u32::try_from(set_index)
+                                    .map_err(|_| Error::Interface("set index"))?,
                                 &[group.set],
                                 offsets,
                             );
                         }
-                        match *command {
-                            Command::Dispatch([x, y, z]) => self.raw.cmd_dispatch(cmd, x, y, z),
-                            Command::DispatchIndirect(buffer, offset) => self
-                                .raw
-                                .cmd_dispatch_indirect(cmd, self.get(buffer)?.raw, offset),
-                            _ => {}
+                        match (*command, args) {
+                            (Command::Dispatch([x, y, z]), _) => {
+                                self.raw.cmd_dispatch(cmd, x, y, z)
+                            }
+                            (Command::DispatchIndirect(..), Some((scratch, at))) => {
+                                self.raw.cmd_dispatch_indirect(cmd, scratch, at)
+                            }
+                            _ => return Err(Error::Interface("indirect scratch missing")),
                         }
                     }
                 }
@@ -970,6 +1345,14 @@ impl Device {
             slot.until = index;
         }
         self.submitted = index;
+        if let Some(clamp) = clamp {
+            if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
+                g.last = index;
+            }
+            if let Some(b) = self.buffers.get_mut(&clamp.args) {
+                b.last = index;
+            }
+        }
         for command in commands {
             let mut touched = [None; 2];
             match *command {
@@ -994,5 +1377,113 @@ impl Device {
             }
         }
         Ok(())
+    }
+}
+
+/// The offsets a group command names, inside the stream's table.
+fn slice_of(offsets: &[u32], first: u32, count: u32) -> Result<&[u32], Error> {
+    let start = usize::try_from(first).ok();
+    let len = usize::try_from(count).ok();
+    start
+        .zip(len)
+        .and_then(|(start, len)| Some(start..start.checked_add(len)?))
+        .and_then(|range| offsets.get(range))
+        .ok_or(Error::Interface("group offsets outside the stream's table"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> ComputeLimits {
+        ComputeLimits {
+            bound_sets: 4,
+            stage_uniform: 12,
+            stage_storage: 8,
+            stage_resources: 16,
+            layout_uniform: 36,
+            layout_uniform_dynamic: 8,
+            layout_storage: 24,
+            layout_storage_dynamic: 4,
+        }
+    }
+
+    fn many(kind: BufferKind, dynamic: bool, n: u32, stages: Stages) -> Vec<LayoutBinding> {
+        (0..n)
+            .map(|i| LayoutBinding::new(i, kind, dynamic, stages))
+            .collect()
+    }
+
+    const COMPUTE: Stages = Stages::new(true, false, false);
+
+    #[test]
+    fn the_scratch_holds_every_indirect_slot() {
+        assert_eq!(SCRATCH_BYTES, 12 * MAX_INDIRECT as u64);
+    }
+
+    #[test]
+    fn layouts_at_and_over_each_limit() {
+        let l = limits();
+        let one = |b: &[LayoutBinding]| l.check(&[b]);
+        // Per stage storage buffers: 8 pass, 9 fail.
+        assert!(one(&many(BufferKind::Storage, false, 8, COMPUTE)).is_ok());
+        assert!(matches!(
+            one(&many(BufferKind::Storage, false, 9, COMPUTE)),
+            Err(Error::Layout(_))
+        ));
+        // Per stage uniform buffers: 12 pass, 13 fail.
+        assert!(one(&many(BufferKind::Uniform, false, 12, COMPUTE)).is_ok());
+        assert!(one(&many(BufferKind::Uniform, false, 13, COMPUTE)).is_err());
+        // Per stage resources: 8 storage + 8 uniform = 16 pass, one more fails.
+        let mut mixed = many(BufferKind::Storage, false, 8, COMPUTE);
+        mixed.extend((8..16).map(|i| LayoutBinding::new(i, BufferKind::Uniform, false, COMPUTE)));
+        assert!(one(&mixed).is_ok());
+        mixed.push(LayoutBinding::new(16, BufferKind::Uniform, false, COMPUTE));
+        assert!(one(&mixed).is_err());
+        // Dynamic buffers: 4 storage pass, 5 fail; they also count as storage buffers.
+        assert!(one(&many(BufferKind::Storage, true, 4, COMPUTE)).is_ok());
+        assert!(one(&many(BufferKind::Storage, true, 5, COMPUTE)).is_err());
+        assert!(one(&many(BufferKind::Uniform, true, 8, COMPUTE)).is_ok());
+        assert!(one(&many(BufferKind::Uniform, true, 9, COMPUTE)).is_err());
+    }
+
+    #[test]
+    fn pipeline_layouts_sum_their_sets_and_count_them() {
+        let l = limits();
+        let a = many(BufferKind::Storage, false, 4, COMPUTE);
+        let b = many(BufferKind::Storage, false, 4, COMPUTE);
+        let c = many(BufferKind::Storage, false, 1, COMPUTE);
+        // Each set is fine; together they pass at 8 and fail at 9 per stage.
+        assert!(l.check(&[&a, &b]).is_ok());
+        assert!(l.check(&[&a, &b, &c]).is_err());
+        // Different stages do not add up.
+        let v = many(
+            BufferKind::Storage,
+            false,
+            8,
+            Stages::new(false, true, false),
+        );
+        assert!(l.check(&[&b, &v]).is_ok());
+        // Sets: 4 pass, 5 fail even when empty of cost.
+        let none: &[LayoutBinding] = &[];
+        assert!(l.check(&[none; 4]).is_ok());
+        assert!(matches!(l.check(&[none; 5]), Err(Error::Layout(_))));
+        // The crate's own cap applies when the device allows more.
+        let wide = ComputeLimits {
+            bound_sets: 64,
+            ..l
+        };
+        assert!(wide.check(&[none; MAX_SETS]).is_ok());
+        assert!(wide.check(&[none; MAX_SETS + 1]).is_err());
+    }
+
+    #[test]
+    fn group_offsets_stay_inside_the_table() {
+        let table = [1, 2, 3, 4];
+        assert_eq!(slice_of(&table, 1, 2).ok(), Some(&table[1..3]));
+        assert_eq!(slice_of(&table, 4, 0).ok(), Some(&table[4..]));
+        assert!(slice_of(&table, 3, 2).is_err());
+        assert!(slice_of(&table, u32::MAX, 2).is_err());
+        assert!(slice_of(&table, 2, u32::MAX).is_err());
     }
 }

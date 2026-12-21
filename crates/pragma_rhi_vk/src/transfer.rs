@@ -690,6 +690,10 @@ impl Device {
     }
     /// Invalidate immediately and free after the last submission.
     pub fn release(&mut self, id: u64) {
+        // The indirect scratch belongs to the translator.
+        if self.dispatch.is_scratch(id) {
+            return;
+        }
         if let Some(b) = self.buffers.get_mut(&id) {
             b.dead = true
         }

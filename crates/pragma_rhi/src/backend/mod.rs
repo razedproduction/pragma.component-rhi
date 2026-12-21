@@ -579,7 +579,8 @@ impl DeviceBackend {
                         BufferBindingType::Storage { .. } => pragma_rhi_vk::BufferKind::Storage,
                     };
                     bindings.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: core::mem::size_of::<pragma_rhi_vk::LayoutBinding>() as u64,
+                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
+                            .unwrap_or(u64::MAX),
                     })?;
                     bindings.push(pragma_rhi_vk::LayoutBinding::new(
                         entry.binding,
@@ -639,7 +640,8 @@ impl DeviceBackend {
                         return Err(RhiError::NativeUnsupported("texture and sampler bindings"));
                     };
                     list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: core::mem::size_of::<pragma_rhi_vk::GroupEntry>() as u64,
+                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
+                            .unwrap_or(u64::MAX),
                     })?;
                     list.push(pragma_rhi_vk::GroupEntry::new(
                         *binding,
@@ -996,24 +998,28 @@ fn native_id<W, N>(obj: &Obj<W, N>) -> Result<u64, RhiError> {
     }
 }
 #[cfg(feature = "native")]
-fn push<'a>(
-    list: &mut smallvec::SmallVec<[pragma_rhi_vk::Command<'a>; 32]>,
-    command: pragma_rhi_vk::Command<'a>,
-) -> Result<(), RhiError> {
-    list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-        bytes: core::mem::size_of::<pragma_rhi_vk::Command<'_>>() as u64,
-    })?;
-    list.push(command);
-    Ok(())
-}
-#[cfg(feature = "native")]
 fn native_execute(
     d: &mut pragma_rhi_vk::Device,
     batches: &[Batch<'_>],
     index: u64,
 ) -> Result<(), RhiError> {
+    // The device owns the stream's storage, so a steady-state submission allocates nothing.
+    d.record_reset();
+    let result = native_record(d, batches);
+    match result {
+        Ok(()) => d.submit_recorded(index).map_err(native_error),
+        Err(e) => {
+            d.record_reset();
+            Err(e)
+        }
+    }
+}
+
+/// Resolves the validated batches into the device's recorded stream.
+#[cfg(feature = "native")]
+fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
     use pragma_rhi_vk::Command;
-    let mut commands = smallvec::SmallVec::<[Command<'_>; 32]>::new();
+    let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
     for op in batches.iter().flat_map(|b| &b.ops) {
         match op {
             Op::CopyBufferToBuffer {
@@ -1024,8 +1030,8 @@ fn native_execute(
                 size,
             } => {
                 if *size != 0 {
-                    push(
-                        &mut commands,
+                    put(
+                        d,
                         Command::Copy(
                             native_id(src)?,
                             *src_offset,
@@ -1033,42 +1039,37 @@ fn native_execute(
                             *dst_offset,
                             *size,
                         ),
-                    )?;
+                    )
+                    .map_err(native_error)?;
                 }
             }
             Op::ClearBuffer { obj, offset, size } => {
                 if *size != 0 {
-                    push(
-                        &mut commands,
-                        Command::Clear(native_id(obj)?, *offset, *size),
-                    )?;
+                    put(d, Command::Clear(native_id(obj)?, *offset, *size))
+                        .map_err(native_error)?;
                 }
             }
             Op::ComputePass(pass) => {
                 for op in &pass.ops {
-                    push(
-                        &mut commands,
-                        match op {
-                            ComputeOp::SetPipeline(pipeline) => {
-                                Command::Pipeline(native_id(pipeline)?)
-                            }
-                            ComputeOp::SetBindGroup(index, group, offsets) => Command::Group {
-                                index: *index,
-                                group: native_id(group)?,
-                                offsets,
-                            },
-                            ComputeOp::Dispatch(counts) => Command::Dispatch(*counts),
-                            ComputeOp::DispatchIndirect(buffer, offset) => {
-                                Command::DispatchIndirect(native_id(buffer)?, *offset)
-                            }
-                        },
-                    )?;
+                    match op {
+                        ComputeOp::SetPipeline(pipeline) => {
+                            put(d, Command::Pipeline(native_id(pipeline)?))
+                        }
+                        ComputeOp::SetBindGroup(index, group, offsets) => {
+                            d.record_group(*index, native_id(group)?, offsets)
+                        }
+                        ComputeOp::Dispatch(counts) => put(d, Command::Dispatch(*counts)),
+                        ComputeOp::DispatchIndirect(buffer, offset) => {
+                            put(d, Command::DispatchIndirect(native_id(buffer)?, *offset))
+                        }
+                    }
+                    .map_err(native_error)?;
                 }
             }
             _ => return Err(RhiError::NativeUnsupported("texture and render commands")),
         }
     }
-    d.submit_commands(&commands, index).map_err(native_error)
+    Ok(())
 }
 
 #[cfg(test)]

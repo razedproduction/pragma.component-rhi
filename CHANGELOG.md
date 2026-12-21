@@ -21,6 +21,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   `native`). `ComputePass::dispatch_workgroups_indirect`,
   `RhiError::UntrustedShader`. Compute-only facade test against a CPU oracle at
   2^8 to 2^20 words. `docs/migration-2.0.md` is the consumer rework ledger.
+- Indirect dispatch is bounded on the device: counts above 65535 dispatch nothing
+  (reviewed `clampargs` kernel, private scratch, at most 256 indirect dispatches
+  per submission, same rule on every provider). Layouts are checked against the
+  device's descriptor limits (`Error::Layout`). The leaf records command streams
+  in device-owned, reused storage (`record`, `submit_recorded`). The registry
+  test reads the reviewed reflection and SPIR-V per binding (DECISIONS.md #55).
 
 ### Fixed
 

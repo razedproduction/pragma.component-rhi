@@ -1221,6 +1221,9 @@ const fn index_size(format: IndexFormat) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // The device's queue
 
+/// The most indirect dispatches one submission may hold (DECISIONS.md #53).
+pub(crate) const MAX_INDIRECT_DISPATCHES: usize = 256;
+
 impl Device {
     /// Validates a command buffer against the live tables without submitting it.
     pub(crate) fn check_commands(&self, buffer: &CommandBuffer) -> Result<(), RhiError> {
@@ -1366,6 +1369,32 @@ impl Device {
         }
         for buffer in buffers {
             batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
+        }
+        // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
+        // the first to refuse a stream.
+        let indirect: usize = batches
+            .iter()
+            .flat_map(|batch| &batch.ops)
+            .map(|op| match op {
+                Op::ComputePass(pass) => pass
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
+                    .count(),
+                _ => 0,
+            })
+            .sum();
+        if indirect > MAX_INDIRECT_DISPATCHES {
+            return Err((
+                RhiError::InvalidCommand {
+                    label: None,
+                    command: "dispatch_workgroups_indirect",
+                    reason: format!(
+                        "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
+                    ),
+                },
+                true,
+            ));
         }
         let mut probe = match (started, self.timing.as_ref()) {
             (Some(started), Some(timing)) => {

@@ -14,7 +14,10 @@ pub use transfer::cache::{
     CacheError, CacheLoad, DriverCache, DriverCacheConfig, DriverCacheReport, Reject,
 };
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
-pub use transfer::dispatch::{BufferKind, BufferUse, Command, GroupEntry, LayoutBinding, Stages};
+pub use transfer::dispatch::{
+    BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, INDIRECT_LIMIT, LayoutBinding,
+    MAX_COMMANDS, MAX_INDIRECT, MAX_OFFSETS, Stages,
+};
 pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
@@ -88,6 +91,9 @@ pub enum Error {
     /// or the layouts and bound resources of its pipeline.
     #[error("native interface mismatch: {0}")]
     Interface(&'static str),
+    /// A descriptor or pipeline layout exceeds what the device allows.
+    #[error("native layout exceeds the device: {0}")]
+    Layout(&'static str),
     /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,
