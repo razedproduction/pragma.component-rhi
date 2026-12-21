@@ -4,14 +4,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::Arc;
+mod registry;
 mod slang;
 mod transfer;
+pub use registry::{Access, Interface, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
 pub use transfer::cache::{
     CacheError, CacheLoad, DriverCache, DriverCacheConfig, DriverCacheReport, Reject,
 };
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
+pub use transfer::dispatch::{BufferKind, BufferUse, Command, GroupEntry, LayoutBinding, Stages};
 pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
@@ -81,6 +84,10 @@ pub enum Error {
     /// A presentation call failed; the device is intact.
     #[error("surface: {0}")]
     Surface(SurfaceFault),
+    /// A pipeline, bind group or dispatch does not match the reviewed interface of its module,
+    /// or the layouts and bound resources of its pipeline.
+    #[error("native interface mismatch: {0}")]
+    Interface(&'static str),
     /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,

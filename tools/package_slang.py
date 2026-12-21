@@ -76,3 +76,15 @@ for stem in ("scan0","scan1","colorVS","colorPS","quadVS","quadPS","gradient"):
         sys.exit(f"Unreviewed {stem} SPIR-V")
     if (out / f"{stem}.json").read_text() != (source / ("scan.json" if shader == "scan" else f"{stem}.json")).read_text():
         sys.exit(f"Unreviewed {stem} reflection")
+
+# Reproduce the reviewed compute kernels of the trusted-module registry (DECISIONS.md #53).
+for stem in ("reduce", "scanblock", "scanadd", "particle"):
+    args = (source / f"{stem}.args").read_text().split()
+    subprocess.run([compiler, *args], cwd=out, check=True, timeout=30)
+    deps = (out / "deps").read_text().replace("\\:", ":").replace("\\\\", "\\").replace("\\ ", " ")
+    if deps.strip() != f"{stem}.spv: {out / (stem + '.slang')}":
+        sys.exit(f"Unexpected shader closure: {deps}")
+    if (out / f"{stem}.spv").read_bytes() != (source / f"{stem}.spv").read_bytes():
+        sys.exit(f"Unreviewed {stem} SPIR-V")
+    if (out / f"{stem}.json").read_text() != (source / f"{stem}.json").read_text():
+        sys.exit(f"Unreviewed {stem} reflection")
