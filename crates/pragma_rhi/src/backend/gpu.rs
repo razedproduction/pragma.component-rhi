@@ -530,7 +530,7 @@ impl GpuDevice {
                 let mut encoder = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: batch.label });
                 for op in &batch.ops {
-                    encode(&mut encoder, op, &mut timer)?;
+                    encode(&mut encoder, batch, op, &mut timer)?;
                 }
                 // Resolve in the last buffer: no extra encoder per submission.
                 if Some(position) == last
@@ -1030,6 +1030,7 @@ fn buffer_copy<'a>(region: &BufRegion<'a>) -> Result<wgpu::TexelCopyBufferInfo<'
 /// Records one validated command into a wgpu encoder.
 fn encode(
     encoder: &mut wgpu::CommandEncoder,
+    batch: &Batch<'_>,
     op: &Op<'_>,
     timer: &mut PassTimer<'_>,
 ) -> Result<(), RhiError> {
@@ -1065,7 +1066,8 @@ fn encode(
             texture_copy(dst)?,
             convert::extent(*size),
         ),
-        Op::RenderPass(pass) => {
+        Op::RenderPass(index) => {
+            let pass = batch.pass(*index)?;
             let colors = pass
                 .colors
                 .iter()
