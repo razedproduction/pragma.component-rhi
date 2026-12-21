@@ -3,8 +3,9 @@
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
 **Target** — [2.0 architecture](architecture.md) with direct Vulkan through
 ash, Slang and Null. [Earlier milestones and reviews](#release-history)
-remain below. V1 adds headless transfers and V2 a checked integer kernel.
-Non-coherent hardware coverage remains open.
+remain below. Each gate records its reviews and open coverage under its
+heading. Still open across gates: a non-coherent host memory type (V1),
+positive ASTC execution (V2) and Linux GPU and hosted CI runs.
 
 ## Native Vulkan roadmap
 
