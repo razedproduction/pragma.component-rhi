@@ -28,6 +28,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 - Native pipelines whose colour target list ends in `None`, or holds only `None`, match
   their render pass.
+- The private argument buffer of indirect draws cannot be released.
 
 ### Changed (breaking toward 2.0; see docs/migration-2.0.md)
 

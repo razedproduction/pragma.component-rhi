@@ -2429,6 +2429,64 @@ mod tests {
         Ok(())
     }
 
+    /// The particle vertex stage and a pipeline of it over `targets`.
+    fn particle_spec(d: &mut Device) -> Result<(u64, u64), Error> {
+        use crate::{BufferKind, LayoutBinding, Stages};
+        let set = d.create_set_layout(&[LayoutBinding::new(
+            0,
+            BufferKind::Storage,
+            false,
+            Stages::new(false, true, false),
+        )])?;
+        Ok((set, d.create_pipeline_layout(&[set])?))
+    }
+
+    fn particle_pipeline(
+        d: &mut Device,
+        layout: u64,
+        change: impl FnOnce(&mut RenderPipelineSpec<'_>),
+    ) -> Result<u64, Error> {
+        use crate::TrustedModule;
+        let module = |name| TrustedModule::named(name).ok_or(Error::Invalid);
+        let targets = [Some(ColorTargetSpec::new(TexelFormat::Rgba8Unorm))];
+        let mut spec = RenderPipelineSpec::new(layout, module("particleVS")?);
+        spec.fragment = Some(module("particlePS")?);
+        spec.targets = &targets;
+        change(&mut spec);
+        d.create_render_pipeline(&spec)
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn the_draw_scratch_cannot_be_released() -> Result<(), Error> {
+        use crate::{BufferUse, GroupEntry};
+        let mut d = device()?;
+        let (set, layout) = particle_spec(&mut d)?;
+        let pipeline = particle_pipeline(&mut d, layout, |_| {})?;
+        let particles = d.allocate_buffer(16, BufferUse::new(true, false, false))?;
+        let args = d.allocate_buffer(16, BufferUse::new(false, false, true))?;
+        let group = d.create_bind_group(set, &[GroupEntry::new(0, particles, 0, 16)])?;
+        let texture = target(&mut d)?;
+        let view = view(&mut d, texture)?;
+        let draw = |d: &mut Device, index| {
+            let mut color = ColorAttachmentSpec::new(view);
+            color.clear = Some([0.0; 4]);
+            let mut pass = PassSpec::default();
+            pass.colors[0] = Some(color);
+            d.record_pass(&pass)?;
+            d.record(Command::RenderPipeline(pipeline))?;
+            d.record_group(0, group, &[])?;
+            d.record(Command::DrawIndirect(args, 0))?;
+            d.record(Command::EndPass)?;
+            d.submit_recorded(index)
+        };
+        draw(&mut d, 1)?;
+        let clamp = d.dispatch.render.clamp.ok_or(Error::Invalid)?;
+        d.release(clamp.args);
+        d.release_group(clamp.group);
+        draw(&mut d, 2)
+    }
+
     fn clear(d: &mut Device, view: u64) -> Result<(), Error> {
         let mut color = ColorAttachmentSpec::new(view);
         color.clear = Some([1.0; 4]);

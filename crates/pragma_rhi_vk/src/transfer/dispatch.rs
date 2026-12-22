@@ -615,7 +615,9 @@ struct Clamp {
 impl State {
     /// Whether the id is a private buffer of the translator, which `release` must not free.
     pub(super) fn is_scratch(&self, id: u64) -> bool {
-        self.clamp.is_some_and(|c| c.args == id) || self.textures.zero == Some(id)
+        self.clamp.is_some_and(|c| c.args == id)
+            || self.render.clamp.is_some_and(|c| c.args == id)
+            || self.textures.zero == Some(id)
     }
 
     /// Whether the id is the private scratch group, which `release_group` must not free.
