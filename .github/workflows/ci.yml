@@ -118,9 +118,10 @@ jobs:
           cargo test -p pragma_rhi_vk --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/leaf-render.log
           cargo test -p pragma_rhi --no-default-features --features native --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/render.log
           cargo test -p pragma_rhi --no-default-features --features native --test timing -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/timing.log
+          cargo test -p pragma_rhi --no-default-features --features native --test coupling -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/coupling.log
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/parity.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture

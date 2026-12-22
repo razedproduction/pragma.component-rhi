@@ -1366,7 +1366,7 @@ impl Device {
             }
             if self.dispatch.textures.zero.is_none() {
                 let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-                let (zero, _) = self.allocate_flags(ZERO_BYTES, false, usage)?;
+                let (zero, _) = self.allocate_flags(ZERO_BYTES, false, usage, false)?;
                 self.dispatch.textures.zero = Some(zero);
             }
         }

@@ -183,6 +183,8 @@ pub struct BufferUse {
     pub vertex: bool,
     /// Bindable as an index buffer.
     pub index: bool,
+    /// The host reads the buffer: it prefers cached memory when the adapter has one.
+    pub host_read: bool,
 }
 
 impl BufferUse {
@@ -194,6 +196,7 @@ impl BufferUse {
             indirect,
             vertex: false,
             index: false,
+            host_read: false,
         }
     }
 }
@@ -780,7 +783,8 @@ impl Device {
         if usage.index {
             flags |= vk::BufferUsageFlags::INDEX_BUFFER;
         }
-        self.allocate_flags(size, false, flags).map(|(id, _)| id)
+        self.allocate_flags(size, false, flags, usage.host_read)
+            .map(|(id, _)| id)
     }
 
     /// A descriptor set layout. Equal layouts share one id. Bindings must

@@ -466,6 +466,12 @@ impl DeviceBackend {
                     );
                     usage.vertex = info.usage.contains(BufferUsages::VERTEX);
                     usage.index = info.usage.contains(BufferUsages::INDEX);
+                    // What `read_buffer` or a mapping may read on the host; upload memory
+                    // keeps the default choice.
+                    usage.host_read = info
+                        .usage
+                        .intersects(BufferUsages::MAP_READ | BufferUsages::COPY_SRC)
+                        && !info.usage.contains(BufferUsages::MAP_WRITE);
                     usage
                 })
                 .map(Obj::Native)

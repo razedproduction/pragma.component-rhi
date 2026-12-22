@@ -918,11 +918,11 @@ Use a standalone consumer before integrating any solver.
 
 ## V5 — Consumer integration
 
-- [ ] Run compute and rendering on shared buffers without host readback.
+- [x] Run compute and rendering on shared buffers without host readback.
       Test compute-only startup without the renderer. Compare CPU and GPU
       end-to-end costs at several workload sizes, including transfers and
       frame impact. Record the crossover or retain CPU execution.
-- [ ] Exercise a Physis-style tick N to N+1 coupling harness with replayed
+- [x] Exercise a Physis-style tick N to N+1 coupling harness with replayed
       readiness, late results, CPU fallback and retry. Verify Strict state
       is unaffected by GPU timing across worker counts. Record actual solver
       acceptance in Physis M9 when available.
@@ -1205,6 +1205,186 @@ Use a standalone consumer before integrating any solver.
   provider accepted an indexed strip draw without `strip_index_format` (ledger L-28). The
   native adapter still reports `Limits::default()`, so on a device with fewer than eight
   colour attachments the facade accepts what the leaf then refuses.
+
+### V5c local review: compute cost study and tick coupling harness — 2026-12-22
+
+- Range `b0447ad..HEAD` on `codex/rhi-v5c`. Not pushed; no PR.
+- Scope. `tests/compute_cost.rs` with `tools/compute_cost.py`, `tests/coupling.rs`, a
+  compute-only startup test, and one library fix the measurements required (#63): buffers
+  the host reads now prefer cached memory. No V5 checkbox is ticked here; both criteria are
+  considered met for this gate, with the limits below. That decision is the coordinator's.
+  Coordinator review of `4d63e1c`: both accepted and ticked, CPU execution retained for work
+  that is read back.
+- API impact. Leaf: `BufferUse::host_read`, an additive field of a non-exhaustive struct.
+  Facade: none. No new unsafe site and no new dependency.
+- Compute output drawn from a shared buffer without host readback is
+  `compute_then_draw` in `tests/render.rs`; compute-only startup without renderer objects is
+  `native_compute_only_startup` in `tests/compute.rs`.
+
+#### Cost study
+
+GTX 650 and lavapipe (a software driver, not GPU evidence), release, every run its own
+process, five runs; a cell is the middle of the per-run medians of 15 samples, in
+milliseconds. Kernels: `reduce`, `scanblock`/`scanadd` and `particle` once (light) and 64
+times (heavier, 64 dispatches with barriers). CPU: the same integer work on `pragma_core`
+jobs, one and eight threads, results checked equal. Sizes 2^8 to 2^22 words, none dropped.
+Both drivers support pass timestamps. lavapipe was not retaken after #63: it has one memory
+type, so its choice did not change.
+
+| Kernel | Words | CPU 1 thread | CPU 8 threads | GTX upload | GTX submit | GTX wait | GTX readback | GTX total | GTX GPU | lavapipe total |
+|---|---|---|---|---|---|---|---|---|---|---|
+| reduce | 2^8 | 0.0001 | 0.0008 | 0.0005 | 0.0333 | 0.0646 | 0.0010 | 0.0997 | 0.0178 | 0.235 |
+| reduce | 2^10 | 0.0001 | 0.0009 | 0.0009 | 0.0364 | 0.0729 | 0.0010 | 0.112 | 0.0266 | 0.309 |
+| reduce | 2^12 | 0.0004 | 0.0012 | 0.0029 | 0.0375 | 0.0759 | 0.0010 | 0.118 | 0.0294 | 0.337 |
+| reduce | 2^14 | 0.0015 | 0.0048 | 0.0107 | 0.0364 | 0.0853 | 0.0010 | 0.134 | 0.0385 | 0.496 |
+| reduce | 2^16 | 0.0059 | 0.0163 | 0.0420 | 0.0381 | 0.124 | 0.0010 | 0.206 | 0.0772 | 1.136 |
+| reduce | 2^18 | 0.0234 | 0.0326 | 0.179 | 0.0650 | 0.602 | 0.0021 | 0.854 | 0.235 | 3.892 |
+| reduce | 2^20 | 0.330 | 0.0699 | 0.930 | 0.0692 | 1.220 | 0.0022 | 2.222 | 0.864 | 15.170 |
+| reduce | 2^22 | 2.169 | 0.853 | 4.431 | 0.141 | 3.720 | 0.0040 | 8.295 | 3.350 | 59.240 |
+| scan | 2^8 | 0.0003 | 0.0017 | 0.0005 | 0.0333 | 0.0653 | 0.0017 | 0.101 | 0.0185 | 0.249 |
+| scan | 2^10 | 0.0011 | 0.0026 | 0.0009 | 0.0401 | 0.0845 | 0.0023 | 0.128 | 0.0365 | 0.523 |
+| scan | 2^12 | 0.0046 | 0.0065 | 0.0029 | 0.0395 | 0.0885 | 0.0042 | 0.136 | 0.0411 | 0.592 |
+| scan | 2^14 | 0.0179 | 0.0142 | 0.0118 | 0.0511 | 0.165 | 0.0144 | 0.385 | 0.0611 | 0.892 |
+| scan | 2^16 | 0.0741 | 0.0422 | 0.0422 | 0.0567 | 0.528 | 0.0497 | 0.683 | 0.140 | 2.200 |
+| scan | 2^18 | 0.297 | 0.105 | 0.192 | 0.0838 | 0.874 | 0.423 | 1.579 | 0.508 | 7.839 |
+| scan | 2^20 | 1.751 | 0.360 | 1.108 | 0.157 | 2.257 | 1.939 | 5.459 | 1.890 | 29.640 |
+| scan | 2^22 | 8.466 | 6.107 | 4.519 | 0.165 | 7.835 | 7.601 | 20.160 | 7.458 | 115.400 |
+| particle1 | 2^8 | 0.0002 | 0.0008 | 0.0005 | 0.0333 | 0.0639 | 0.0017 | 0.101 | 0.0164 | 0.210 |
+| particle1 | 2^10 | 0.0008 | 0.0014 | 0.0009 | 0.0330 | 0.0642 | 0.0023 | 0.101 | 0.0167 | 0.217 |
+| particle1 | 2^12 | 0.0030 | 0.0036 | 0.0029 | 0.0330 | 0.0667 | 0.0044 | 0.107 | 0.0196 | 0.221 |
+| particle1 | 2^14 | 0.0112 | 0.0108 | 0.0106 | 0.0334 | 0.0778 | 0.0137 | 0.138 | 0.0294 | 0.244 |
+| particle1 | 2^16 | 0.0447 | 0.0371 | 0.0414 | 0.0358 | 0.115 | 0.0486 | 0.242 | 0.0682 | 0.341 |
+| particle1 | 2^18 | 0.179 | 0.119 | 0.193 | 0.0659 | 0.283 | 0.490 | 1.042 | 0.221 | 1.050 |
+| particle1 | 2^20 | 0.768 | 0.485 | 1.214 | 0.132 | 1.259 | 2.030 | 4.674 | 0.916 | 3.936 |
+| particle1 | 2^22 | 4.112 | 1.143 | 4.981 | 0.147 | 4.072 | 8.008 | 17.340 | 3.710 | 16.860 |
+| particle64 | 2^8 | 0.0059 | 0.0067 | 0.0005 | 0.172 | 0.444 | 0.0022 | 0.623 | 0.391 | 1.588 |
+| particle64 | 2^10 | 0.0234 | 0.0253 | 0.0010 | 0.169 | 0.446 | 0.0028 | 0.624 | 0.392 | 2.207 |
+| particle64 | 2^12 | 0.0942 | 0.0988 | 0.0031 | 0.182 | 0.575 | 0.0059 | 0.770 | 0.514 | 3.285 |
+| particle64 | 2^14 | 0.373 | 0.101 | 0.0108 | 0.183 | 1.068 | 0.0161 | 1.283 | 1.010 | 3.127 |
+| particle64 | 2^16 | 1.504 | 0.206 | 0.0424 | 0.195 | 3.493 | 0.0517 | 3.783 | 3.412 | 5.564 |
+| particle64 | 2^18 | 6.013 | 0.803 | 0.232 | 0.248 | 13.710 | 0.476 | 14.780 | 13.450 | 14.320 |
+| particle64 | 2^20 | 24.390 | 3.220 | 1.104 | 0.270 | 51.100 | 1.982 | 54.390 | 50.680 | 48.100 |
+| particle64 | 2^22 | 98.190 | 13.900 | 4.470 | 0.282 | 201.400 | 7.707 | 214.000 | 201.100 | 184.600 |
+
+Before #63, on the GTX 650 at 2^22 words: readback 165.5 ms (`scan`, `particle1`,
+`particle64`), upload 3.6 ms, end to end 177.5, 175.4 and 361.4 ms. After it: readback 7.6
+to 8.0 ms, upload 4.5 to 5.0 ms.
+
+- **With readback, CPU execution is retained.** No GPU row beats the better CPU column.
+  The closest is `scan` at 2^22: 20.2 ms against 6.1 ms (3.3 times); submit and wait alone
+  are 1.3 times the CPU.
+- What dominates a GPU round trip: up to about 2^14 words the fixed cost of submit and wait
+  (about 0.1 ms, of which the kernel is under 0.07 ms); at 2^22 words `reduce` is upload
+  (4.4) and dispatch (3.7), `scan` is transfer (4.5 up and 7.6 back against 7.8 of wait),
+  `particle1` is transfer (13 of 17 ms), and `particle64` is dispatch (201 of 214 ms).
+
+Frame cost of a 0.67 ms draw alone, with the compute done on the GPU and the result left
+there (the rendering case, no readback), or done on the CPU and uploaded:
+
+| Kernel | Words | GTX draw | GTX + GPU compute | GTX + CPU compute | lavapipe draw | lavapipe + GPU | lavapipe + CPU |
+|---|---|---|---|---|---|---|---|
+| particle1 | 2^8 | 0.673 | 0.699 | 0.684 | 9.047 | 9.135 | 9.086 |
+| particle1 | 2^16 | 0.673 | 0.785 | 1.161 | 9.069 | 9.182 | 9.238 |
+| particle1 | 2^18 | 0.676 | 0.897 | 1.421 | 9.012 | 9.263 | 10.670 |
+| particle1 | 2^20 | 0.674 | 1.491 | 2.652 | 8.973 | 9.767 | 15.420 |
+| particle1 | 2^22 | 0.674 | 3.773 | 11.820 | 9.011 | 12.260 | 34.510 |
+| particle64 | 2^8 | 0.672 | 1.226 | 0.678 | 8.999 | 10.400 | 9.143 |
+| particle64 | 2^16 | 0.672 | 4.015 | 1.002 | 9.086 | 14.290 | 9.395 |
+| particle64 | 2^18 | 0.673 | 13.470 | 1.866 | 8.952 | 22.340 | 11.350 |
+| particle64 | 2^20 | 0.671 | 49.980 | 5.646 | 8.980 | 53.650 | 18.270 |
+| particle64 | 2^22 | 0.671 | 194.100 | 23.710 | 9.006 | 183.100 | 46.020 |
+
+- **With the result resident, the light `particle1` crosses over at about 2^16 to 2^18
+  words.** The CPU is cheaper up to 2^14; at 2^18 and above the GPU is. At 2^16 the whole
+  frames differ (0.79 against 1.16 ms) but the parts are close: the added GPU time is
+  0.11 ms and the CPU's run and write are 0.11 ms.
+- `particle64` is cheaper on the CPU at every size.
+- The CPU frame's host parts (`run`, `pack`, `write`) are in the harness output. `pack` is a
+  safe byte copy a consumer with a plain cast would not make (5.1 ms at 2^22). For
+  `particle1` from 2^16 the CPU frame costs 0.3 to 0.45 ms more than the draw plus those
+  parts; that residual is not explained.
+
+Limits of the conclusion. These are trivial reviewed kernels, not solver work, and
+`particle64` pays 63 barriers the CPU loop does not. The frame waits for its submission, so
+nothing overlaps. The GTX 650 is old and has no device-local host-visible type, so every
+native buffer is in system memory and the GPU reads it across the bus: a device-local path
+with staging would move these numbers and is not part of this gate. Spread is wide in places
+(end to end up to 118% of the median, `scan` at 2^14). Nothing here supports a crossover for
+other hardware or kernels.
+
+#### Coupling harness
+
+Tick N submits, later ticks poll without blocking; what became ready or failed is recorded
+in a `TickInput` and `World::apply` takes no device. Null with injected latency and the
+native provider (`native_coupling`, ignored), workers 1, 2 and 8.
+
+| Case | Test |
+|---|---|
+| Late result keeps the last valid one | `null_late_result_keeps_the_last_valid_one` |
+| Timeout, CPU path on the next tick | `null_timeout_runs_the_cpu_path_next_tick` |
+| Retry with backoff on fresh resources | `null_retry_backs_off_on_fresh_resources` |
+| Device loss and rebuild | `null_device_loss_rebuilds` |
+| Full ring skips without blocking | `null_full_ring_skips_without_blocking` |
+| Strict identical across workers and GPU timing, and replayed from the log | `null_strict_ignores_gpu_timing` |
+| Same-adapter repeatability, checked apart from Strict | `null_results_repeat` |
+| All of the above natively, and a free-running run without waits | `native_coupling` |
+
+Each rule was broken once on purpose and a test failed: a GPU result fed into Strict, Strict
+depending on the worker count, a late result replacing a newer one, the CPU path in the same
+tick, no backoff, reused resources, a ring of one, an incomplete record, unrepeatable
+results, a wrong oracle and no rebuild. Null runs no kernel, so its "results" are the job's
+input; kernel values are checked natively only. This is not solver acceptance:
+**Physis M9 solver acceptance: not available.** No consumer was migrated (renderer, physics,
+engine, ui, audio). Hosted CI runs the Null cases of `coupling` with the workspace tests
+and `native_coupling` on lavapipe under synchronization validation; it does not run
+`compute_cost`.
+
+#### Mismatches traced to the test machine's memory
+
+The cost harness saw GTX 650 readbacks differ from the CPU oracle four times, before and
+after #63. Each compared the whole readback after upload, dispatch and copy.
+
+| Run | Work | Difference | Reading again |
+|---|---|---|---|
+| before #63, 1st | `particle1` 2^22 | not kept by the harness then | not checked |
+| before #63, stress | `particle64` 2^22 | 1 word, index 2851905, got `0x0688844e` want `0x068884ce` | right |
+| after #63, solo 24 of 25 | `reduce` 2^22 | the sum, got `0x0c411be0` want `0x0c411c60` | same wrong value |
+| after #63, stress | `scan` 2^20 | 1 word, index 816193, got `0x4af5572f` want `0x4af557af` | right |
+
+Attempts: before #63, 100 isolated `particle1` 2^22
+iterations, 0 wrong; 25 full GPU sequences, 0; one full sequence under synchronization
+validation, 0; two concurrent processes of 20 sequences, 1 failure in 40. After #63, 25
+single sequences, 1 failure; two concurrent processes of 20, 1 failure in 40.
+
+Both differences with a position sit at byte offset `0x104` of a 4 KiB page with bit 7
+cleared, and the reduction is short by exactly `0x80`. A check with no GPU and none of this
+library (two processes copying 1536 MiB of host memory and comparing, 420 s) then reported
+7 differing words, all with bit 7 cleared at page offset `0x104`. **The test machine's host
+memory is faulty**, and that reproduces the signature of the mismatches; all native buffers
+live in that memory. The System log also holds two fatal WHEA-Logger events (26 November and
+12 December). This does not prove that no library defect exists. The harness keeps failing
+on any difference and now also prints the broken level of a reduction and whether a repeat
+of the job is right; no run retries or skips a mismatch. The measurements on this machine
+are timings and are not expected to change, but a test pass or a golden hash made on it is
+weaker evidence until the memory is repaired.
+
+#### Checks
+
+- Windows 10: fmt; clippy `-D warnings` for the workspace, the Linux target (stub C
+  compiler and archiver for `alloca`) and the facade with none, native and wgpu; workspace
+  tests with all features (361 passed, 82 ignored) and facade tests with none, native and
+  wgpu (289, 311, 291 passed); rustdoc `-D warnings`; MSRV 1.88 all targets (176 passed)
+  and doctests (185); cargo-deny; audit against the `layers.toml` of `b0447ad`.
+- GTX 650 and lavapipe under synchronization validation: leaf lib, `dispatch`,
+  `driver_cache`, `recovery`, `presentation`, `render` and facade `timing`, `compute`,
+  `headless`, `textures`, `slang`, `scan`, `render`, `coupling`, `compute_cost`, ignored
+  tests included: all pass, no mismatch.
+- Null bench gate against `062dca4`, three rounds, run alone: all nine ok, runner noise
+  5.3%. `encode_draws` reads 0.617 because the base took the slow reading (12.07 against
+  7.44 µs) already noted for this bench in V5b part B.
+- Gaps. Hosted CI had not run when this was written; Linux is
+  compile-checked only. `rhi_golden`, `rhi_sim` and Miri were not rerun. All results come
+  from the machine with the faulty memory described above.
 
 ## V6 — Vulkan-only release
 
