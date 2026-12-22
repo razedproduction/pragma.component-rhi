@@ -7,7 +7,9 @@
 //! against its [`Limits`], and names them by `Copy` generational handles. Every failure,
 //! including device loss and out-of-memory, is an [`RhiError`]; nothing panics.
 //!
-//! Shader modules (WGSL or SPIR-V) are validated by naga on every backend; bind group layouts,
+//! Shader modules (WGSL or SPIR-V) are validated by naga on every backend, except that a
+//! build with the `native` feature describes a reviewed registry binary from the registry;
+//! bind group layouts,
 //! bind groups, pipeline layouts and render and compute pipelines are checked against each
 //! other and the shaders' interfaces before a backend compiles anything. Pipelines are cached
 //! per device and can be compiled on a pragma.core executor's blocking pool

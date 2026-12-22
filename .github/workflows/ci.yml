@@ -115,9 +115,12 @@ jobs:
           grep -F 'scan cold=1 warm=0 repaired=1 builds=8 alternating=8' target/scan.log
           grep -i llvmpipe target/slang.log
           grep -F 'Bc1 exact' target/slang.log
+          cargo test -p pragma_rhi_vk --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/leaf-render.log
+          cargo test -p pragma_rhi --no-default-features --features native --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/render.log
+          cargo test -p pragma_rhi --no-default-features --features native --test timing -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/timing.log
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/parity.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture

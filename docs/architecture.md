@@ -498,6 +498,14 @@ Review of the new stages (SPIR-V disassembly and `spirv-val --target-env vulkan1
 - `particlePS`: passes the vertex colour through.
 - `drawclamp` (64 threads): thread `i` touches words `16i..16i+11` only, when `i < length/16`.
 
+The facade (#60, #61) compiles render pipelines from registry stages and records passes into the
+same stream as compute and copies. `RenderPass` has stencil reference, blend constant and both
+indirect draws on every provider. `colorVS` reads push constants, which the facade does not
+offer, so it is refused; `colorUniformVS` reads the same block from a uniform. `rhi_golden
+--compare-vulkan` draws every scene through the facade and requires the closed profile's bytes.
+`quadVS` subtracts the draw's base from the instance index; the difference from WGSL is ledger
+L-27.
+
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
@@ -665,7 +673,11 @@ reference-counted by wgpu and need no graveyard.
 Shaders are parsed and validated by naga inside `pragma_rhi`, before any backend (DECISIONS
 #13), so the null backend rejects exactly what wgpu would and errors point at a line and column.
 The reflection of each entry point — the resources it uses, its `@location` inputs and outputs,
-its workgroup size — is kept with the module. Pipeline creation validates in two parts: the
+its workgroup size — is kept with the module. A build with the `native` feature takes the
+reflection of a registry binary from the registry instead, on every backend (#59): naga cannot
+read every Slang binary (`quadVS`) and reads another interface for some (`gradient`), and the
+wgpu provider refuses those at `create_shader_module`. A build without `native` has no registry,
+so there Null and wgpu read every module with naga and refuse what it cannot. Pipeline creation validates in two parts: the
 descriptor's own rules against the device's limits, and the **shader interface** against the
 pipeline layout, vertex buffers and color targets (`RhiError::ShaderInterface`). Only then does
 a backend compile.
