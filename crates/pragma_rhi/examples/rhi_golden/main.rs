@@ -7,8 +7,9 @@
 //! Windows) and **lavapipe** (Vulkan, Mesa's llvmpipe, Linux). Each scene's readback is hashed
 //! (FNV-1a, 64 bits) and compared with the hash committed for that adapter in `golden.txt`
 //! next to this file. Rasterizers may legitimately differ in the last bit, so every adapter has
-//! its own hashes; within one adapter any change is a failure. Every scene also runs twice on
-//! fresh resources and must give the same bytes both times.
+//! its own hashes; within one adapter any change is a failure. A line may list several hashes,
+//! each a reviewed image of the same adapter on another CPU (DECISIONS #65). Every scene also
+//! runs twice on fresh resources and must give the same bytes both times.
 //!
 //! ```text
 //! cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
@@ -849,8 +850,11 @@ fn run_scenes(device: &mut Device) -> Res<Vec<(&'static str, u64, Output)>> {
     Ok(results)
 }
 
-/// `golden.txt`: (adapter, scene) → hash. A missing file is an empty table.
-fn load(path: &Path) -> Res<BTreeMap<(String, String), u64>> {
+/// (adapter, scene) → the accepted hashes.
+type Golden = BTreeMap<(String, String), Vec<u64>>;
+
+/// Reads `golden.txt`. A missing file is an empty table.
+fn load(path: &Path) -> Res<Golden> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut map = BTreeMap::new();
     for line in text.lines().map(str::trim) {
@@ -858,25 +862,37 @@ fn load(path: &Path) -> Res<BTreeMap<(String, String), u64>> {
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let [adapter, scene, value] = parts[..] else {
+        let [adapter, scene, ref values @ ..] = parts[..] else {
             return Err(format!("{}: bad line `{line}`", path.display()).into());
         };
-        let value = u64::from_str_radix(value, 16)?;
-        map.insert((adapter.to_owned(), scene.to_owned()), value);
+        if values.is_empty() {
+            return Err(format!("{}: no hash in `{line}`", path.display()).into());
+        }
+        let values = values
+            .iter()
+            .map(|value| u64::from_str_radix(value, 16))
+            .collect::<Result<_, _>>()?;
+        map.insert((adapter.to_owned(), scene.to_owned()), values);
     }
     Ok(map)
 }
 
-fn render(map: &BTreeMap<(String, String), u64>) -> String {
+fn render(map: &Golden) -> String {
     let mut text = String::from(
-        "# Golden image hashes of rhi_golden (DECISIONS #20): <adapter> <scene> <FNV-1a 64>.\n\
+        "# Golden image hashes of rhi_golden (DECISIONS #20): <adapter> <scene> <FNV-1a 64>...\n\
+         # Several hashes are images of one adapter on different CPUs (DECISIONS #65).\n\
          # Rewrite an adapter's lines with:\n\
          #   cargo run -p pragma_rhi --example rhi_golden -- --adapter <adapter> --bless\n",
     );
-    for ((adapter, scene), value) in map {
-        let _ = writeln!(text, "{adapter} {scene} {value:016x}");
+    for ((adapter, scene), values) in map {
+        let _ = writeln!(text, "{adapter} {scene} {}", list(values));
     }
     text
+}
+
+fn list(values: &[u64]) -> String {
+    let values: Vec<String> = values.iter().map(|v| format!("{v:016x}")).collect();
+    values.join(" ")
 }
 
 /// A binary PPM of an RGBA8 image (alpha dropped).
@@ -973,13 +989,16 @@ fn suite() -> Res<bool> {
         for (scene, value, _) in &results {
             let key = (name.to_owned(), (*scene).to_owned());
             let verdict = match golden.get(&key) {
-                Some(expected) if expected == value => "ok".to_owned(),
-                Some(expected) => format!("DIFFERENT (golden {expected:016x})"),
+                Some(expected) if expected.contains(value) => "ok".to_owned(),
+                Some(expected) => format!("DIFFERENT (golden {})", list(expected)),
                 None => "MISSING from golden.txt".to_owned(),
             };
-            adapter_ok &= verdict == "ok";
             println!("  {scene:<14} {value:016x}  {verdict}");
-            blessed.insert(key, *value);
+            // A match keeps every accepted image; a changed one replaces them all.
+            if verdict != "ok" {
+                adapter_ok = false;
+                blessed.insert(key, vec![*value]);
+            }
         }
         if !adapter_ok && let Some(dir) = &options.dump {
             std::fs::create_dir_all(dir)?;

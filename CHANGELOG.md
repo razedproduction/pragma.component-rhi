@@ -11,6 +11,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   returned as an error. New `RhiError::ShaderRejected { rule, message }` names the rule
   (DECISIONS #64).
 
+### Changed (golden images)
+
+- A line of `rhi_golden`'s `golden.txt` may list several accepted hashes. `srgb` on lavapipe has
+  two, one for each image the hosted runners produce (DECISIONS #65).
+
 ### Added (V5 shader admission)
 
 - The native provider creates pipelines from application SPIR-V: the module is screened,

@@ -850,7 +850,8 @@ lost device finishes with `DeviceLost` (DECISIONS #22, `tests/device_loss.rs`).
   descriptor validation, buffer transfers, each against a naive model; run by proptest
   (`tests/oracle.rs`) and by cargo-fuzz (`fuzz/`) with the same byte decoders.
 - **Golden images** (DECISIONS #20): `rhi_golden` hashes seven scenes per software adapter
-  (WARP, lavapipe) against `examples/rhi_golden/golden.txt`.
+  (WARP, lavapipe) against `examples/rhi_golden/golden.txt`. A scene may have several accepted
+  hashes where the runners' CPUs give different images (DECISIONS #65).
 - **Benchmarks** (DECISIONS #23) on the null backend, 1000 operations each, medians on the
   development machine (8 logical cores, Windows, release with thin LTO):
 
