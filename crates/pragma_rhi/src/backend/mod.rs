@@ -567,11 +567,17 @@ impl DeviceBackend {
         &mut self,
         label: Option<&str>,
         source: ShaderSource<'_>,
-        module: &naga::Module,
+        module: Result<&naga::Module, &str>,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
             #[cfg(feature = "wgpu")]
-            Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
+            Self::Wgpu(device) => {
+                let module = module.map_err(|why| RhiError::Shader {
+                    message: format!("the wgpu provider cannot take this module: {why}"),
+                    location: None,
+                })?;
+                device.create_shader_module(label, module).map(Obj::Wgpu)
+            }
             #[cfg(feature = "native")]
             Self::Native(_) => match source {
                 ShaderSource::SpirV(words) => pragma_rhi_vk::TrustedModule::find(words)
