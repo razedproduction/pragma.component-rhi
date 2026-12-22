@@ -798,6 +798,18 @@ impl Device {
         if spec.targets.len() > MAX_COLOR || !(spec.samples == 1 || spec.samples == 4) {
             return Err(BAD);
         }
+        if color_count(spec.targets) > self.max_color_attachments() {
+            return Err(Error::Interface(
+                "more color attachments than the device allows",
+            ));
+        }
+        if spec.alpha_to_coverage && spec.samples == 1 {
+            return Err(Error::Interface("alpha to coverage needs multisampling"));
+        }
+        let strip = matches!(spec.topology, Topology::TriangleStrip | Topology::LineStrip);
+        if spec.strip_wide.is_some() && !strip {
+            return Err(Error::Interface("primitive restart needs a strip topology"));
+        }
         let outputs = spec.fragment.map_or(&[][..], |m| m.interface().outputs);
         let inputs = spec.fragment.map_or(&[][..], |m| m.interface().inputs);
         if inputs
@@ -1438,6 +1450,22 @@ impl Device {
             depth_format = Some(format);
         }
         let extent = extent.ok_or(Error::Interface("a pass without attachments"))?;
+        if color_count(&colors) > self.max_color_attachments() {
+            return Err(Error::Interface(
+                "more color attachments than the device allows",
+            ));
+        }
+        // The framebuffer and the default viewport both cover the whole attachments.
+        let limits = self.adapter.props.limits;
+        let [viewport_width, viewport_height] = limits.max_viewport_dimensions;
+        let [width, height] = extent;
+        if width > limits.max_framebuffer_width.min(viewport_width)
+            || height > limits.max_framebuffer_height.min(viewport_height)
+        {
+            return Err(Error::Interface(
+                "attachments larger than the device's framebuffers or viewports",
+            ));
+        }
         Ok(Targets {
             frame: FrameKey {
                 views,
@@ -1451,6 +1479,10 @@ impl Device {
             },
             attached,
         })
+    }
+
+    fn max_color_attachments(&self) -> usize {
+        usize::try_from(self.adapter.props.limits.max_color_attachments).unwrap_or(usize::MAX)
     }
 
     fn check_fetch(
@@ -2485,6 +2517,56 @@ mod tests {
         d.release(clamp.args);
         d.release_group(clamp.group);
         draw(&mut d, 2)
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn states_the_device_would_refuse_are_typed_errors() -> Result<(), Error> {
+        let mut d = device()?;
+        let (_, layout) = particle_spec(&mut d)?;
+        let refused = |r: Result<u64, Error>| matches!(r, Err(Error::Interface(_)));
+        assert!(refused(particle_pipeline(&mut d, layout, |s| {
+            s.strip_wide = Some(false);
+        })));
+        assert!(refused(particle_pipeline(&mut d, layout, |s| {
+            s.alpha_to_coverage = true;
+        })));
+        // A device with the guaranteed minimum of color attachments and small framebuffers.
+        d.adapter.props.limits.max_color_attachments = 4;
+        const FIVE: [Option<ColorTargetSpec>; 5] =
+            [Some(ColorTargetSpec::new(TexelFormat::Rgba8Unorm)); 5];
+        assert!(refused(particle_pipeline(&mut d, layout, |s| {
+            s.targets = &FIVE;
+        })));
+        let mut views = Vec::new();
+        for _ in 0..5 {
+            let texture = target(&mut d)?;
+            views.push(view(&mut d, texture)?);
+        }
+        let pass_is_refused = |d: &mut Device, count: usize| -> Result<bool, Error> {
+            let mut pass = PassSpec::default();
+            for (slot, view) in pass.colors.iter_mut().zip(&views).take(count) {
+                *slot = Some(ColorAttachmentSpec::new(*view));
+            }
+            d.record_pass(&pass)?;
+            d.record(Command::EndPass)?;
+            let next = d.submitted.saturating_add(1);
+            Ok(matches!(d.submit_recorded(next), Err(Error::Interface(_))))
+        };
+        assert!(pass_is_refused(&mut d, 5)?);
+        assert!(!pass_is_refused(&mut d, 4)?);
+        let limits = d.adapter.props.limits;
+        d.adapter.props.limits.max_framebuffer_width = 2;
+        assert!(pass_is_refused(&mut d, 1)?);
+        d.adapter.props.limits = limits;
+        d.adapter.props.limits.max_framebuffer_height = 2;
+        assert!(pass_is_refused(&mut d, 1)?);
+        d.adapter.props.limits = limits;
+        d.adapter.props.limits.max_viewport_dimensions = [2, 2];
+        assert!(pass_is_refused(&mut d, 1)?);
+        d.adapter.props.limits = limits;
+        assert!(!pass_is_refused(&mut d, 1)?);
+        Ok(())
     }
 
     fn clear(d: &mut Device, view: u64) -> Result<(), Error> {

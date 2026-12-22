@@ -29,6 +29,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 - Native pipelines whose colour target list ends in `None`, or holds only `None`, match
   their render pass.
 - The private argument buffer of indirect draws cannot be released.
+- The leaf refuses with typed errors primitive restart on lists, alpha to coverage with one
+  sample, more colour attachments than the device allows and attachments larger than its
+  framebuffers or viewports.
 
 ### Changed (breaking toward 2.0; see docs/migration-2.0.md)
 
