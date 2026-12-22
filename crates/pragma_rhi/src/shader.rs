@@ -309,7 +309,12 @@ pub(crate) struct EntryReflection {
 pub(crate) struct ParsedShader {
     /// The module for a backend that compiles from naga's representation, or why there is
     /// none: a trusted binary naga cannot read, or reads differently from the registry.
+    #[cfg_attr(not(any(feature = "wgpu", feature = "native")), allow(dead_code))]
     pub(crate) module: Result<Arc<naga::Module>, String>,
+    /// Whether it reads the first vertex or instance of the draw, which only the native
+    /// provider passes to shaders.
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+    pub(crate) draw_parameters: bool,
     pub(crate) info: ShaderModuleInfo,
     pub(crate) entries: Arc<[EntryReflection]>,
 }
@@ -340,27 +345,44 @@ impl ParsedShader {
 
 /// Parses and validates a module and reflects its entry points. A binary of the native
 /// provider's trusted registry is described by the registry, on every backend of a build
-/// with the `native` feature; everything else by naga.
-pub(crate) fn parse(source: ShaderSource<'_>) -> Result<ParsedShader, RhiError> {
+/// with the `native` feature; everything else by naga. For the `native` provider the words are
+/// also checked against its subset first.
+#[cfg_attr(not(feature = "native"), allow(unused_variables))]
+pub(crate) fn parse(source: ShaderSource<'_>, native: bool) -> Result<ParsedShader, RhiError> {
     #[cfg(feature = "native")]
     if let ShaderSource::SpirV(words) = source
         && let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words)
     {
         let entries = trusted_reflection(trusted)?;
-        let module = match naga_reflection(source) {
-            Ok((module, read)) if read == entries => Ok(Arc::new(module)),
-            Ok(_) => Err("naga reads another interface than the registry's".to_owned()),
-            Err(err) => Err(err.to_string()),
+        let (module, draw_parameters) = match naga_reflection(source) {
+            Ok(read) if read.entries == entries => {
+                (Ok(Arc::new(read.module)), read.draw_parameters)
+            }
+            Ok(read) => (
+                Err("naga reads another interface than the registry's".to_owned()),
+                read.draw_parameters,
+            ),
+            Err(err) => (Err(err.to_string()), false),
         };
-        return Ok(parsed(module, entries));
+        return Ok(parsed(module, entries, draw_parameters));
     }
-    let (module, entries) = naga_reflection(source)?;
-    Ok(parsed(Ok(Arc::new(module)), entries))
+    #[cfg(feature = "native")]
+    if native && let ShaderSource::SpirV(words) = source {
+        screen::structure(words)?;
+        screen::native_subset(words)?;
+    }
+    let read = naga_reflection(source)?;
+    Ok(parsed(
+        Ok(Arc::new(read.module)),
+        read.entries,
+        read.draw_parameters,
+    ))
 }
 
 fn parsed(
     module: Result<Arc<naga::Module>, String>,
     entries: Vec<EntryReflection>,
+    draw_parameters: bool,
 ) -> ParsedShader {
     let info = ShaderModuleInfo {
         entry_points: entries
@@ -374,6 +396,7 @@ fn parsed(
     };
     ParsedShader {
         module,
+        draw_parameters,
         info,
         entries: entries.into(),
     }
@@ -450,16 +473,22 @@ fn trusted_reflection(
     }])
 }
 
-fn naga_reflection(
-    source: ShaderSource<'_>,
-) -> Result<(naga::Module, Vec<EntryReflection>), RhiError> {
+fn naga_reflection(source: ShaderSource<'_>) -> Result<Read, RhiError> {
     if let ShaderSource::SpirV(words) = source {
         screen::structure(words)?;
     }
     screen::contained(|| translate(source))
 }
 
-fn translate(source: ShaderSource<'_>) -> Result<(naga::Module, Vec<EntryReflection>), RhiError> {
+/// What naga read.
+struct Read {
+    module: naga::Module,
+    entries: Vec<EntryReflection>,
+    draw_parameters: bool,
+}
+
+fn translate(source: ShaderSource<'_>) -> Result<Read, RhiError> {
+    let mut draw_parameters = false;
     let (module, text) = match source {
         ShaderSource::Wgsl(text) => {
             let module = naga::front::wgsl::parse_str(text).map_err(|err| RhiError::Shader {
@@ -475,6 +504,9 @@ fn translate(source: ShaderSource<'_>) -> Result<(naga::Module, Vec<EntryReflect
                 strict_capabilities: true,
                 block_ctx_dump_prefix: None,
             };
+            let stripped = screen::without_draw_parameters(words);
+            draw_parameters = stripped.is_some();
+            let words = stripped.as_deref().unwrap_or(words);
             let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
                 .parse()
                 .map_err(|err| RhiError::Shader {
@@ -495,7 +527,11 @@ fn translate(source: ShaderSource<'_>) -> Result<(naga::Module, Vec<EntryReflect
             location: text.and_then(|text| err.location(text)).map(location),
         })?;
     let entries = reflect(&module, &info)?;
-    Ok((module, entries))
+    Ok(Read {
+        module,
+        entries,
+        draw_parameters,
+    })
 }
 
 const fn location(at: naga::SourceLocation) -> SourceLocation {
@@ -772,7 +808,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn reflects_entry_points() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER)).unwrap();
+        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
         let names: Vec<_> = parsed
             .info
             .entry_points
@@ -814,7 +850,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn entry_point_resolution() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER)).unwrap();
+        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
         assert!(matches!(
             parsed.entry_point(ShaderStage::Vertex, Some("fs")),
             Err(RhiError::ShaderInterface {
@@ -822,14 +858,14 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
                 ..
             })
         ));
-        let empty = parse(ShaderSource::default()).unwrap();
+        let empty = parse(ShaderSource::default(), false).unwrap();
         assert!(empty.info.entry_points.is_empty());
         assert!(empty.entry_point(ShaderStage::Compute, None).is_err());
     }
 
     #[test]
     fn parse_errors_have_a_location() {
-        let err = parse(ShaderSource::Wgsl("fn main() {\n  let x = ;\n}")).unwrap_err();
+        let err = parse(ShaderSource::Wgsl("fn main() {\n  let x = ;\n}"), false).unwrap_err();
         match err {
             RhiError::Shader {
                 location: Some(at), ..
@@ -841,7 +877,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
     #[test]
     fn validation_errors_have_a_location() {
         let source = "@compute @workgroup_size(1)\nfn main() {\n  let x: u32 = 1.5;\n}";
-        let err = parse(ShaderSource::Wgsl(source)).unwrap_err();
+        let err = parse(ShaderSource::Wgsl(source), false).unwrap_err();
         assert!(
             matches!(err, RhiError::Shader { .. }),
             "expected a shader error, got {err:?}"
@@ -850,7 +886,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn spirv_garbage_is_an_error() {
-        let err = parse(ShaderSource::SpirV(&[0xdead_beef, 1, 2, 3, 4])).unwrap_err();
+        let err = parse(ShaderSource::SpirV(&[0xdead_beef, 1, 2, 3, 4]), false).unwrap_err();
         assert!(matches!(
             err,
             RhiError::ShaderRejected { rule: "header", .. }
@@ -890,7 +926,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
             if let Err(RhiError::ShaderRejected {
                 rule: "translator-panic",
                 ..
-            }) = parse(ShaderSource::SpirV(&mutant))
+            }) = parse(ShaderSource::SpirV(&mutant), false)
             {
                 contained += 1;
             }
@@ -935,12 +971,12 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
                 .iter()
                 .map(|w| u32::from_le_bytes(*w))
                 .collect();
-            let parsed = parse(ShaderSource::SpirV(&words)).unwrap();
+            let parsed = parse(ShaderSource::SpirV(&words), false).unwrap();
             assert_eq!(parsed.entries.len(), 1, "{name}");
             assert_eq!(parsed.info.entry_points[0].name, "main", "{name}");
             match naga_reflection(ShaderSource::SpirV(&words)) {
                 Err(_) => unreadable.push(name),
-                Ok((_, entries)) if entries.as_slice() != &*parsed.entries => disagree.push(name),
+                Ok(read) if read.entries.as_slice() != &*parsed.entries => disagree.push(name),
                 Ok(_) => {}
             }
             assert_eq!(
@@ -950,6 +986,6 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
             );
         }
         assert_eq!(disagree, ["gradient"]);
-        assert_eq!(unreadable, ["quadVS"]);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
     }
 }

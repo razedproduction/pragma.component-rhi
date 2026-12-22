@@ -648,25 +648,45 @@ impl Device {
     // -- shader modules -------------------------------------------------------------------
 
     /// Creates a shader module from WGSL or SPIR-V. naga parses and validates it here, on every
-    /// backend, so the null backend rejects exactly the shaders wgpu would.
+    /// backend, so the null backend rejects the shaders wgpu would.
+    ///
+    /// The native provider takes SPIR-V only. It passes the driver a reviewed registry binary
+    /// unchanged, and for any other module SPIR-V that this crate writes itself from naga's
+    /// validated representation, with bounds checks (`docs/architecture.md`, "Shader
+    /// admission", lists the subset and the rules).
+    ///
+    /// # What admission does not promise
+    ///
+    /// - An admitted shader still returns undefined *values* where the API does: a derivative in
+    ///   non-uniform control flow, a square root of a negative number, an index out of range
+    ///   (which reads some element of the same array).
+    /// - Data races between invocations give undefined values, as on every provider.
+    /// - A loop that never ends is not refused. The driver may reset the device
+    ///   ([`RhiError::DeviceLost`]), or the wait for the submission may not return.
+    ///
+    /// # Panics inside naga
+    ///
+    /// They are returned as [`RhiError::ShaderRejected`] with the rule `translator-panic`. The
+    /// process's panic hook runs first, so the default hook prints the panic to stderr. A
+    /// program built with `panic = "abort"` still ends.
     ///
     /// # Errors
     ///
-    /// [`RhiError::Shader`] with the source location of a WGSL error; otherwise as
+    /// [`RhiError::Shader`] with the source location of a WGSL error,
+    /// [`RhiError::ShaderRejected`] with the rule that refused a SPIR-V module,
+    /// [`RhiError::UntrustedShader`] for WGSL on the native provider; otherwise as
     /// [`Self::create_buffer`].
     pub fn create_shader_module(
         &mut self,
         desc: &ShaderModuleDescriptor<'_>,
     ) -> Result<ShaderModule, RhiError> {
         self.alive()?;
-        let parsed = shader::parse(desc.source)?;
+        let parsed = shader::parse(desc.source, self.backend.native())?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
-        let obj = self.backend.create_shader_module(
-            desc.label,
-            desc.source,
-            parsed.module.as_deref().map_err(String::as_str),
-        )?;
+        let obj = self
+            .backend
+            .create_shader_module(desc.label, desc.source, &parsed)?;
         self.shader_modules.insert(ModuleEntry {
             parsed,
             serial,

@@ -186,6 +186,57 @@ pub(crate) fn structure(words: &[u32]) -> Result<(), RhiError> {
     Ok(())
 }
 
+/// The opcode of `OpCapability` and the capability behind `BaseInstance` and `BaseVertex`,
+/// which naga reads as built-ins but refuses to see declared.
+const DRAW_PARAMETERS: [u32; 2] = [(2 << 16) | 17, 4427];
+
+/// The words without a declaration of the `DrawParameters` capability, if there was one.
+pub(crate) fn without_draw_parameters(words: &[u32]) -> Option<Vec<u32>> {
+    // Capabilities come first in a module, so the search ends at the first other instruction.
+    let mut at = 5usize;
+    loop {
+        let end = at.checked_add(2)?;
+        let instruction = words.get(at..end)?;
+        if instruction == DRAW_PARAMETERS {
+            let mut rest = words.get(..at)?.to_vec();
+            rest.extend_from_slice(words.get(end..)?);
+            return Some(rest);
+        }
+        if instruction.first() != DRAW_PARAMETERS.first() {
+            return None;
+        }
+        at = end;
+    }
+}
+
+/// What the native provider's subset refuses by a glance at the words. The leaf's own checks
+/// decide; these name the rule before naga fails with a message about something else.
+#[cfg(feature = "native")]
+pub(crate) fn native_subset(words: &[u32]) -> Result<(), RhiError> {
+    for (opcode, operands) in instructions(words) {
+        match (opcode, operands) {
+            // Matrix, Shader, Sampled1D, SampledCubeArray, ImageQuery, DerivativeControl,
+            // DrawParameters.
+            (17, &[0 | 1 | 43 | 45 | 50 | 51 | 4427]) => {}
+            (17, &[capability, ..]) => {
+                return Err(rejected(
+                    "capability",
+                    format!("SPIR-V capability {capability}"),
+                ));
+            }
+            (48..=52, _) => {
+                return Err(rejected(
+                    "specialization-constant",
+                    "specialization constants",
+                ));
+            }
+            (59, &[_, _, 9, ..]) => return Err(rejected("push-constants", "push constants")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Runs a translator call and turns its panic into an error. The panic hook still runs first,
 /// so the default hook prints the panic to stderr; a library must not replace the hook, which
 /// is global to the process. With `panic = "abort"` a panic still ends the process.
@@ -296,6 +347,29 @@ mod tests {
             flat.extend([&[247, 7, 0][..], &[248, 7][..]]);
         }
         assert_eq!(structure(&module(9, &flat)), Ok(()));
+    }
+
+    #[test]
+    fn draw_parameters_are_found_among_the_capabilities() {
+        let with = module(9, &[&[17, 1], &[17, 4427], &[17, 50], &[14, 0, 1]]);
+        let without = module(9, &[&[17, 1], &[17, 50], &[14, 0, 1]]);
+        assert_eq!(without_draw_parameters(&with), Some(without.clone()));
+        assert_eq!(without_draw_parameters(&without), None);
+        assert_eq!(without_draw_parameters(&module(1, &[])), None);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_native_subset_names_its_rule() {
+        let rule = |body: &[&[u32]]| match native_subset(&module(9, body)) {
+            Err(RhiError::ShaderRejected { rule, .. }) => rule,
+            _ => "accepted",
+        };
+        assert_eq!(rule(&[&[17, 1], &[17, 4427]]), "accepted");
+        assert_eq!(rule(&[&[17, 5]]), "capability");
+        assert_eq!(rule(&[&[50, 1, 2, 3]]), "specialization-constant");
+        assert_eq!(rule(&[&[52, 1, 2, 128, 3]]), "specialization-constant");
+        assert_eq!(rule(&[&[59, 1, 2, 9]]), "push-constants");
     }
 
     #[test]

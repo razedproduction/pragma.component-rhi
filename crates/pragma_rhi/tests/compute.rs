@@ -742,36 +742,6 @@ fn native_rejects_binding_mismatches() -> Result {
     rejects_bindings(Provider::Native)
 }
 
-/// Only the reviewed registry binaries are native shader modules.
-#[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn native_admits_only_registered_modules() -> Result {
-    let mut d = device(Provider::Native)?;
-    let wgsl = d.create_shader_module(&ShaderModuleDescriptor {
-        label: None,
-        source: ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}"),
-    });
-    assert!(matches!(wgsl, Err(RhiError::UntrustedShader)));
-    let mut words = TrustedModule::named("particle").ok_or("module")?.words();
-    let last = words.len() - 1;
-    words[last] ^= 1;
-    let changed = d.create_shader_module(&ShaderModuleDescriptor {
-        label: None,
-        source: ShaderSource::SpirV(&words),
-    });
-    assert!(matches!(
-        changed,
-        Err(RhiError::UntrustedShader | RhiError::Shader { .. })
-    ));
-    // The same module on Null is only parsed: any valid shader is a module there.
-    let mut null = device(Provider::Null)?;
-    null.create_shader_module(&ShaderModuleDescriptor {
-        label: None,
-        source: ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}"),
-    })?;
-    Ok(())
-}
-
 /// Whether an indirect particle dispatch with these counts moved any particle. The counts
 /// come from the host or, with `from_kernel`, from the `reduce` kernel's block sums.
 fn indirect_moves(d: &mut Device, kit: &Kit, counts: [u32; 3], from_kernel: bool) -> Result<bool> {
