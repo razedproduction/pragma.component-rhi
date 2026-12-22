@@ -15,3 +15,4 @@ refused.slang -entry cube_array -target spirv -profile spirv_1_5 -fvk-use-entryp
 refused.slang -entry image_atomic -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/image_atomic.spv -depfile deps
 refused.slang -entry draw_parameters -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/draw_parameters.spv -depfile deps
 refused.slang -entry vertex_write -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/vertex_write.spv -depfile deps
+refused.slang -entry loop_exit -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/loop_exit.spv -depfile deps

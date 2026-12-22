@@ -15,11 +15,12 @@ use super::{NativeShader, native_shader};
 use crate::RhiError;
 use crate::shader::{ShaderSource, parse};
 
-const SEEDS: [&[u8]; 16] = [
+const SEEDS: [&[u8]; 17] = [
     include_bytes!("../../tests/shaders/forward.spv"),
     include_bytes!("../../tests/shaders/outline.spv"),
     include_bytes!("../../tests/shaders/mask.spv"),
     include_bytes!("../../tests/shaders/edge.spv"),
+    include_bytes!("../../tests/shaders/memory.spv"),
     include_bytes!("../../tests/shaders/kinds/read_depth.spv"),
     include_bytes!("../../tests/shaders/kinds/compare_layers.spv"),
     include_bytes!("../../tests/shaders/kinds/read_cube.spv"),

@@ -20,6 +20,7 @@ const FORWARD: &[u8] = include_bytes!("shaders/forward.spv");
 const OUTLINE: &[u8] = include_bytes!("shaders/outline.spv");
 const MASK: &[u8] = include_bytes!("shaders/mask.spv");
 const EDGE: &[u8] = include_bytes!("shaders/edge.spv");
+const MEMORY: &[u8] = include_bytes!("shaders/memory.spv");
 /// A construct of `refused.slang` or a texture kind of `kinds.slang`, one entry point each.
 macro_rules! shaders {
     ($directory:literal: $($name:literal $value:expr),+ $(,)?) => {
@@ -213,7 +214,7 @@ fn null_refuses_structure_and_keeps_the_rest() -> Result {
     let mut wide = good;
     wide[3] = 65_537;
     assert_eq!(rule(spirv(&mut d, &wide)), "id-bound");
-    for bytes in [FORWARD, OUTLINE, MASK, EDGE, QUAD_VS] {
+    for bytes in [FORWARD, OUTLINE, MASK, EDGE, MEMORY, QUAD_VS] {
         module(&mut d, bytes)?;
     }
     Ok(())
@@ -254,7 +255,7 @@ fn native_refuses_cut_modules() -> Result {
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_names_the_rule() -> Result {
     let mut d = device(Provider::Native)?;
-    for bytes in [FORWARD, OUTLINE, MASK, EDGE, QUAD_VS] {
+    for bytes in [FORWARD, OUTLINE, MASK, EDGE, MEMORY, QUAD_VS] {
         module(&mut d, bytes)?;
     }
     // Geometry, linkage and variable pointers.
@@ -279,6 +280,7 @@ fn native_names_the_rule() -> Result {
         "cube_array" "texture-dimension",
         "image_atomic" "image-atomic",
         "vertex_write" "graphics-storage",
+        "loop_exit" "loop-exit",
         "draw_parameters" "accepted",
     );
     for (name, bytes, expected) in cases {
@@ -430,6 +432,88 @@ fn native_defines_the_undefined() -> Result {
         &wrong[..wrong.len().min(12)]
     );
     Ok(())
+}
+
+/// Words of an `Item` of `memory.slang`.
+const ITEM: usize = 28;
+
+/// What `memory.slang` must compute.
+fn remembered(item: &[u32]) -> Vec<u32> {
+    let mut out = item.to_vec();
+    let primes = [2, 3, 5, 7, 11];
+    let key = item[0];
+    let mut sorted = [item[4], item[5], item[6], item[7]];
+    sorted.sort_unstable();
+    let class = match key % 4 {
+        0 => primes[key as usize % 5],
+        1 => primes
+            .iter()
+            .position(|p| *p > key)
+            .map_or(100, |i| i as u32),
+        2 => sorted[2] + primes[2],
+        _ => key,
+    };
+    out[4..8].copy_from_slice(&[sorted[0], sorted[1] + 3, sorted[2] + 5, class]);
+    for (n, by) in [2, 3, 4].into_iter().enumerate() {
+        out[8 + n * 4] *= by;
+        out[9 + n * 4] *= by;
+        out[10 + n * 4] += by;
+    }
+    for (n, add) in [1.0, 4.0, 9.0].into_iter().enumerate() {
+        out[24 + n] = (f32::from_bits(item[20 + n]) + add).to_bits();
+    }
+    out
+}
+
+/// Structures and arrays keep their values in local, static and workgroup memory, whose types
+/// must not share a layout with the buffer they came from.
+fn keeps_memory(provider: Provider) -> Result {
+    let mut d = device(provider)?;
+    let mut items = Vec::new();
+    for key in 0..40u32 {
+        let mut item = [0u32; ITEM];
+        for (n, word) in item.iter_mut().enumerate().take(19) {
+            *word = (key * 37 + n as u32 * 53) % 101;
+        }
+        item[0] = key;
+        for n in 0..3 {
+            item[20 + n] = ((key + n as u32) as f32).to_bits();
+        }
+        // The padding of each part.
+        (item[1], item[2], item[3], item[11], item[15]) = (0, 0, 0, 0, 0);
+        items.extend(item);
+    }
+    let input = buffer(&mut d, BufferUsages::STORAGE, &le(&items))?;
+    let output = buffer(&mut d, BufferUsages::STORAGE, &vec![0; items.len() * 4])?;
+    let (layout, bound) = group(
+        &mut d,
+        ShaderStages::COMPUTE,
+        &[
+            (storage(true), whole(input)),
+            (storage(false), whole(output)),
+        ],
+    )?;
+    let shader = module(&mut d, MEMORY)?;
+    let pipeline = compute(&mut d, shader, "memory", layout)?;
+    dispatch(&mut d, pipeline, bound, [40, 1, 1])?;
+    let got = words(&d.read_buffer(output, 0, items.len() as u64 * 4)?);
+    for (n, (item, got)) in items.chunks(ITEM).zip(got.chunks(ITEM)).enumerate() {
+        assert_eq!(remembered(item), got, "item {n}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_keeps_what_memory_holds() -> Result {
+    keeps_memory(Provider::Native)
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn wgpu_keeps_what_memory_holds() -> Result {
+    keeps_memory(Provider::Wgpu)
 }
 
 /// Far more invocations than elements write past the bound range: nothing outside it changes.

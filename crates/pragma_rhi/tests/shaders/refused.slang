@@ -64,3 +64,14 @@ float4 draw_parameters(uint i : SV_InstanceID, uint v : SV_VertexID) : SV_Positi
 
 [shader("vertex")]
 float4 vertex_write(uint v : SV_VulkanVertexID) : SV_Position { output[v] = v; return float4(0); }
+
+[shader("compute")] [numthreads(1, 1, 1)]
+void loop_exit()
+{
+    for (uint i = 0; i < output[1]; i++)
+    {
+        if (output[i] == 0)
+            continue;
+        output[0] += output[i];
+    }
+}

@@ -265,6 +265,80 @@ pub(crate) fn native_subset(words: &[u32]) -> Result<(), RhiError> {
             return Err(rejected(rule, message));
         }
     }
+    loop_exits(words)
+}
+
+/// Refuses a branch that leaves a loop from inside a `switch`. naga reads it as a `break` of
+/// the `switch`, so the loop would run on. Slang writes such a branch for a `continue`: it
+/// wraps the loop's body, with the test that ends the loop, in a `switch` of one case.
+///
+/// Like naga, this reads the blocks in the order of the file, where a construct's header comes
+/// before its blocks.
+#[cfg(feature = "native")]
+fn loop_exits(words: &[u32]) -> Result<(), RhiError> {
+    /// What branching to a label means.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Role {
+        /// Going on to a block.
+        Block,
+        /// The end of a selection, or the next turn of a loop.
+        Join,
+        /// Leaving a loop or a `switch`.
+        Exit,
+    }
+    let bound = words.get(3).copied().unwrap_or(0).min(MAX_BOUND);
+    // A label's role, and the exit of the innermost loop or `switch` around it, or 0.
+    let mut labels = vec![(Role::Block, 0u32); usize::try_from(bound).unwrap_or(0)];
+    let at = |id: u32| usize::try_from(id).unwrap_or(usize::MAX);
+    let (mut scope, mut selection) = (0, 0);
+    for (opcode, operands) in instructions(words) {
+        let (inner, targets) = match (opcode, operands) {
+            (op::LABEL, &[label, ..]) => {
+                scope = labels.get(at(label)).map_or(0, |l| l.1);
+                continue;
+            }
+            (op::SELECTION_MERGE, &[merge, ..]) => {
+                if let Some(label) = labels.get_mut(at(merge)) {
+                    *label = (Role::Join, scope);
+                }
+                selection = merge;
+                continue;
+            }
+            (op::LOOP_MERGE, &[merge, next, ..]) => {
+                for (id, value) in [(merge, (Role::Exit, scope)), (next, (Role::Join, merge))] {
+                    if let Some(label) = labels.get_mut(at(id)) {
+                        *label = value;
+                    }
+                }
+                scope = merge;
+                continue;
+            }
+            (249, [target, ..]) => (scope, core::slice::from_ref(target)),
+            (250, &[_, ref targets @ ..]) => (scope, targets.get(..2).unwrap_or(targets)),
+            (251, &[_, ref targets @ ..]) => {
+                if let Some(label) = labels.get_mut(at(selection)) {
+                    label.0 = Role::Exit;
+                }
+                (selection, targets)
+            }
+            _ => continue,
+        };
+        // The default target of a `switch`, then a literal before each of the others.
+        let step = if opcode == 251 { 2 } else { 1 };
+        for target in targets.iter().step_by(step) {
+            match labels.get_mut(at(*target)) {
+                Some((Role::Exit, _)) if *target != inner => {
+                    return Err(rejected(
+                        "loop-exit",
+                        "a loop is left from inside a `switch`, which Slang also writes for a \
+                         `continue`; put the rest of the loop's body in an `if` instead",
+                    ));
+                }
+                Some((Role::Block, around)) => *around = inner,
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -450,6 +524,62 @@ mod tests {
         assert_eq!(rule(&[&[50, 1, 2, 3]]), "specialization-constant");
         assert_eq!(rule(&[&[52, 1, 2, 128, 3]]), "specialization-constant");
         assert_eq!(rule(&[&[59, 1, 2, 9]]), "push-constants");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_loop_is_left_only_from_its_own_body() {
+        let rule = |body: &[&[u32]]| match native_subset(&module(20, body)) {
+            Err(RhiError::ShaderRejected { rule, .. }) => rule,
+            _ => "accepted",
+        };
+        // A loop 2 with exit 9 and next turn 8, around a `switch` 3 with exit 7 and case 4.
+        let around = |case: &[&[u32]]| {
+            let mut body: Vec<&[u32]> = vec![
+                &[248, 1],
+                &[249, 2],
+                &[248, 2],
+                &[246, 9, 8, 0],
+                &[249, 3],
+                &[248, 3],
+                &[247, 7, 0],
+                &[251, 15, 7, 0, 4],
+                &[248, 4],
+            ];
+            body.extend(case);
+            body.extend([
+                &[248, 7][..],
+                // The body leaves the loop itself, through an `if`.
+                &[247, 10, 0],
+                &[250, 15, 10, 9],
+                &[248, 10],
+                &[249, 8],
+                &[248, 8],
+                &[250, 15, 9, 2],
+                &[248, 9],
+                &[253],
+            ]);
+            rule(&body)
+        };
+        assert_eq!(around(&[&[249, 7]]), "accepted");
+        assert_eq!(around(&[&[249, 8]]), "accepted");
+        assert_eq!(around(&[&[249, 9]]), "loop-exit");
+        assert_eq!(around(&[&[250, 15, 7, 9]]), "loop-exit");
+        // Through a block of the case, and through an `if` in it.
+        assert_eq!(around(&[&[249, 5], &[248, 5], &[249, 9]]), "loop-exit");
+        let branch: &[&[u32]] = &[&[247, 6, 0], &[250, 15, 5, 6], &[248, 5]];
+        let end: &[&[u32]] = &[&[248, 6], &[249, 7]];
+        assert_eq!(around(&[branch, &[&[249, 9]], end].concat()), "loop-exit");
+        assert_eq!(around(&[branch, &[&[249, 7]], end].concat()), "accepted");
+        // A loop inside the case has its own exit.
+        let nested: &[&[u32]] = &[&[249, 11], &[248, 11], &[246, 13, 12, 0]];
+        let end: &[&[u32]] = &[&[248, 12], &[249, 11], &[248, 13], &[249, 7]];
+        let inner = |t| around(&[nested, &[&[250, 15, 12, t]], end].concat());
+        assert_eq!(inner(13), "accepted");
+        assert_eq!(inner(7), "loop-exit");
+        // A `switch` whose case is the exit of the loop around it.
+        let cases: &[&[u32]] = &[&[247, 6, 0], &[251, 15, 6, 0, 9], &[248, 6], &[249, 7]];
+        assert_eq!(around(cases), "loop-exit");
     }
 
     #[test]
