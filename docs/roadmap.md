@@ -918,11 +918,11 @@ Use a standalone consumer before integrating any solver.
 
 ## V5 — Consumer integration
 
-- [ ] Run compute and rendering on shared buffers without host readback.
+- [x] Run compute and rendering on shared buffers without host readback.
       Test compute-only startup without the renderer. Compare CPU and GPU
       end-to-end costs at several workload sizes, including transfers and
       frame impact. Record the crossover or retain CPU execution.
-- [ ] Exercise a Physis-style tick N to N+1 coupling harness with replayed
+- [x] Exercise a Physis-style tick N to N+1 coupling harness with replayed
       readiness, late results, CPU fallback and retry. Verify Strict state
       is unaffected by GPU timing across worker counts. Record actual solver
       acceptance in Physis M9 when available.
@@ -1213,6 +1213,8 @@ Use a standalone consumer before integrating any solver.
   compute-only startup test, and one library fix the measurements required (#63): buffers
   the host reads now prefer cached memory. No V5 checkbox is ticked here; both criteria are
   considered met for this gate, with the limits below. That decision is the coordinator's.
+  Coordinator review of `4d63e1c`: both accepted and ticked, CPU execution retained for work
+  that is read back.
 - API impact. Leaf: `BufferUse::host_read`, an additive field of a non-exhaustive struct.
   Facade: none. No new unsafe site and no new dependency.
 - Compute output drawn from a shared buffer without host readback is
@@ -1333,7 +1335,9 @@ tick, no backoff, reused resources, a ring of one, an incomplete record, unrepea
 results, a wrong oracle and no rebuild. Null runs no kernel, so its "results" are the job's
 input; kernel values are checked natively only. This is not solver acceptance:
 **Physis M9 solver acceptance: not available.** No consumer was migrated (renderer, physics,
-engine, ui, audio). CI does not run `coupling` or `compute_cost`.
+engine, ui, audio). Hosted CI runs the Null cases of `coupling` with the workspace tests
+and `native_coupling` on lavapipe under synchronization validation; it does not run
+`compute_cost`.
 
 #### Mismatches traced to the test machine's memory
 
@@ -1378,7 +1382,7 @@ weaker evidence until the memory is repaired.
 - Null bench gate against `062dca4`, three rounds, run alone: all nine ok, runner noise
   5.3%. `encode_draws` reads 0.617 because the base took the slow reading (12.07 against
   7.44 µs) already noted for this bench in V5b part B.
-- Gaps. Hosted CI has not run and does not run the two new harnesses; Linux is
+- Gaps. Hosted CI had not run when this was written; Linux is
   compile-checked only. `rhi_golden`, `rhi_sim` and Miri were not rerun. All results come
   from the machine with the faulty memory described above.
 
