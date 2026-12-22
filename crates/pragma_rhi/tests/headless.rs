@@ -216,10 +216,30 @@ fn exercise(provider: Provider) -> Result {
     assert_eq!(d.deferred_destructions(), 0);
     assert_eq!(d.read_buffer(dst, 0, 64)?, expected);
     if provider == Provider::Native {
+        // Render commands are not translated yet (V5b part B).
+        let target = d.create_texture(&TextureDescriptor {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        })?;
+        let view = d.create_texture_view(target, &TextureViewDescriptor::default())?;
+        let mut render = CommandEncoder::new(None);
+        render.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
         assert!(matches!(
-            d.create_sampler(&SamplerDescriptor::default()),
+            d.submit([render.finish()]),
             Err(RhiError::NativeUnsupported(_))
-        ))
+        ));
+        d.destroy_texture_view(view)?;
+        d.destroy_texture(target)?;
     }
     let mut pending = CommandEncoder::new(None);
     pending.clear_buffer(dst, 0, None);

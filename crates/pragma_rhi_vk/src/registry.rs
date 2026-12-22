@@ -7,7 +7,7 @@
 //! Changing a binary, its reflection or its interface requires another disassembly and bounds
 //! review (docs/architecture.md, "V5a trusted modules").
 
-/// How a module accesses one buffer binding.
+/// How a module accesses one binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Access {
@@ -17,9 +17,15 @@ pub enum Access {
     ReadOnly,
     /// A storage buffer the module reads and writes.
     ReadWrite,
+    /// A sampled two-dimensional view of floating point values.
+    Sampled,
+    /// A sampler that does not compare.
+    Sampler,
+    /// A two-dimensional `rgba8` storage image the module only writes.
+    StorageImage,
 }
 
-/// One buffer binding of a trusted module.
+/// One binding of a trusted module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Slot {
@@ -29,7 +35,8 @@ pub struct Slot {
     pub binding: u32,
     /// How the module accesses it.
     pub access: Access,
-    /// The smallest range the module's declared type needs, in bytes.
+    /// The smallest buffer range the module's declared type needs, in bytes; zero for
+    /// images and samplers.
     pub min_size: u64,
 }
 
@@ -73,8 +80,8 @@ macro_rules! entry {
     };
 }
 
-use Access::{ReadOnly, ReadWrite, Uniform};
-const TABLE: [Entry; 6] = [
+use Access::{ReadOnly, ReadWrite, Sampled, Sampler, StorageImage, Uniform};
+const TABLE: [Entry; 8] = [
     entry!("integer", [8, 1, 1], &[slot(0, ReadWrite, 4)]),
     entry!(
         "reduce",
@@ -110,6 +117,20 @@ const TABLE: [Entry; 6] = [
     ),
     // Used by the translator itself to bound indirect dispatch arguments.
     entry!("clampargs", [64, 1, 1], &[slot(0, ReadWrite, 4)]),
+    entry!(
+        "texsample",
+        [8, 8, 1],
+        &[
+            slot(0, Sampled, 0),
+            slot(1, Sampler, 0),
+            slot(2, ReadWrite, 4)
+        ]
+    ),
+    entry!(
+        "texstore",
+        [8, 8, 1],
+        &[slot(0, ReadOnly, 4), slot(1, StorageImage, 0)]
+    ),
 ];
 
 /// Proof that a module is one of the reviewed binaries. Holds no caller bytes.
@@ -154,7 +175,7 @@ impl TrustedModule {
     }
 
     /// The registered module of this name: `integer`, `reduce`, `scanblock`, `scanadd`,
-    /// `particle` or `clampargs`.
+    /// `particle`, `clampargs`, `texsample` or `texstore`.
     pub fn named(name: &str) -> Option<Self> {
         TABLE
             .iter()
@@ -429,6 +450,17 @@ mod tests {
                         .expect("fields");
                     (Access::Uniform, end)
                 }
+                Some("samplerState") => (Access::Sampler, 0),
+                Some("resource")
+                    if ty.get("baseShape").and_then(Json::str) == Some("texture2D") =>
+                {
+                    assert_eq!(ty.get("array"), None);
+                    match ty.get("access").and_then(Json::str) {
+                        None => (Access::Sampled, 0),
+                        Some("write") => (Access::StorageImage, 0),
+                        other => panic!("texture {other:?}"),
+                    }
+                }
                 Some("resource") => {
                     assert_eq!(
                         ty.get("baseShape").and_then(Json::str),
@@ -471,6 +503,8 @@ mod tests {
         let mut pointers = HashMap::new();
         let mut structs = HashMap::new();
         let mut arrays = HashMap::new();
+        let mut images = HashMap::new();
+        let mut samplers = Vec::new();
         let mut scalars = HashMap::new();
         let mut variables = Vec::new();
         let mut entries = Vec::new();
@@ -490,6 +524,11 @@ mod tests {
                 32 => {
                     pointers.insert(w[1], (w[2], w[3]));
                 }
+                // Image: dimension, arrayed, multisampled, sampled, format.
+                25 => {
+                    images.insert(w[1], [w[3], w[5], w[6], w[7], w[8]]);
+                }
+                26 => samplers.push(w[1]),
                 30 => {
                     structs.insert(w[1], w[2..].to_vec());
                 }
@@ -515,6 +554,29 @@ mod tests {
             let binding = decorations[&(id, 33)][0];
             let (pointer_class, pointee) = pointers[&ty];
             assert_eq!(pointer_class, class);
+            if class == 0 {
+                let access = match images.get(&pointee) {
+                    None => {
+                        assert!(samplers.contains(&pointee), "a sampler or an image");
+                        Access::Sampler
+                    }
+                    // Two-dimensional, sampled.
+                    Some([1, 0, 0, 1, _]) => Access::Sampled,
+                    // Two-dimensional storage image of format Rgba8, never read.
+                    Some([1, 0, 0, 2, 4]) => {
+                        assert!(decorations.contains_key(&(id, 25)), "NonReadable");
+                        Access::StorageImage
+                    }
+                    other => panic!("image {other:?}"),
+                };
+                slots.push(Slot {
+                    set: set[0],
+                    binding,
+                    access,
+                    min_size: 0,
+                });
+                continue;
+            }
             let fields = &structs[&pointee];
             assert!(decorations.contains_key(&(pointee, 2)), "Block");
             let (access, min_size) = match class {

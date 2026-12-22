@@ -15,12 +15,17 @@ pub use transfer::cache::{
 };
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::dispatch::{
-    BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, INDIRECT_LIMIT, LayoutBinding,
-    MAX_COMMANDS, MAX_INDIRECT, MAX_OFFSETS, Stages,
+    BindingKind, BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, GroupResource,
+    INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_INDIRECT, MAX_OFFSETS, Stages,
 };
 pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
+};
+pub use transfer::texture::{
+    Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
+    SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
+    ViewSpec,
 };
 pub use transfer::{Adapter, Device, Transfer};
 pub use transfer::{graphics, scan};
@@ -94,6 +99,9 @@ pub enum Error {
     /// A descriptor or pipeline layout exceeds what the device allows.
     #[error("native layout exceeds the device: {0}")]
     Layout(&'static str),
+    /// A texture, view, sampler or texture copy breaks a rule or a device limit.
+    #[error("native texture: {0}")]
+    Texture(&'static str),
     /// No suitable native adapter.
     #[error("native Vulkan adapter enumeration unavailable")]
     Unavailable,

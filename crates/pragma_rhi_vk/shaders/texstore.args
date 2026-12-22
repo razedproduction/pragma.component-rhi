@@ -1,0 +1,1 @@
+texstore.slang -entry main -target spirv -profile spirv_1_5 -o texstore.spv -reflection-json texstore.json -depfile deps

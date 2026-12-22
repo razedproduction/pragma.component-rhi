@@ -449,6 +449,38 @@ indirect counts are copied into private scratch and clamped on the device before
 indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
 synchronously on native.
 
+## V5b native textures and layout tracking
+
+**Decision #57.** `transfer/texture.rs` holds textures, views, samplers and the tracked
+layout of every subresource (mip and layer; a 3D mip is one). The translator records into
+the V5a stream:
+
+- A stream works on a tentative copy of the layouts; it becomes the committed one only when
+  `vkQueueSubmit` accepted the stream. Validation failures, recording errors and refused
+  submissions leave the committed layouts.
+- `UNDEFINED` means never written. Such a subresource is zeroed before its first use unless a
+  copy overwrites all of it: clears for color and depth, tiles of a private zero buffer for
+  block-compressed formats.
+- Copies use `TRANSFER_SRC_OPTIMAL` and `TRANSFER_DST_OPTIMAL`; a dispatch moves the views of
+  its bound groups to `SHADER_READ_ONLY_OPTIMAL` (sampled) or `GENERAL` (storage). One
+  subresource cannot be both in one dispatch.
+- Barriers use the stream's stages (compute, transfer, indirect) on both sides, so they chain
+  with the global memory dependency before every data-moving command. Render stages join in
+  part B.
+- Released textures, views and samplers are invalid at once and destroyed after the last
+  submission that used them.
+- A view needs a binding or attachment usage. A filtering sampler reaches only bindings that
+  admit filtering, never paired with an unfilterable texture, and only formats the device
+  says it filters (#58).
+- A buffer stride that nothing follows is passed as tightly packed.
+
+Review of the two added kernels (disassembly and `spirv-val`, reproduced by
+`tools/package_slang.py`): `texsample` returns unless `id.xy` is inside the view's mip 0 and
+writes `texels[y * width + x]` only below the buffer's length; `texstore` returns unless
+`id.xy` is inside the image, reads `texels[i]` only below the buffer's length and writes that
+one texel. `texsample` binds a 2D view because naga, which validates every trusted module for
+the facade, cannot parse the size query of an arrayed image.
+
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`

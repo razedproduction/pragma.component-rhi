@@ -1,10 +1,14 @@
 //! Native compute translator (DECISIONS.md #53): descriptor layouts, pipeline layouts,
-//! compute pipelines of registry modules, bind groups over buffers, and the command stream
-//! of copies, clears and (indirect) dispatches that the facade submits.
+//! compute pipelines of registry modules, bind groups over buffers, textures and samplers,
+//! and the command stream of buffer and texture copies, clears and (indirect) dispatches
+//! that the facade submits. Image layouts are tracked by the texture module (#57).
 //!
 //! Layouts and pipelines are structural and live as long as the device; bind groups are
 //! per-instance and retire after their last submission. Every object is named by an id that
 //! is never reused, so a foreign or destroyed id is rejected here even without the facade.
+use super::texture::{
+    self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
+};
 use super::{Device, Error, NEXT, next_id};
 use crate::registry::{Access, TrustedModule};
 use ash::vk;
@@ -74,14 +78,56 @@ impl Stages {
     }
 }
 
+/// What a binding holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BindingKind {
+    /// A buffer range.
+    Buffer(BufferKind),
+    /// A sampled texture view.
+    Texture {
+        /// The dimension the shader declares.
+        view: ViewKind,
+        /// The values it reads.
+        sample: SampleKind,
+    },
+    /// A storage texture view of one mip, read and written.
+    StorageTexture {
+        /// The dimension the shader declares.
+        view: ViewKind,
+        /// The texel format the shader declares.
+        format: TexelFormat,
+    },
+    /// A sampler.
+    Sampler {
+        /// Whether it compares depth.
+        comparison: bool,
+        /// Whether a sampler that filters may be bound.
+        filtering: bool,
+    },
+}
+
+impl BindingKind {
+    /// Index of the descriptor class in the limit counters.
+    const fn class(self) -> usize {
+        match self {
+            Self::Buffer(BufferKind::Uniform) => 0,
+            Self::Buffer(BufferKind::Storage) => 1,
+            Self::Texture { .. } => 2,
+            Self::Sampler { .. } => 3,
+            Self::StorageTexture { .. } => 4,
+        }
+    }
+}
+
 /// One binding of a descriptor set layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct LayoutBinding {
     /// The binding number.
     pub binding: u32,
-    /// Uniform or storage buffer.
-    pub kind: BufferKind,
+    /// What it holds.
+    pub kind: BindingKind,
     /// Whether the offset is given with the group at dispatch time.
     pub dynamic: bool,
     /// The stages that see it.
@@ -93,17 +139,30 @@ impl LayoutBinding {
     pub const fn new(binding: u32, kind: BufferKind, dynamic: bool, stages: Stages) -> Self {
         Self {
             binding,
-            kind,
+            kind: BindingKind::Buffer(kind),
             dynamic,
             stages,
         }
     }
+    /// A binding of any kind, without a dynamic offset.
+    pub const fn resource(binding: u32, kind: BindingKind, stages: Stages) -> Self {
+        Self {
+            binding,
+            kind,
+            dynamic: false,
+            stages,
+        }
+    }
     fn descriptor(self) -> vk::DescriptorType {
+        use BindingKind as K;
         match (self.kind, self.dynamic) {
-            (BufferKind::Uniform, false) => vk::DescriptorType::UNIFORM_BUFFER,
-            (BufferKind::Uniform, true) => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-            (BufferKind::Storage, false) => vk::DescriptorType::STORAGE_BUFFER,
-            (BufferKind::Storage, true) => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+            (K::Buffer(BufferKind::Uniform), false) => vk::DescriptorType::UNIFORM_BUFFER,
+            (K::Buffer(BufferKind::Uniform), true) => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+            (K::Buffer(BufferKind::Storage), false) => vk::DescriptorType::STORAGE_BUFFER,
+            (K::Buffer(BufferKind::Storage), true) => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+            (K::Texture { .. }, _) => vk::DescriptorType::SAMPLED_IMAGE,
+            (K::StorageTexture { .. }, _) => vk::DescriptorType::STORAGE_IMAGE,
+            (K::Sampler { .. }, _) => vk::DescriptorType::SAMPLER,
         }
     }
 }
@@ -131,18 +190,33 @@ impl BufferUse {
     }
 }
 
-/// One resource of a bind group: a range of a buffer.
+/// What a bind group binds at one binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupResource {
+    /// A range of a buffer.
+    Buffer {
+        /// The buffer's id.
+        buffer: u64,
+        /// Start of the range; with a dynamic binding, the base the dynamic offset is added to.
+        offset: u64,
+        /// Length of the range, not zero.
+        size: u64,
+    },
+    /// A texture view's id.
+    View(u64),
+    /// A sampler's id.
+    Sampler(u64),
+}
+
+/// One resource of a bind group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GroupEntry {
     /// The binding number.
     pub binding: u32,
-    /// The buffer's id.
-    pub buffer: u64,
-    /// Start of the range; with a dynamic binding, the base the dynamic offset is added to.
-    pub offset: u64,
-    /// Length of the range, not zero.
-    pub size: u64,
+    /// What is bound there.
+    pub resource: GroupResource,
 }
 
 impl GroupEntry {
@@ -150,9 +224,25 @@ impl GroupEntry {
     pub const fn new(binding: u32, buffer: u64, offset: u64, size: u64) -> Self {
         Self {
             binding,
-            buffer,
-            offset,
-            size,
+            resource: GroupResource::Buffer {
+                buffer,
+                offset,
+                size,
+            },
+        }
+    }
+    /// A texture view at a binding.
+    pub const fn view(binding: u32, view: u64) -> Self {
+        Self {
+            binding,
+            resource: GroupResource::View(view),
+        }
+    }
+    /// A sampler at a binding.
+    pub const fn sampler(binding: u32, sampler: u64) -> Self {
+        Self {
+            binding,
+            resource: GroupResource::Sampler(sampler),
         }
     }
 }
@@ -191,6 +281,60 @@ pub enum Command {
     /// are copied and any count above [`INDIRECT_LIMIT`] turns the whole dispatch into
     /// (0, 0, 0) on the device before it runs (DECISIONS.md #53).
     DispatchIndirect(u64, u64),
+    /// Copies buffer rows into a texture. Width and height are block aligned texels, the
+    /// third size is layers or depth slices.
+    ToTexture {
+        /// Source buffer.
+        src: u64,
+        /// Where its rows lie.
+        layout: BufferLayout,
+        /// Destination.
+        dst: TexturePoint,
+        /// Width, height, layers or slices.
+        size: [u32; 3],
+    },
+    /// Copies a texture region into buffer rows.
+    FromTexture {
+        /// Source.
+        src: TexturePoint,
+        /// Destination buffer.
+        dst: u64,
+        /// Where its rows lie.
+        layout: BufferLayout,
+        /// Width, height, layers or slices.
+        size: [u32; 3],
+    },
+    /// Copies between textures of one format and dimensionality.
+    CopyTexture {
+        /// Source.
+        src: TexturePoint,
+        /// Destination.
+        dst: TexturePoint,
+        /// Width, height, layers or slices.
+        size: [u32; 3],
+    },
+}
+
+impl Command {
+    /// The texture copy of the command, if it is one.
+    fn image_copy(&self) -> Option<ImageCopy> {
+        match *self {
+            Self::ToTexture {
+                src,
+                layout,
+                dst,
+                size,
+            } => Some(ImageCopy::FromBuffer(src, layout, dst, size)),
+            Self::FromTexture {
+                src,
+                dst,
+                layout,
+                size,
+            } => Some(ImageCopy::ToBuffer(src, dst, layout, size)),
+            Self::CopyTexture { src, dst, size } => Some(ImageCopy::Between(src, dst, size)),
+            _ => None,
+        }
+    }
 }
 
 /// What the device allows layouts to declare, from `VkPhysicalDeviceLimits`.
@@ -213,6 +357,18 @@ pub struct ComputeLimits {
     pub layout_storage: u32,
     /// Dynamic storage buffers in a pipeline layout.
     pub layout_storage_dynamic: u32,
+    /// Sampled images visible to one stage.
+    pub stage_sampled: u32,
+    /// Samplers visible to one stage.
+    pub stage_samplers: u32,
+    /// Storage images visible to one stage.
+    pub stage_storage_images: u32,
+    /// Sampled images in a pipeline layout.
+    pub layout_sampled: u32,
+    /// Samplers in a pipeline layout.
+    pub layout_samplers: u32,
+    /// Storage images in a pipeline layout.
+    pub layout_storage_images: u32,
 }
 
 impl ComputeLimits {
@@ -226,6 +382,12 @@ impl ComputeLimits {
             layout_uniform_dynamic: l.max_descriptor_set_uniform_buffers_dynamic,
             layout_storage: l.max_descriptor_set_storage_buffers,
             layout_storage_dynamic: l.max_descriptor_set_storage_buffers_dynamic,
+            stage_sampled: l.max_per_stage_descriptor_sampled_images,
+            stage_samplers: l.max_per_stage_descriptor_samplers,
+            stage_storage_images: l.max_per_stage_descriptor_storage_images,
+            layout_sampled: l.max_descriptor_set_sampled_images,
+            layout_samplers: l.max_descriptor_set_samplers,
+            layout_storage_images: l.max_descriptor_set_storage_images,
         }
     }
 
@@ -238,33 +400,44 @@ impl ComputeLimits {
         if sets.len() > most_sets {
             return Err(Error::Layout("more descriptor sets than the device binds"));
         }
-        let (mut uniform, mut uniform_dynamic) = (0u64, 0u64);
-        let (mut storage, mut storage_dynamic) = (0u64, 0u64);
-        // Per stage: compute, vertex, fragment; (uniform, storage).
-        let mut stage = [(0u64, 0u64); 3];
+        // Descriptor classes: uniform, storage, sampled image, sampler, storage image.
+        let mut total = [0u64; 5];
+        let mut dynamic = [0u64; 5];
+        // Per stage: compute, vertex, fragment.
+        let mut stage = [[0u64; 5]; 3];
         for binding in sets.iter().flat_map(|set| set.iter()) {
-            let (total, dynamic) = match binding.kind {
-                BufferKind::Uniform => (&mut uniform, &mut uniform_dynamic),
-                BufferKind::Storage => (&mut storage, &mut storage_dynamic),
+            let class = binding.kind.class();
+            let add = |counts: &mut [u64; 5], n: u64| {
+                if let Some(count) = counts.get_mut(class) {
+                    *count = count.saturating_add(n);
+                }
             };
-            *total = total.saturating_add(1);
-            *dynamic = dynamic.saturating_add(u64::from(binding.dynamic));
+            add(&mut total, 1);
+            add(&mut dynamic, u64::from(binding.dynamic));
             let seen = [
                 binding.stages.compute,
                 binding.stages.vertex,
                 binding.stages.fragment,
             ];
             for (counts, on) in stage.iter_mut().zip(seen) {
-                if on {
-                    match binding.kind {
-                        BufferKind::Uniform => counts.0 = counts.0.saturating_add(1),
-                        BufferKind::Storage => counts.1 = counts.1.saturating_add(1),
-                    }
-                }
+                add(counts, u64::from(on));
             }
         }
-        if uniform > u64::from(self.layout_uniform)
-            || storage > u64::from(self.layout_storage)
+        let over = |counts: [u64; 5], limits: [u32; 5]| {
+            counts
+                .iter()
+                .zip(limits)
+                .any(|(n, max)| *n > u64::from(max))
+        };
+        let layout = [
+            self.layout_uniform,
+            self.layout_storage,
+            self.layout_sampled,
+            self.layout_samplers,
+            self.layout_storage_images,
+        ];
+        let [uniform_dynamic, storage_dynamic, ..] = dynamic;
+        if over(total, layout)
             || uniform_dynamic > u64::from(self.layout_uniform_dynamic)
             || storage_dynamic > u64::from(self.layout_storage_dynamic)
         {
@@ -272,11 +445,18 @@ impl ComputeLimits {
                 "more descriptors than the device allows in a layout",
             ));
         }
-        for (u, st) in stage {
-            if u > u64::from(self.stage_uniform)
-                || st > u64::from(self.stage_storage)
-                || u.saturating_add(st) > u64::from(self.stage_resources)
-            {
+        let per_stage = [
+            self.stage_uniform,
+            self.stage_storage,
+            self.stage_sampled,
+            self.stage_samplers,
+            self.stage_storage_images,
+        ];
+        for counts in stage {
+            // Samplers are not resources in `maxPerStageResources`.
+            let [u, s, t, _, i] = counts;
+            let resources = u.saturating_add(s).saturating_add(t).saturating_add(i);
+            if over(counts, per_stage) || resources > u64::from(self.stage_resources) {
                 return Err(Error::Layout(
                     "more descriptors than the device allows per stage",
                 ));
@@ -330,6 +510,8 @@ pub(super) struct State {
     /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).
     commands: Vec<Command>,
     offsets: Vec<u32>,
+    /// Textures, views, samplers and their tracked layouts.
+    pub(super) textures: texture::State,
 }
 
 /// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
@@ -342,9 +524,9 @@ struct Clamp {
 }
 
 impl State {
-    /// Whether the id is the private scratch buffer, which `release` must not free.
+    /// Whether the id is a private buffer of the translator, which `release` must not free.
     pub(super) fn is_scratch(&self, id: u64) -> bool {
-        self.clamp.is_some_and(|c| c.args == id)
+        self.clamp.is_some_and(|c| c.args == id) || self.textures.zero == Some(id)
     }
 
     /// Whether the id is the private scratch group, which `release_group` must not free.
@@ -373,6 +555,7 @@ impl State {
                 r.destroy_descriptor_set_layout(layout.raw, None);
             }
         }
+        self.textures.destroy(r);
         self.set_keys.clear();
         self.layout_keys.clear();
         self.pipeline_keys.clear();
@@ -400,7 +583,7 @@ impl Device {
         self.allocate_flags(size, false, flags).map(|(id, _)| id)
     }
 
-    /// A descriptor set layout of buffer bindings. Equal layouts share one id. Bindings must
+    /// A descriptor set layout. Equal layouts share one id. Bindings must
     /// be unique and not empty.
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
@@ -424,6 +607,12 @@ impl Device {
                 return Err(Error::Layout(
                     "duplicate binding numbers or a binding without stage",
                 ));
+            }
+            if key
+                .iter()
+                .any(|b| b.dynamic && !matches!(b.kind, BindingKind::Buffer(_)))
+            {
+                return Err(Error::Layout("only buffers take dynamic offsets"));
             }
             ComputeLimits::from_vk(&d.adapter.props.limits).check(&[&key])?;
             if let Some(id) = d.dispatch.set_keys.get(&key) {
@@ -542,8 +731,8 @@ impl Device {
     }
 
     /// A compute pipeline of a registry module. The layout must declare, in the compute
-    /// stage, every binding of the module's reviewed interface with the matching buffer
-    /// kind. Equal requests share one id.
+    /// stage, every binding of the module's reviewed interface with the matching kind.
+    /// Equal requests share one id.
     #[allow(unsafe_code)]
     pub fn create_compute_pipeline(
         &mut self,
@@ -567,6 +756,7 @@ impl Device {
                 .pipeline_layouts
                 .get(&layout)
                 .ok_or(Error::ForeignOwner)?;
+            let (mut unfilterable, mut filters) = (false, false);
             for slot in interface.slots {
                 let set = usize::try_from(slot.set)
                     .ok()
@@ -578,15 +768,58 @@ impl Device {
                     .iter()
                     .find(|b| b.binding == slot.binding)
                     .ok_or(Error::Interface("the layout lacks a binding of the module"))?;
-                let kind = match slot.access {
-                    Access::Uniform => BufferKind::Uniform,
-                    Access::ReadOnly | Access::ReadWrite => BufferKind::Storage,
+                let fits = match slot.access {
+                    Access::Uniform => binding.kind == BindingKind::Buffer(BufferKind::Uniform),
+                    Access::ReadOnly | Access::ReadWrite => {
+                        binding.kind == BindingKind::Buffer(BufferKind::Storage)
+                    }
+                    Access::Sampled => matches!(
+                        binding.kind,
+                        BindingKind::Texture {
+                            view: ViewKind::D2,
+                            sample: SampleKind::Float | SampleKind::UnfilterableFloat,
+                        }
+                    ),
+                    Access::Sampler => matches!(
+                        binding.kind,
+                        BindingKind::Sampler {
+                            comparison: false,
+                            ..
+                        }
+                    ),
+                    Access::StorageImage => {
+                        binding.kind
+                            == BindingKind::StorageTexture {
+                                view: ViewKind::D2,
+                                format: TexelFormat::Rgba8Unorm,
+                            }
+                    }
                 };
-                if binding.kind != kind || !binding.stages.compute {
+                if !fits || !binding.stages.compute {
                     return Err(Error::Interface(
-                        "a binding's buffer kind or stage differs from the module's",
+                        "a binding's kind or stage differs from the module's",
                     ));
                 }
+                unfilterable |= matches!(
+                    binding.kind,
+                    BindingKind::Texture {
+                        sample: SampleKind::UnfilterableFloat,
+                        ..
+                    }
+                );
+                filters |= matches!(
+                    binding.kind,
+                    BindingKind::Sampler {
+                        filtering: true,
+                        ..
+                    }
+                );
+            }
+            // The reviewed modules sample every texture with every sampler they declare.
+            if unfilterable && filters {
+                return Err(Error::Interface(
+                    "an unfilterable texture is paired with a filtering sampler",
+                ));
             }
             let key = (layout, module.index());
             if let Some(id) = d.dispatch.pipeline_keys.get(&key) {
@@ -649,9 +882,10 @@ impl Device {
         })
     }
 
-    /// A bind group: one buffer range for every binding of `layout`. The buffers must have
-    /// the matching usage, and the ranges fit the buffer, the device limits and its offset
-    /// alignment.
+    /// A bind group: one resource for every binding of `layout`. Buffers must have the
+    /// matching usage, and their ranges fit the buffer, the device limits and its offset
+    /// alignment. Views must have the binding's dimension, sample values or format, and
+    /// samplers its comparison.
     #[allow(unsafe_code)]
     pub fn create_bind_group(&mut self, layout: u64, entries: &[GroupEntry]) -> Result<u64, Error> {
         self.run(|d| {
@@ -666,8 +900,7 @@ impl Device {
             if d.dispatch.groups.len() >= MAX_GROUPS {
                 return Err(Error::Memory(0));
             }
-            let limits = d.adapter.props.limits;
-            let mut sizes: [u32; 4] = [0; 4];
+            let mut sizes: [u32; DESCRIPTOR_TYPES.len()] = [0; DESCRIPTOR_TYPES.len()];
             let mut infos = Vec::new();
             infos
                 .try_reserve_exact(entries.len())
@@ -681,61 +914,21 @@ impl Device {
                     .iter()
                     .find(|e| e.binding == binding.binding)
                     .ok_or(Error::Interface("an entry names no binding of the layout"))?;
-                let buffer = d.get(entry.buffer)?;
-                let (needed, range, alignment) = match binding.kind {
-                    BufferKind::Uniform => (
-                        vk::BufferUsageFlags::UNIFORM_BUFFER,
-                        u64::from(limits.max_uniform_buffer_range),
-                        limits.min_uniform_buffer_offset_alignment,
-                    ),
-                    BufferKind::Storage => (
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                        u64::from(limits.max_storage_buffer_range),
-                        limits.min_storage_buffer_offset_alignment,
-                    ),
-                };
-                if !buffer.usage.contains(needed)
-                    || entry.size == 0
-                    || entry.size > range
-                    || entry.size & 3 != 0
-                    || !aligned(entry.offset, alignment)
-                    || entry
-                        .offset
-                        .checked_add(entry.size)
-                        .is_none_or(|end| end > buffer.size)
-                {
-                    return Err(Error::Interface(
-                        "a group range lacks the usage, size or alignment its binding needs",
-                    ));
+                infos.push(d.descriptor(*binding, entry.resource)?);
+                let ty = binding.descriptor();
+                for (count, known) in sizes.iter_mut().zip(DESCRIPTOR_TYPES) {
+                    if known == ty {
+                        *count = count.saturating_add(1);
+                    }
                 }
-                let slot = match (binding.kind, binding.dynamic) {
-                    (BufferKind::Uniform, false) => 0,
-                    (BufferKind::Uniform, true) => 1,
-                    (BufferKind::Storage, false) => 2,
-                    (BufferKind::Storage, true) => 3,
-                };
-                if let Some(n) = sizes.get_mut(slot) {
-                    *n = n.saturating_add(1);
-                }
-                infos.push(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(buffer.raw)
-                        .offset(entry.offset)
-                        .range(entry.size),
-                );
                 stored.push(*entry);
             }
-            let pool_sizes: Vec<_> = [
-                vk::DescriptorType::UNIFORM_BUFFER,
-                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                vk::DescriptorType::STORAGE_BUFFER,
-                vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
-            ]
-            .into_iter()
-            .zip(sizes)
-            .filter(|(_, n)| *n > 0)
-            .map(|(ty, n)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n))
-            .collect();
+            let pool_sizes: Vec<_> = DESCRIPTOR_TYPES
+                .into_iter()
+                .zip(sizes)
+                .filter(|(_, n)| *n > 0)
+                .map(|(ty, n)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n))
+                .collect();
             let layout_raw = set_layout.raw;
             d.dispatch
                 .groups
@@ -744,8 +937,9 @@ impl Device {
             let id = next_id(&NEXT)?;
             // SAFETY: a private one-set pool sized exactly for the layout's descriptors; the
             // set layout is live; each write names a binding of the layout with a buffer
-            // range checked above against usage, size, limits and alignment. The pool is
-            // destroyed on any failure before the group is registered.
+            // range checked above against usage, size, limits and alignment, or a live view
+            // or sampler checked against the binding. The pool is destroyed on any failure
+            // before the group is registered.
             let (pool, set) = unsafe {
                 let pool = d.raw.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -774,11 +968,18 @@ impl Device {
                     .iter()
                     .zip(&infos)
                     .map(|(binding, info)| {
-                        vk::WriteDescriptorSet::default()
+                        let write = vk::WriteDescriptorSet::default()
                             .dst_set(set)
                             .dst_binding(binding.binding)
-                            .descriptor_type(binding.descriptor())
-                            .buffer_info(core::slice::from_ref(info))
+                            .descriptor_type(binding.descriptor());
+                        match info {
+                            Descriptor::Buffer(info) => {
+                                write.buffer_info(core::slice::from_ref(info))
+                            }
+                            Descriptor::Image(info) => {
+                                write.image_info(core::slice::from_ref(info))
+                            }
+                        }
                     })
                     .collect();
                 d.raw.update_descriptor_sets(&writes, &[]);
@@ -797,6 +998,108 @@ impl Device {
             );
             Ok(id)
         })
+    }
+
+    /// Checks one resource of a bind group against its binding.
+    fn descriptor(
+        &self,
+        binding: LayoutBinding,
+        resource: GroupResource,
+    ) -> Result<Descriptor, Error> {
+        const MISMATCH: Error = Error::Interface("an entry's resource differs from its binding");
+        let textures = &self.dispatch.textures;
+        let image = |view, layout| {
+            Descriptor::Image(
+                vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(layout),
+            )
+        };
+        match (binding.kind, resource) {
+            (
+                BindingKind::Buffer(kind),
+                GroupResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                },
+            ) => {
+                let limits = self.adapter.props.limits;
+                let buffer = self.get(buffer)?;
+                let (needed, range, alignment) = match kind {
+                    BufferKind::Uniform => (
+                        vk::BufferUsageFlags::UNIFORM_BUFFER,
+                        u64::from(limits.max_uniform_buffer_range),
+                        limits.min_uniform_buffer_offset_alignment,
+                    ),
+                    BufferKind::Storage => (
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        u64::from(limits.max_storage_buffer_range),
+                        limits.min_storage_buffer_offset_alignment,
+                    ),
+                };
+                if !buffer.usage.contains(needed)
+                    || size == 0
+                    || size > range
+                    || size & 3 != 0
+                    || !aligned(offset, alignment)
+                    || offset.checked_add(size).is_none_or(|end| end > buffer.size)
+                {
+                    return Err(Error::Interface(
+                        "a group range lacks the usage, size or alignment its binding needs",
+                    ));
+                }
+                Ok(Descriptor::Buffer(
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.raw)
+                        .offset(offset)
+                        .range(size),
+                ))
+            }
+            (BindingKind::Texture { view, sample }, GroupResource::View(id)) => {
+                let bound = textures.view(id)?;
+                let spec = textures.spec(bound.texture)?;
+                if !spec.usage.sampled
+                    || spec.samples != 1
+                    || bound.spec.kind != view
+                    || !spec.format.samples_as(bound.spec.aspect, sample)
+                {
+                    return Err(MISMATCH);
+                }
+                if sample == SampleKind::Float && !textures.filterable(bound.texture)? {
+                    return Err(Error::Texture("the device cannot filter this format"));
+                }
+                Ok(image(bound.raw, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
+            }
+            (BindingKind::StorageTexture { view, format }, GroupResource::View(id)) => {
+                let bound = textures.view(id)?;
+                let spec = textures.spec(bound.texture)?;
+                if !spec.usage.storage
+                    || spec.format != format
+                    || bound.spec.kind != view
+                    || bound.spec.mips[1] != 1
+                {
+                    return Err(MISMATCH);
+                }
+                Ok(image(bound.raw, vk::ImageLayout::GENERAL))
+            }
+            (
+                BindingKind::Sampler {
+                    comparison,
+                    filtering,
+                },
+                GroupResource::Sampler(id),
+            ) => {
+                let sampler = textures.sampler(id)?;
+                if sampler.comparison != comparison || (sampler.filtering && !filtering) {
+                    return Err(MISMATCH);
+                }
+                Ok(Descriptor::Image(
+                    vk::DescriptorImageInfo::default().sampler(sampler.raw),
+                ))
+            }
+            _ => Err(MISMATCH),
+        }
     }
 
     /// Invalidate a bind group now and free it after its last submission.
@@ -826,6 +1129,7 @@ impl Device {
             unsafe { raw.destroy_descriptor_pool(group.pool, None) };
             false
         });
+        self.retire_images();
     }
 
     /// Checks one dispatch against the bound pipeline, groups and their dynamic offsets.
@@ -880,18 +1184,36 @@ impl Device {
                 } else {
                     0
                 };
-                let alignment = match binding.kind {
-                    BufferKind::Uniform => limits.min_uniform_buffer_offset_alignment,
-                    BufferKind::Storage => limits.min_storage_buffer_offset_alignment,
-                };
-                const LEAVES: Error = Error::Interface("a dynamic offset leaves its buffer");
-                let start = entry.offset.checked_add(extra).ok_or(LEAVES)?;
-                let end = start.checked_add(entry.size).ok_or(LEAVES)?;
-                if !aligned(extra, alignment) || end > self.get(entry.buffer)?.size {
-                    return Err(LEAVES);
+                match entry.resource {
+                    GroupResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
+                        let alignment = match binding.kind {
+                            BindingKind::Buffer(BufferKind::Uniform) => {
+                                limits.min_uniform_buffer_offset_alignment
+                            }
+                            _ => limits.min_storage_buffer_offset_alignment,
+                        };
+                        const LEAVES: Error =
+                            Error::Interface("a dynamic offset leaves its buffer");
+                        let start = offset.checked_add(extra).ok_or(LEAVES)?;
+                        let end = start.checked_add(size).ok_or(LEAVES)?;
+                        if !aligned(extra, alignment) || end > self.get(buffer)?.size {
+                            return Err(LEAVES);
+                        }
+                    }
+                    GroupResource::View(view) => {
+                        state.textures.view(view)?;
+                    }
+                    GroupResource::Sampler(sampler) => {
+                        state.textures.sampler(sampler)?;
+                    }
                 }
             }
         }
+        self.check_hazards(layout.sets.len(), bound)?;
         // Each binding the module reads must cover what its declared type needs.
         for slot in pipeline.module.interface().slots {
             let size = usize::try_from(slot.set)
@@ -899,7 +1221,10 @@ impl Device {
                 .and_then(|i| bound.get(i).copied().flatten())
                 .and_then(|(id, _)| state.groups.get(&id))
                 .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
-                .map_or(0, |e| e.size);
+                .map_or(0, |e| match e.resource {
+                    GroupResource::Buffer { size, .. } => size,
+                    GroupResource::View(_) | GroupResource::Sampler(_) => 0,
+                });
             if size < slot.min_size {
                 return Err(Error::Interface(
                     "a bound range is smaller than the module needs",
@@ -907,6 +1232,76 @@ impl Device {
             }
         }
         Ok(pipeline)
+    }
+
+    /// The texture views one dispatch sees in the first `sets` bound groups, with the layout
+    /// each binding needs.
+    fn bound_views<'a>(
+        &'a self,
+        sets: usize,
+        bound: &'a [Option<(u64, &[u32])>; MAX_SETS],
+    ) -> impl Iterator<Item = (u64, vk::ImageLayout)> + 'a {
+        bound
+            .iter()
+            .take(sets)
+            .flatten()
+            .filter_map(|(id, _)| self.dispatch.groups.get(id))
+            .flat_map(|group| {
+                let bindings = self
+                    .dispatch
+                    .set_layouts
+                    .get(&group.layout)
+                    .map_or(&[][..], |l| l.bindings.as_slice());
+                group.entries.iter().filter_map(move |entry| {
+                    let GroupResource::View(view) = entry.resource else {
+                        return None;
+                    };
+                    let storage = bindings.iter().any(|b| {
+                        b.binding == entry.binding
+                            && matches!(b.kind, BindingKind::StorageTexture { .. })
+                    });
+                    let layout = if storage {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    };
+                    Some((view, layout))
+                })
+            })
+    }
+
+    /// One subresource cannot be sampled and written as storage by the same dispatch: it
+    /// can only be in one layout.
+    fn check_hazards(
+        &self,
+        sets: usize,
+        bound: &[Option<(u64, &[u32])>; MAX_SETS],
+    ) -> Result<(), Error> {
+        let textures = &self.dispatch.textures;
+        let overlap = |a: &core::ops::Range<u32>, b: &core::ops::Range<u32>| {
+            a.start < b.end && b.start < a.end
+        };
+        for (first, layout) in self.bound_views(sets, bound) {
+            if layout != vk::ImageLayout::GENERAL {
+                continue;
+            }
+            let first = textures.view(first)?;
+            let (mips, layers) = first.ranges();
+            for (second, other) in self.bound_views(sets, bound) {
+                let second = textures.view(second)?;
+                let (other_mips, other_layers) = second.ranges();
+                if other != layout
+                    && first.texture == second.texture
+                    && overlap(&mips, &other_mips)
+                    && overlap(&layers, &other_layers)
+                {
+                    return Err(Error::Interface(
+                        "a subresource is both sampled and written by one dispatch",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validate the whole stream, then record and submit it as timeline value `index`.
@@ -997,6 +1392,13 @@ impl Device {
                 }
                 Command::Clear(a, x, n) => {
                     self.range(a, x, n)?;
+                }
+                Command::ToTexture { .. }
+                | Command::FromTexture { .. }
+                | Command::CopyTexture { .. } => {
+                    if let Some(copy) = command.image_copy() {
+                        self.check_image_copy(&copy)?;
+                    }
                 }
                 Command::Pipeline(id) => {
                     self.dispatch
@@ -1132,224 +1534,238 @@ impl Device {
             | vk::PipelineStageFlags::TRANSFER
             | vk::PipelineStageFlags::DRAW_INDIRECT;
         use vk::AccessFlags as A;
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-            .dst_access_mask(
-                A::SHADER_READ
-                    | A::SHADER_WRITE
-                    | A::UNIFORM_READ
-                    | A::TRANSFER_READ
-                    | A::TRANSFER_WRITE
-                    | A::INDIRECT_COMMAND_READ,
-            )];
         let host = [vk::MemoryBarrier::default()
             .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
             .dst_access_mask(A::HOST_READ | A::HOST_WRITE)];
-        let mut pipeline = None;
-        let mut bound: [Option<(u64, &[u32])>; MAX_SETS] = [None; MAX_SETS];
-        let mut used = 0u64;
-        // SAFETY: the stream was validated above: every id names a live buffer, group or
-        // pipeline of this device, ranges and counts are within bounds and limits, and the
-        // groups match the pipeline layout with the right number of dynamic offsets. The
-        // slot's pool was drained (timeline wait above), so reset and recording are
-        // exclusive; a command buffer left recording by an earlier failed attempt is reset
-        // with its pool here. A global dependency orders every command after all earlier
-        // writes, and the queue is exclusive. Buffers, groups and pipelines are pinned until
-        // the timeline value `index` below completes, by their last-use indices.
-        //
-        // Indirect dispatch: Vulkan requires each count to be at most maxComputeWorkGroupCount
-        // (VUID-VkDispatchIndirectCommand-x-00417..00419) and robustBufferAccess does not cover
-        // dispatch arguments. The caller's words are never read by `vkCmdDispatchIndirect`.
-        // They are copied into a private slot of the scratch buffer (at most MAX_INDIRECT per
-        // submission, checked above), the reviewed `clampargs` kernel replaces any triple with
-        // a count above 65535 (<= the guaranteed minimum limit) by (0, 0, 0), and only that
-        // slot is dispatched, with a global dependency after the copy and after the kernel.
-        // The slot is rewritten before every use, so no earlier content matters.
-        unsafe {
-            self.raw
-                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
-            self.raw.begin_command_buffer(cmd, &begin)?;
-            let sync = || {
+        // The tracked layouts leave the device while the stream is recorded against them,
+        // and come back whatever happens; only an accepted submission changes them.
+        let mut textures = std::mem::take(&mut self.dispatch.textures);
+        textures.begin();
+        let record = |textures: &mut texture::State| -> Result<(), Error> {
+            let zero = match textures.zero {
+                Some(id) => Some(self.get(id)?.raw),
+                None => None,
+            };
+            let mut pipeline = None;
+            let mut bound: [Option<(u64, &[u32])>; MAX_SETS] = [None; MAX_SETS];
+            let mut used = 0u64;
+            // SAFETY: the stream was validated above: every id names a live buffer, group or
+            // pipeline of this device, ranges and counts are within bounds and limits, and the
+            // groups match the pipeline layout with the right number of dynamic offsets. The slot's
+            // pool was drained (timeline wait above), so reset and recording are exclusive; a
+            // command buffer left recording by an earlier failed attempt is reset with its pool
+            // here. The recorder writes to the same command buffer, for ids that were validated,
+            // with the stages its dependencies cover. A global dependency orders every command
+            // after all earlier writes, and the queue is exclusive. Buffers, groups and pipelines
+            // are pinned until the timeline value `index` below completes, by their last-use
+            // indices.
+            //
+            // Indirect dispatch: Vulkan requires each count to be at most maxComputeWorkGroupCount
+            // (VUID-VkDispatchIndirectCommand-x-00417..00419) and robustBufferAccess does not cover
+            // dispatch arguments. The caller's words are never read by `vkCmdDispatchIndirect`.
+            // They are copied into a private slot of the scratch buffer (at most MAX_INDIRECT per
+            // submission, checked above), the reviewed `clampargs` kernel replaces any triple with
+            // a count above 65535 (<= the guaranteed minimum limit) by (0, 0, 0), and only that
+            // slot is dispatched, with a global dependency after the copy and after the kernel.
+            // The slot is rewritten before every use, so no earlier content matters.
+            unsafe {
+                self.raw
+                    .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
+                self.raw.begin_command_buffer(cmd, &begin)?;
+                let recorder = Recorder::new(&self.raw, cmd, stages);
+                for command in commands {
+                    let moves = !matches!(command, Command::Pipeline(_) | Command::Group { .. });
+                    if moves {
+                        recorder.sync();
+                    }
+                    match *command {
+                        Command::Copy(a, x, b, y, n) => self.raw.cmd_copy_buffer(
+                            cmd,
+                            self.get(a)?.raw,
+                            self.get(b)?.raw,
+                            &[vk::BufferCopy {
+                                src_offset: x,
+                                dst_offset: y,
+                                size: n,
+                            }],
+                        ),
+                        Command::Clear(a, x, n) => {
+                            self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
+                        }
+                        Command::Pipeline(id) => {
+                            let p = self
+                                .dispatch
+                                .pipelines
+                                .get(&id)
+                                .ok_or(Error::ForeignOwner)?;
+                            self.raw
+                                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
+                            pipeline = Some(id);
+                        }
+                        Command::Group {
+                            index,
+                            group,
+                            first,
+                            count,
+                        } => {
+                            let slot = usize::try_from(index)
+                                .ok()
+                                .and_then(|i| bound.get_mut(i))
+                                .ok_or(Error::Interface(
+                                "a group set index beyond the layout",
+                            ))?;
+                            *slot = Some((group, slice_of(offsets, first, count)?));
+                        }
+                        Command::Dispatch(_) | Command::DispatchIndirect(..) => {
+                            let p = self
+                                .dispatch
+                                .pipelines
+                                .get(&pipeline.ok_or(Error::Interface("no pipeline is set"))?)
+                                .ok_or(Error::ForeignOwner)?;
+                            let layout = self
+                                .dispatch
+                                .pipeline_layouts
+                                .get(&p.layout)
+                                .ok_or(Error::ForeignOwner)?;
+                            for (view, target) in self.bound_views(layout.sets.len(), &bound) {
+                                let view = textures.view(view)?;
+                                let (texture, (mips, layers)) = (view.texture, view.ranges());
+                                recorder.prepare(
+                                    textures, zero, texture, mips, layers, target, false,
+                                )?;
+                            }
+                            let mut args = None;
+                            if let (Command::DispatchIndirect(buffer, offset), Some(clamp)) =
+                                (*command, clamp)
+                            {
+                                let at = used.checked_mul(12).ok_or(Error::Interface(
+                                    "too many indirect dispatches in one submission",
+                                ))?;
+                                let scratch = self.get(clamp.args)?.raw;
+                                self.raw.cmd_copy_buffer(
+                                    cmd,
+                                    self.get(buffer)?.raw,
+                                    scratch,
+                                    &[vk::BufferCopy {
+                                        src_offset: offset,
+                                        dst_offset: at,
+                                        size: 12,
+                                    }],
+                                );
+                                recorder.sync();
+                                let clamp_pipeline = self
+                                    .dispatch
+                                    .pipelines
+                                    .get(&clamp.pipeline)
+                                    .ok_or(Error::ForeignOwner)?;
+                                let clamp_layout = self
+                                    .dispatch
+                                    .pipeline_layouts
+                                    .get(&clamp_pipeline.layout)
+                                    .ok_or(Error::ForeignOwner)?;
+                                let clamp_group = self
+                                    .dispatch
+                                    .groups
+                                    .get(&clamp.group)
+                                    .ok_or(Error::ForeignOwner)?;
+                                self.raw.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::COMPUTE,
+                                    clamp_pipeline.raw,
+                                );
+                                self.raw.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::COMPUTE,
+                                    clamp_layout.raw,
+                                    0,
+                                    &[clamp_group.set],
+                                    &[],
+                                );
+                                // One thread per triple, 64 per group, up to this slot.
+                                let groups = u32::try_from(used / 64)
+                                    .ok()
+                                    .and_then(|g| g.checked_add(1))
+                                    .ok_or(Error::Interface(
+                                        "too many indirect dispatches in one submission",
+                                    ))?;
+                                self.raw.cmd_dispatch(cmd, groups, 1, 1);
+                                recorder.sync();
+                                // The user's pipeline replaces the clamp's; its sets follow.
+                                self.raw.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::COMPUTE,
+                                    p.raw,
+                                );
+                                args = Some((scratch, at));
+                                used = used.saturating_add(1);
+                            }
+                            for set_index in 0..layout.sets.len() {
+                                let (id, offsets) = bound.get(set_index).copied().flatten().ok_or(
+                                    Error::Interface("a bind group of the pipeline is not set"),
+                                )?;
+                                let group =
+                                    self.dispatch.groups.get(&id).ok_or(Error::ForeignOwner)?;
+                                self.raw.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::COMPUTE,
+                                    layout.raw,
+                                    u32::try_from(set_index)
+                                        .map_err(|_| Error::Interface("set index"))?,
+                                    &[group.set],
+                                    offsets,
+                                );
+                            }
+                            match (*command, args) {
+                                (Command::Dispatch([x, y, z]), _) => {
+                                    self.raw.cmd_dispatch(cmd, x, y, z)
+                                }
+                                (Command::DispatchIndirect(..), Some((scratch, at))) => {
+                                    self.raw.cmd_dispatch_indirect(cmd, scratch, at)
+                                }
+                                _ => return Err(Error::Interface("indirect scratch missing")),
+                            }
+                        }
+                        Command::ToTexture { .. }
+                        | Command::FromTexture { .. }
+                        | Command::CopyTexture { .. } => {
+                            if let Some(copy) = command.image_copy() {
+                                recorder.copy(textures, zero, &copy, |id| Ok(self.get(id)?.raw))?;
+                            }
+                        }
+                    }
+                }
                 self.raw.cmd_pipeline_barrier(
                     cmd,
                     stages,
-                    stages,
+                    vk::PipelineStageFlags::HOST,
                     vk::DependencyFlags::empty(),
-                    &barrier,
+                    &host,
                     &[],
                     &[],
                 );
-            };
-            for command in commands {
-                let moves = !matches!(command, Command::Pipeline(_) | Command::Group { .. });
-                if moves {
-                    sync();
-                }
-                match *command {
-                    Command::Copy(a, x, b, y, n) => self.raw.cmd_copy_buffer(
-                        cmd,
-                        self.get(a)?.raw,
-                        self.get(b)?.raw,
-                        &[vk::BufferCopy {
-                            src_offset: x,
-                            dst_offset: y,
-                            size: n,
-                        }],
-                    ),
-                    Command::Clear(a, x, n) => {
-                        self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
-                    }
-                    Command::Pipeline(id) => {
-                        let p = self
-                            .dispatch
-                            .pipelines
-                            .get(&id)
-                            .ok_or(Error::ForeignOwner)?;
-                        self.raw
-                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
-                        pipeline = Some(id);
-                    }
-                    Command::Group {
-                        index,
-                        group,
-                        first,
-                        count,
-                    } => {
-                        let slot = usize::try_from(index)
-                            .ok()
-                            .and_then(|i| bound.get_mut(i))
-                            .ok_or(Error::Interface("a group set index beyond the layout"))?;
-                        *slot = Some((group, slice_of(offsets, first, count)?));
-                    }
-                    Command::Dispatch(_) | Command::DispatchIndirect(..) => {
-                        let p = self
-                            .dispatch
-                            .pipelines
-                            .get(&pipeline.ok_or(Error::Interface("no pipeline is set"))?)
-                            .ok_or(Error::ForeignOwner)?;
-                        let layout = self
-                            .dispatch
-                            .pipeline_layouts
-                            .get(&p.layout)
-                            .ok_or(Error::ForeignOwner)?;
-                        let mut args = None;
-                        if let (Command::DispatchIndirect(buffer, offset), Some(clamp)) =
-                            (*command, clamp)
-                        {
-                            let at = used.checked_mul(12).ok_or(Error::Interface(
-                                "too many indirect dispatches in one submission",
-                            ))?;
-                            let scratch = self.get(clamp.args)?.raw;
-                            self.raw.cmd_copy_buffer(
-                                cmd,
-                                self.get(buffer)?.raw,
-                                scratch,
-                                &[vk::BufferCopy {
-                                    src_offset: offset,
-                                    dst_offset: at,
-                                    size: 12,
-                                }],
-                            );
-                            sync();
-                            let clamp_pipeline = self
-                                .dispatch
-                                .pipelines
-                                .get(&clamp.pipeline)
-                                .ok_or(Error::ForeignOwner)?;
-                            let clamp_layout = self
-                                .dispatch
-                                .pipeline_layouts
-                                .get(&clamp_pipeline.layout)
-                                .ok_or(Error::ForeignOwner)?;
-                            let clamp_group = self
-                                .dispatch
-                                .groups
-                                .get(&clamp.group)
-                                .ok_or(Error::ForeignOwner)?;
-                            self.raw.cmd_bind_pipeline(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                clamp_pipeline.raw,
-                            );
-                            self.raw.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                clamp_layout.raw,
-                                0,
-                                &[clamp_group.set],
-                                &[],
-                            );
-                            // One thread per triple, 64 per group, up to this slot.
-                            let groups = u32::try_from(used / 64)
-                                .ok()
-                                .and_then(|g| g.checked_add(1))
-                                .ok_or(Error::Interface(
-                                    "too many indirect dispatches in one submission",
-                                ))?;
-                            self.raw.cmd_dispatch(cmd, groups, 1, 1);
-                            sync();
-                            // The user's pipeline replaces the clamp's; its sets follow.
-                            self.raw
-                                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
-                            args = Some((scratch, at));
-                            used = used.saturating_add(1);
-                        }
-                        for set_index in 0..layout.sets.len() {
-                            let (id, offsets) =
-                                bound
-                                    .get(set_index)
-                                    .copied()
-                                    .flatten()
-                                    .ok_or(Error::Interface(
-                                        "a bind group of the pipeline is not set",
-                                    ))?;
-                            let group = self.dispatch.groups.get(&id).ok_or(Error::ForeignOwner)?;
-                            self.raw.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                layout.raw,
-                                u32::try_from(set_index)
-                                    .map_err(|_| Error::Interface("set index"))?,
-                                &[group.set],
-                                offsets,
-                            );
-                        }
-                        match (*command, args) {
-                            (Command::Dispatch([x, y, z]), _) => {
-                                self.raw.cmd_dispatch(cmd, x, y, z)
-                            }
-                            (Command::DispatchIndirect(..), Some((scratch, at))) => {
-                                self.raw.cmd_dispatch_indirect(cmd, scratch, at)
-                            }
-                            _ => return Err(Error::Interface("indirect scratch missing")),
-                        }
-                    }
-                }
+                self.raw.end_command_buffer(cmd)?;
+                #[cfg(test)]
+                super::fault(super::Fault::Submit)?;
+                let values = [index];
+                let signals = [self.semaphore];
+                let buffers = [cmd];
+                let mut timeline =
+                    vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+                let info = vk::SubmitInfo::default()
+                    .command_buffers(&buffers)
+                    .signal_semaphores(&signals)
+                    .push_next(&mut timeline);
+                self.raw
+                    .queue_submit(self.queue, &[info], vk::Fence::null())?;
             }
-            self.raw.cmd_pipeline_barrier(
-                cmd,
-                stages,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
-            self.raw.end_command_buffer(cmd)?;
-            #[cfg(test)]
-            super::fault(super::Fault::Submit)?;
-            let values = [index];
-            let signals = [self.semaphore];
-            let buffers = [cmd];
-            let mut timeline =
-                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-            let info = vk::SubmitInfo::default()
-                .command_buffers(&buffers)
-                .signal_semaphores(&signals)
-                .push_next(&mut timeline);
-            self.raw
-                .queue_submit(self.queue, &[info], vk::Fence::null())?;
+            Ok(())
+        };
+        let recorded = record(&mut textures);
+        if recorded.is_ok() {
+            textures.commit(index);
         }
+        self.dispatch.textures = textures;
+        recorded?;
         if let Some(slot) = self.slots.get_mut(at) {
             slot.until = index;
         }
@@ -1367,12 +1783,24 @@ impl Device {
             match *command {
                 Command::Copy(a, _, b, _, _) => touched = [Some(a), Some(b)],
                 Command::Clear(a, _, _) | Command::DispatchIndirect(a, _) => touched[0] = Some(a),
+                Command::ToTexture { src, .. } => touched[0] = Some(src),
+                Command::FromTexture { dst, .. } => touched[0] = Some(dst),
                 Command::Group { group, .. } => {
                     if let Some(g) = self.dispatch.groups.get_mut(&group) {
                         g.last = index;
                         for entry in &g.entries {
-                            if let Some(b) = self.buffers.get_mut(&entry.buffer) {
-                                b.last = index;
+                            match entry.resource {
+                                GroupResource::Buffer { buffer, .. } => {
+                                    if let Some(b) = self.buffers.get_mut(&buffer) {
+                                        b.last = index;
+                                    }
+                                }
+                                GroupResource::View(view) => {
+                                    self.dispatch.textures.used(Some(view), None, index);
+                                }
+                                GroupResource::Sampler(sampler) => {
+                                    self.dispatch.textures.used(None, Some(sampler), index);
+                                }
                             }
                         }
                     }
@@ -1387,6 +1815,22 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// The descriptor types a bind group's pool may need.
+const DESCRIPTOR_TYPES: [vk::DescriptorType; 7] = [
+    vk::DescriptorType::UNIFORM_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+    vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::SAMPLER,
+];
+
+enum Descriptor {
+    Buffer(vk::DescriptorBufferInfo),
+    Image(vk::DescriptorImageInfo),
 }
 
 /// The offsets a group command names, inside the stream's table.
@@ -1414,6 +1858,12 @@ mod tests {
             layout_uniform_dynamic: 8,
             layout_storage: 24,
             layout_storage_dynamic: 4,
+            stage_sampled: 16,
+            stage_samplers: 16,
+            stage_storage_images: 4,
+            layout_sampled: 96,
+            layout_samplers: 96,
+            layout_storage_images: 24,
         }
     }
 

@@ -82,7 +82,7 @@ jobs:
           cmake -S target/spirv -B target/validator -DSPIRV-Headers_SOURCE_DIR="$PWD/target/spirv/external/spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
           cmake --build target/validator --target spirv-val --parallel 3
           target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
-          for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs; do
+          for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs texsample texstore; do
             target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
           done
       - name: Native headless transfers and compute with synchronization validation
@@ -109,6 +109,7 @@ jobs:
           cargo test -p pragma_rhi --no-default-features --features native --test scan -- --ignored --nocapture 2>&1 | tee target/scan.log
           cargo test -p pragma_rhi_vk --test dispatch -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/dispatch.log
           cargo test -p pragma_rhi --no-default-features --features native --test compute -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/compute.log
+          cargo test -p pragma_rhi --no-default-features --features native --test textures -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/textures.log
           grep -i llvmpipe target/scan.log
           grep -F 'scan restart: zero compiler starts' target/scan.log
           grep -F 'scan cold=1 warm=0 repaired=1 builds=8 alternating=8' target/scan.log
@@ -116,7 +117,7 @@ jobs:
           grep -F 'Bc1 exact' target/slang.log
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/parity.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
@@ -131,6 +132,7 @@ jobs:
             target/scan.log
             target/dispatch.log
             target/compute.log
+            target/textures.log
             target/parity.log
           if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})

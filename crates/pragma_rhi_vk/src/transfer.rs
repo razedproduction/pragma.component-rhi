@@ -6,6 +6,7 @@ pub mod dispatch;
 pub mod graphics;
 pub mod present;
 pub mod scan;
+pub mod texture;
 use ash::vk;
 use std::{
     collections::HashMap,
@@ -77,6 +78,8 @@ pub struct Adapter {
     runtime: Arc<Runtime>,
     physical: vk::PhysicalDevice,
     compression: (bool, bool),
+    anisotropy: bool,
+    cube_array: bool,
     draw_parameters: bool,
     wave: bool,
     robust: bool,
@@ -157,6 +160,8 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
             features.features.texture_compression_astc_ldr != 0,
         );
         let robust = features.features.robust_buffer_access != 0;
+        let anisotropy = features.features.sampler_anisotropy != 0;
+        let cube_array = features.features.image_cube_array != 0;
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -164,6 +169,8 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
         {
             out.push(Adapter {
                 compression,
+                anisotropy,
+                cube_array,
                 draw_parameters: draw.shader_draw_parameters != 0,
                 robust,
                 wave: subgroup
@@ -205,18 +212,31 @@ impl Adapter {
             self.props.device_type.as_raw(),
         )
     }
+    /// The block-compressed families this adapter can enable for textures.
+    pub fn compression(&self) -> texture::Compression {
+        texture::Compression::new(self.compression.0, self.compression.1)
+    }
     /// Create an independent headless device.
     pub fn open(&self) -> Result<Device, Error> {
         self.open_with_tiles(TileFeatures::default())
     }
     /// Enable exactly the requested compressed probe formats.
     pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
-        self.open_profile(tiles, false, false)
+        self.open_profile(tiles, texture::Compression::default(), false, false)
+    }
+    /// Enable the requested probe formats and compressed texture families.
+    pub fn open_with_features(
+        &self,
+        tiles: TileFeatures,
+        textures: texture::Compression,
+    ) -> Result<Device, Error> {
+        self.open_profile(tiles, textures, false, false)
     }
     #[allow(unsafe_code)]
     fn open_profile(
         &self,
         tiles: TileFeatures,
+        textures: texture::Compression,
         draw: bool,
         presenting: bool,
     ) -> Result<Device, Error> {
@@ -231,14 +251,22 @@ impl Adapter {
         if tiles.astc_4x4 {
             self.tile_profile(compute::Tile::Astc)?;
         }
+        let supported = self.compression();
+        if (textures.bc && !supported.bc) || (textures.astc && !supported.astc) {
+            return Err(Error::UnsupportedTile);
+        }
+        let compressed =
+            texture::Compression::new(tiles.bc1 || textures.bc, tiles.astc_4x4 || textures.astc);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(self.family)
             .queue_priorities(&[1.0])];
         let mut timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let enabled = vk::PhysicalDeviceFeatures::default()
-            .texture_compression_bc(tiles.bc1)
-            .texture_compression_astc_ldr(tiles.astc_4x4)
+            .texture_compression_bc(compressed.bc)
+            .texture_compression_astc_ldr(compressed.astc)
+            .sampler_anisotropy(self.anisotropy)
+            .image_cube_array(self.cube_array)
             // Defense in depth for the reviewed kernels' own bounds guards (#53).
             .robust_buffer_access(self.robust);
         let extensions = [ash::khr::swapchain::NAME.as_ptr()];
@@ -277,6 +305,9 @@ impl Adapter {
             scan_builds: 0,
             dispatch: Default::default(),
         };
+        d.dispatch
+            .textures
+            .enable(compressed, self.anisotropy, self.cube_array);
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let sem = vk::SemaphoreCreateInfo::default().push_next(&mut kind);

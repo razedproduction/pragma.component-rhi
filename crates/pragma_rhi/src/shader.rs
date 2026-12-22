@@ -295,6 +295,8 @@ pub(crate) struct EntryReflection {
     pub(crate) workgroup_size: Option<[u32; 3]>,
     /// The resources the entry point uses, sorted by `(group, binding)`.
     pub(crate) bindings: Vec<ShaderBinding>,
+    /// The `(group, binding)` of each texture and of a sampler it is sampled with, sorted.
+    pub(crate) samplings: Vec<((u32, u32), (u32, u32))>,
     /// `@location` inputs (the vertex stage's are vertex attributes), sorted by location.
     pub(crate) inputs: Vec<(u32, IoKind)>,
     /// `@location` outputs (the fragment stage's are color targets), sorted by location.
@@ -438,6 +440,20 @@ fn reflect(
             }
         }
         bindings.sort_by_key(|binding| (binding.group, binding.binding));
+        let at = |handle| {
+            module
+                .global_variables
+                .try_get(handle)
+                .ok()
+                .and_then(|var| var.binding.as_ref())
+                .map(|binding| (binding.group, binding.binding))
+        };
+        let mut samplings: Vec<_> = function
+            .sampling_set
+            .iter()
+            .filter_map(|key| Some((at(key.image)?, at(key.sampler)?)))
+            .collect();
+        samplings.sort_unstable();
         let mut inputs = Vec::new();
         for argument in &entry.function.arguments {
             collect_io(module, argument.binding.as_ref(), argument.ty, &mut inputs)?;
@@ -460,6 +476,7 @@ fn reflect(
             stage,
             workgroup_size,
             bindings,
+            samplings,
             inputs,
             outputs,
         });

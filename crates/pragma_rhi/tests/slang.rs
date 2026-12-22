@@ -48,9 +48,13 @@ fn exercise(provider: Provider, kernel: &IntegerKernel) -> Result {
     let supported = adapter.features();
     eprintln!("supported {supported:?}");
     if provider == Provider::Native {
-        assert!(!supported.intersects(
-            DeviceFeatures::TEXTURE_COMPRESSION_BC | DeviceFeatures::TEXTURE_COMPRESSION_ASTC
-        ));
+        // A tile needs its compression family, which the adapter reports for textures.
+        for (tile, family) in [
+            (bc, DeviceFeatures::TEXTURE_COMPRESSION_BC),
+            (astc, DeviceFeatures::TEXTURE_COMPRESSION_ASTC),
+        ] {
+            assert!(!supported.contains(tile) || supported.contains(family));
+        }
     } else {
         assert!(supported.contains(bc | astc));
     }

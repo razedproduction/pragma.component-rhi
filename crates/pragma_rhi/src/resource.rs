@@ -902,6 +902,16 @@ pub(crate) fn validate_texture_view(
             _ => Err(RhiError::invalid(KIND, what)),
         }
     };
+    if !tex.usage.intersects(
+        TextureUsages::TEXTURE_BINDING
+            | TextureUsages::STORAGE_BINDING
+            | TextureUsages::RENDER_ATTACHMENT,
+    ) {
+        return Err(RhiError::invalid(
+            KIND,
+            "the texture's usage allows copies only, so no view of it can be used",
+        ));
+    }
     let mip_level_count = range(
         desc.base_mip_level,
         desc.mip_level_count,

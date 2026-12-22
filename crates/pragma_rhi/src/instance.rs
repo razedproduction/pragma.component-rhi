@@ -550,6 +550,9 @@ impl Adapter {
                 let mut flags = DeviceFeatures::empty();
                 flags.set(DeviceFeatures::TILE_BC1, tiles.bc1);
                 flags.set(DeviceFeatures::TILE_ASTC_4X4, tiles.astc_4x4);
+                let families = a.compression();
+                flags.set(DeviceFeatures::TEXTURE_COMPRESSION_BC, families.bc);
+                flags.set(DeviceFeatures::TEXTURE_COMPRESSION_ASTC, families.astc);
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),
@@ -655,10 +658,16 @@ impl Adapter {
         let backend = match &self.inner {
             #[cfg(feature = "native")]
             AdapterInner::Native(a) => DeviceBackend::Native(Box::new(
-                a.open_with_tiles(pragma_rhi_vk::TileFeatures {
-                    bc1: features.contains(DeviceFeatures::TILE_BC1),
-                    astc_4x4: features.contains(DeviceFeatures::TILE_ASTC_4X4),
-                })
+                a.open_with_features(
+                    pragma_rhi_vk::TileFeatures {
+                        bc1: features.contains(DeviceFeatures::TILE_BC1),
+                        astc_4x4: features.contains(DeviceFeatures::TILE_ASTC_4X4),
+                    },
+                    pragma_rhi_vk::Compression::new(
+                        features.contains(DeviceFeatures::TEXTURE_COMPRESSION_BC),
+                        features.contains(DeviceFeatures::TEXTURE_COMPRESSION_ASTC),
+                    ),
+                )
                 .map_err(crate::backend::native_error)?,
             )),
             #[cfg(feature = "wgpu")]

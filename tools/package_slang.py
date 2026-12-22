@@ -78,7 +78,7 @@ for stem in ("scan0","scan1","colorVS","colorPS","quadVS","quadPS","gradient"):
         sys.exit(f"Unreviewed {stem} reflection")
 
 # Reproduce the reviewed compute kernels of the trusted-module registry (DECISIONS.md #53).
-for stem in ("reduce", "scanblock", "scanadd", "particle", "clampargs"):
+for stem in ("reduce", "scanblock", "scanadd", "particle", "clampargs", "texsample", "texstore"):
     args = (source / f"{stem}.args").read_text().split()
     subprocess.run([compiler, *args], cwd=out, check=True, timeout=30)
     deps = (out / "deps").read_text().replace("\\:", ":").replace("\\\\", "\\").replace("\\ ", " ")
