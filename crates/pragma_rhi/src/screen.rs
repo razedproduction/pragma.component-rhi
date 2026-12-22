@@ -209,32 +209,83 @@ pub(crate) fn without_draw_parameters(words: &[u32]) -> Option<Vec<u32>> {
     }
 }
 
-/// What the native provider's subset refuses by a glance at the words. The leaf's own checks
-/// decide; these name the rule before naga fails with a message about something else.
+/// What the native provider's subset refuses by a glance at the words of a module that passed
+/// [`structure`]. The leaf's own checks decide; these name the rule before naga fails with a
+/// message about something else, or reads the construct as another one.
 #[cfg(feature = "native")]
 pub(crate) fn native_subset(words: &[u32]) -> Result<(), RhiError> {
+    let bound = words.get(3).copied().unwrap_or(0).min(MAX_BOUND);
+    let size = usize::try_from(bound).unwrap_or(0);
+    let at = |id: u32| usize::try_from(id).ok();
+    // The images and samplers among the types, and the constants that are the subgroup scope.
+    let mut handles = vec![false; size];
+    let mut subgroup = vec![false; size];
+    let is = |set: &[bool], id: u32| at(id).and_then(|i| set.get(i)).copied() == Some(true);
     for (opcode, operands) in instructions(words) {
-        match (opcode, operands) {
-            // Matrix, Shader, Sampled1D, SampledCubeArray, ImageQuery, DerivativeControl,
-            // DrawParameters.
-            (17, &[0 | 1 | 43 | 45 | 50 | 51 | 4427]) => {}
-            (17, &[capability, ..]) => {
-                return Err(rejected(
-                    "capability",
-                    format!("SPIR-V capability {capability}"),
-                ));
+        let refusal = match (opcode, operands) {
+            (17, &[value, ..]) => {
+                capability(value).map(|rule| (rule, format!("SPIR-V capability {value}")))
             }
-            (48..=52, _) => {
-                return Err(rejected(
-                    "specialization-constant",
-                    "specialization constants",
-                ));
+            (25..=27, &[id, ..]) => {
+                if let Some(slot) = at(id).and_then(|i| handles.get_mut(i)) {
+                    *slot = true;
+                }
+                None
             }
-            (59, &[_, _, 9, ..]) => return Err(rejected("push-constants", "push constants")),
-            _ => {}
+            (28 | 29, &[_, element, ..]) if is(&handles, element) => {
+                Some(("descriptor-array", "an array of descriptors".to_owned()))
+            }
+            (43, &[_, id, 3]) => {
+                if let Some(slot) = at(id).and_then(|i| subgroup.get_mut(i)) {
+                    *slot = true;
+                }
+                None
+            }
+            (48..=52, _) => Some((
+                "specialization-constant",
+                "specialization constants".to_owned(),
+            )),
+            (59, &[_, _, 9, ..]) => Some(("push-constants", "push constants".to_owned())),
+            (60, _) => Some(("image-atomic", "an atomic operation on a texel".to_owned())),
+            // The scopes of a control and of a memory barrier. naga would widen the first to
+            // the workgroup, which must not run in control flow that is not uniform there.
+            (224, &[execution, memory, ..])
+                if is(&subgroup, execution) || is(&subgroup, memory) =>
+            {
+                Some(("subgroup", "a subgroup barrier".to_owned()))
+            }
+            (225, &[memory, ..]) if is(&subgroup, memory) => {
+                Some(("subgroup", "a subgroup barrier".to_owned()))
+            }
+            // naga would run on into the code after it.
+            (255, _) => Some(("unreachable", "OpUnreachable".to_owned())),
+            _ => None,
+        };
+        if let Some((rule, message)) = refusal {
+            return Err(rejected(rule, message));
         }
     }
     Ok(())
+}
+
+/// The rule that refuses a capability, if it is outside the subset.
+#[cfg(feature = "native")]
+const fn capability(value: u32) -> Option<&'static str> {
+    Some(match value {
+        // Matrix, Shader, ImageQuery, DerivativeControl, DrawParameters.
+        0 | 1 | 50 | 51 | 4427 => return None,
+        5 => "linkage",
+        // Float16, Float64, Int64, Int64Atomics, Int16, Int8, and 16 and 8 bit storage.
+        9..=12 | 22 | 39 | 4433..=4436 | 4448..=4450 => "scalar-width",
+        // The GroupNonUniform family, SubgroupDispatch, SubgroupBallot, SubgroupVote.
+        58 | 61..=68 | 4423 | 4431 | 5297 => "subgroup",
+        // The dynamic, runtime-sized and non-uniform indexing of descriptors.
+        28..=31 | 5301..=5312 => "descriptor-array",
+        55 | 56 => "formatless-storage-image",
+        // Addresses, the variable and the physical pointers.
+        4 | 4441 | 4442 | 5347 => "pointer",
+        _ => "capability",
+    })
 }
 
 /// Runs a translator call and turns its panic into an error. The panic hook still runs first,
@@ -366,7 +417,36 @@ mod tests {
             _ => "accepted",
         };
         assert_eq!(rule(&[&[17, 1], &[17, 4427]]), "accepted");
-        assert_eq!(rule(&[&[17, 5]]), "capability");
+        // Geometry, Sampled1D, SampledCubeArray, SampleRateShading and one nobody assigned.
+        for value in [2, 43, 45, 35, u32::MAX] {
+            assert_eq!(rule(&[&[17, value]]), "capability", "{value}");
+        }
+        for (rules, values) in [
+            ("linkage", &[5][..]),
+            ("scalar-width", &[9, 10, 11, 12, 22, 39, 4433, 4448]),
+            ("subgroup", &[61, 63, 68, 4423, 4431]),
+            ("descriptor-array", &[28, 31, 5301, 5302, 5307]),
+            ("formatless-storage-image", &[55, 56]),
+            ("pointer", &[4, 4441, 4442, 5347]),
+        ] {
+            for value in values {
+                assert_eq!(rule(&[&[17, *value]]), rules, "{value}");
+            }
+        }
+        // An array of images, samplers or sampled images, and one of numbers.
+        for handle in 25..=27 {
+            assert_eq!(rule(&[&[handle, 1], &[28, 2, 1, 3]]), "descriptor-array");
+            assert_eq!(rule(&[&[handle, 1], &[29, 2, 1]]), "descriptor-array");
+        }
+        assert_eq!(rule(&[&[21, 1, 32, 0], &[28, 2, 1, 3]]), "accepted");
+        let (subgroup, workgroup): (&[u32], &[u32]) = (&[43, 1, 2, 3], &[43, 1, 4, 2]);
+        assert_eq!(rule(&[subgroup, workgroup, &[224, 2, 4, 4]]), "subgroup");
+        assert_eq!(rule(&[subgroup, workgroup, &[224, 4, 2, 4]]), "subgroup");
+        assert_eq!(rule(&[subgroup, workgroup, &[225, 2, 4]]), "subgroup");
+        assert_eq!(rule(&[subgroup, workgroup, &[224, 4, 4, 4]]), "accepted");
+        assert_eq!(rule(&[&[60, 1, 2, 3, 4, 5]]), "image-atomic");
+        assert_eq!(rule(&[&[255]]), "unreachable");
+        assert_eq!(rule(&[&[48, 1, 2]]), "specialization-constant");
         assert_eq!(rule(&[&[50, 1, 2, 3]]), "specialization-constant");
         assert_eq!(rule(&[&[52, 1, 2, 128, 3]]), "specialization-constant");
         assert_eq!(rule(&[&[59, 1, 2, 9]]), "push-constants");

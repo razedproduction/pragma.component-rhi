@@ -509,9 +509,14 @@ fn translate(source: ShaderSource<'_>) -> Result<Read, RhiError> {
             let words = stripped.as_deref().unwrap_or(words);
             let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
                 .parse()
-                .map_err(|err| RhiError::Shader {
-                    message: error_chain(&err),
-                    location: None,
+                .map_err(|err| match err {
+                    naga::front::spv::Error::FunctionCallCycle(_) => {
+                        screen::rejected("recursion", error_chain(&err))
+                    }
+                    err => RhiError::Shader {
+                        message: error_chain(&err),
+                        location: None,
+                    },
                 })?;
             (module, None)
         }
@@ -881,6 +886,37 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
         assert!(
             matches!(err, RhiError::Shader { .. }),
             "expected a shader error, got {err:?}"
+        );
+    }
+
+    /// `fn main() { main(); }`, which no compiler here writes.
+    #[test]
+    fn recursion_has_its_rule() {
+        let words = [
+            &[0x0723_0203, 0x0001_0500, 0, 6, 0][..],
+            &[(2 << 16) | 17, 1],
+            &[(3 << 16) | 14, 0, 1],
+            &[(5 << 16) | 15, 5, 3, u32::from_le_bytes(*b"main"), 0],
+            &[(6 << 16) | 16, 3, 17, 1, 1, 1],
+            &[(2 << 16) | 19, 1],
+            &[(3 << 16) | 33, 2, 1],
+            &[(5 << 16) | 54, 1, 3, 0, 2],
+            &[(2 << 16) | 248, 4],
+            &[(4 << 16) | 57, 1, 5, 3],
+            &[(1 << 16) | 253],
+            &[(1 << 16) | 56],
+        ]
+        .concat();
+        let error = parse(ShaderSource::SpirV(&words), false).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RhiError::ShaderRejected {
+                    rule: "recursion",
+                    ..
+                }
+            ),
+            "{error:?}"
         );
     }
 
