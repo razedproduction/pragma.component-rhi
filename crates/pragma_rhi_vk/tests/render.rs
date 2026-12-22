@@ -427,3 +427,288 @@ fn an_attachment_cannot_be_sampled_in_its_own_pass() -> T {
     assert!(s.rejected());
     Ok(())
 }
+
+/// The particle kernel over `buffer`: with no gravity one step is `x += z`, `y += w`, so a
+/// buffer's first contents differ from what the draw must see.
+fn step(s: &mut Scene, buffer: u64, particles: u32) -> T {
+    let params =
+        s.d.allocate_buffer(256, BufferUse::new(false, true, false))?;
+    s.d.write(params, 0, &particles.to_le_bytes())?;
+    let compute = Stages::new(true, false, false);
+    let set = s.d.create_set_layout(&[
+        LayoutBinding::new(0, BufferKind::Storage, false, compute),
+        LayoutBinding::new(1, BufferKind::Uniform, false, compute),
+    ])?;
+    let layout = s.d.create_pipeline_layout(&[set])?;
+    let kernel = s.d.create_compute_pipeline(layout, module("particle")?)?;
+    let group = s.d.create_bind_group(
+        set,
+        &[
+            GroupEntry::new(0, buffer, 0, u64::from(particles).saturating_mul(16)),
+            GroupEntry::new(1, params, 0, 16),
+        ],
+    )?;
+    s.d.record(Command::Pipeline(kernel))?;
+    s.d.record_group(0, group, &[])?;
+    s.d.record(Command::Dispatch([1, 1, 1]))
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn compute_writes_reach_vertex_index_and_indirect_reads() -> T {
+    let mut s = Scene::new()?;
+    // A 16-byte vertex: position in the particle's x and y, color in its z.
+    let attributes = [
+        VertexAttributeSpec::new(0, VertexFormat::Float32x2, 0),
+        VertexAttributeSpec::new(1, VertexFormat::Unorm8x4, 8),
+    ];
+    let buffers = [VertexBufferSpec::new(16, false, &attributes)];
+    let set = s.d.create_set_layout(&[LayoutBinding::new(
+        0,
+        BufferKind::Uniform,
+        false,
+        Stages::new(false, true, false),
+    )])?;
+    let layout = s.d.create_pipeline_layout(&[set])?;
+    let targets = targets();
+    let mut spec = RenderPipelineSpec::new(layout, module("colorUniformVS")?);
+    spec.fragment = Some(module("colorPS")?);
+    spec.buffers = &buffers;
+    spec.targets = &targets;
+    s.pipeline = s.d.create_render_pipeline(&spec)?;
+
+    // The upper half of the target; every y is positive or +0, which the kernel keeps.
+    let upper: [[f32; 2]; 3] = [[-1.0, 0.0], [3.0, 0.0], [-1.0, 4.0]];
+    let red = u32::from_le_bytes(RED);
+    // Before the step every x is off by the color word the step adds to it.
+    let vertex = |[x, y]: [f32; 2]| [x.to_bits().wrapping_sub(red), y.to_bits(), red, 0];
+    let mut usage = BufferUse::new(true, false, false);
+    usage.vertex = true;
+    let computed = s.d.allocate_buffer(48, usage)?;
+    s.d.write(computed, 0, &words(&upper.map(vertex).concat()))?;
+    step(&mut s, computed, 3)?;
+    let pass = s.pass(true);
+    s.start(&pass, computed, 48)?;
+    s.d.record(draw(3))?;
+    s.d.record(Command::EndPass)?;
+    let expected = s.finish()?;
+    assert_eq!(pixel(&expected, 8, 2), RED);
+    assert_eq!(pixel(&expected, 8, 13), BLUE);
+
+    // Six plain vertices: three at one point, then the upper triangle.
+    let mut usage = BufferUse::default();
+    usage.vertex = true;
+    let plain = s.d.allocate_buffer(96, usage)?;
+    let done = |[x, y]: [f32; 2]| [x.to_bits(), y.to_bits(), red, 0];
+    let six = [[0.0; 2], [0.0; 2], [0.0; 2], upper[0], upper[1], upper[2]];
+    s.d.write(plain, 0, &words(&six.map(done).concat()))?;
+
+    // Indices 3, 4, 5 appear only after the step (x = -2 + 5).
+    let mut usage = BufferUse::new(true, false, false);
+    usage.index = true;
+    let index = s.d.allocate_buffer(16, usage)?;
+    s.d.write(index, 0, &words(&[3u32.wrapping_sub(5), 4, 5, 0]))?;
+    step(&mut s, index, 1)?;
+    let pass = s.pass(true);
+    s.start(&pass, plain, 96)?;
+    s.d.record(Command::IndexBuffer {
+        buffer: index,
+        offset: 0,
+        size: 12,
+        wide: true,
+    })?;
+    s.d.record(Command::DrawIndexed {
+        indices: 3,
+        instances: 1,
+        first_index: 0,
+        base_vertex: 0,
+        first_instance: 0,
+    })?;
+    s.d.record(Command::EndPass)?;
+    assert_eq!(s.finish()?, expected);
+
+    // [0, 1, 3, 0] draws nothing; stepped it reads "3 vertices from the fourth".
+    let args = s.d.allocate_buffer(16, BufferUse::new(true, false, true))?;
+    s.d.write(args, 0, &words(&[0, 1, 3, 0]))?;
+    step(&mut s, args, 1)?;
+    let pass = s.pass(true);
+    s.start(&pass, plain, 96)?;
+    s.d.record(Command::DrawIndirect(args, 0))?;
+    s.d.record(Command::EndPass)?;
+    assert_eq!(s.finish()?, expected);
+    Ok(())
+}
+
+/// Renders mip 0, then each next mip from the one above, in one stream.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_mip_chain_is_rendered_from_the_level_above() -> T {
+    let mut s = Scene::new()?;
+    let texture = s.d.create_texture(&TextureSpec::new(
+        ImageKind::D2,
+        TexelFormat::Rgba8Unorm,
+        [SIDE, SIDE, 1],
+        3,
+        1,
+        ImageUse::new(true, false, true, false, true),
+    ))?;
+    let mut mips = [0u64; 3];
+    for (level, view) in (0u32..).zip(&mut mips) {
+        *view = s.d.create_texture_view(
+            texture,
+            &ViewSpec::new(ViewKind::D2, ViewAspect::All, [level, 1], [0, 1]),
+        )?;
+    }
+    let fragment = Stages::new(false, false, true);
+    let sampled = BindingKind::Texture {
+        view: ViewKind::D2,
+        sample: SampleKind::Float,
+    };
+    let filtering = BindingKind::Sampler {
+        comparison: false,
+        filtering: true,
+    };
+    let set = s.d.create_set_layout(&[
+        LayoutBinding::resource(0, sampled, fragment),
+        LayoutBinding::resource(1, filtering, fragment),
+        LayoutBinding::resource(2, filtering, fragment),
+    ])?;
+    let layout = s.d.create_pipeline_layout(&[set])?;
+    let nearest = s.d.create_sampler(&SamplerSpec::new(
+        [Address::ClampToEdge; 3],
+        [false; 3],
+        [0.0, 32.0],
+        None,
+        1,
+    ))?;
+    let attributes = [
+        VertexAttributeSpec::new(0, VertexFormat::Float32x2, 0),
+        VertexAttributeSpec::new(1, VertexFormat::Float32x2, 8),
+    ];
+    let buffers = [VertexBufferSpec::new(16, false, &attributes)];
+    let targets = targets();
+    let mut spec = RenderPipelineSpec::new(layout, module("quadVS")?);
+    spec.fragment = Some(module("quadPS")?);
+    spec.buffers = &buffers;
+    spec.targets = &targets;
+    let downsample = s.d.create_render_pipeline(&spec)?;
+    // One triangle over the target, undoing instance 0's offset of (-0.25, -0.125).
+    let corners: [[f32; 4]; 3] = [
+        [-0.75, -0.875, 0.0, 1.0],
+        [3.25, -0.875, 2.0, 1.0],
+        [-0.75, 3.125, 0.0, -1.0],
+    ];
+    let mut usage = BufferUse::default();
+    usage.vertex = true;
+    let quad = s.d.allocate_buffer(48, usage)?;
+    s.d.write(
+        quad,
+        0,
+        &corners
+            .concat()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    let upper = s.vertices(&UPPER)?;
+
+    let pass_to = |view: u64| {
+        let mut color = ColorAttachmentSpec::new(view);
+        color.clear = Some([0.0, 0.0, 1.0, 1.0]);
+        let mut pass = PassSpec::default();
+        pass.colors[0] = Some(color);
+        pass
+    };
+    s.start(&pass_to(mips[0]), upper, 72)?;
+    s.d.record(draw(6))?;
+    s.d.record(Command::EndPass)?;
+    for pair in mips.windows(2) {
+        let &[source, target] = pair else {
+            return Err(Error::Invalid);
+        };
+        let group = s.d.create_bind_group(
+            set,
+            &[
+                GroupEntry::view(0, source),
+                GroupEntry::sampler(1, nearest),
+                GroupEntry::sampler(2, nearest),
+            ],
+        )?;
+        s.d.record_pass(&pass_to(target))?;
+        s.d.record(Command::RenderPipeline(downsample))?;
+        s.d.record_group(0, group, &[])?;
+        s.d.record(Command::VertexBuffer {
+            slot: 0,
+            buffer: quad,
+            offset: 0,
+            size: 48,
+        })?;
+        s.d.record(draw(3))?;
+        s.d.record(Command::EndPass)?;
+    }
+    s.d.record(Command::FromTexture {
+        src: TexturePoint::new(texture, 2, [0; 3]),
+        dst: s.out,
+        layout: BufferLayout::new(0, 16, 4),
+        size: [4, 4, 1],
+    })?;
+    s.d.submit_recorded(1)?;
+    s.d.poll(Some(1))?;
+    let pixels = s.d.read(s.out, 0, 64)?;
+    let rows: Vec<_> = pixels.chunks_exact(16).collect();
+    assert_eq!(rows.len(), 4);
+    for (y, row) in rows.iter().enumerate() {
+        let color = if y < 2 { RED } else { BLUE };
+        assert!(row.chunks_exact(4).all(|p| p == color), "row {y}: {row:?}");
+    }
+    Ok(())
+}
+
+/// Everything a submitted pass uses may be released before it completes.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn releasing_what_a_pending_pass_uses_is_safe() -> T {
+    let mut s = Scene::new()?;
+    let full = s.vertices(&FULL)?;
+    for round in 1..=3u64 {
+        let target = s.d.create_texture(&TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [SIDE, SIDE, 1],
+            1,
+            1,
+            ImageUse::new(true, false, false, false, true),
+        ))?;
+        let view = s.d.create_texture_view(
+            target,
+            &ViewSpec::new(ViewKind::D2, ViewAspect::All, [0, 1], [0, 1]),
+        )?;
+        let mut pass = s.pass(true);
+        pass.colors[0] = pass.colors[0].map(|mut c| {
+            c.view = view;
+            c
+        });
+        s.start(&pass, full, 36)?;
+        s.d.record(draw(3))?;
+        s.d.record(Command::EndPass)?;
+        s.d.submit_recorded(round)?;
+        s.d.release_texture_view(view);
+        s.d.release_texture(target);
+    }
+    s.d.release(full);
+    s.d.poll(Some(3))?;
+    s.index = 3;
+    let pass = s.pass(true);
+    s.d.record_pass(&pass)?;
+    s.d.record(Command::EndPass)?;
+    assert_eq!(pixel(&s.finish()?, 8, 8), BLUE);
+    // Dropping the device with a pass in flight drains it first.
+    s.d.record_pass(&pass)?;
+    s.d.record(Command::EndPass)?;
+    s.d.submit_recorded(s.index.saturating_add(1))?;
+    Ok(())
+}

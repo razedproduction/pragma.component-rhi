@@ -2354,3 +2354,96 @@ fn flipped([x, y, width, height, near, far]: [f32; 6]) -> vk::Viewport {
         max_depth: far,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Loader;
+    use crate::transfer::{FAILURE, Fault, texture::*};
+
+    fn device() -> Result<Device, Error> {
+        Loader::load()?
+            .try_adapters()?
+            .into_iter()
+            .next()
+            .ok_or(Error::Unavailable)?
+            .open()
+    }
+
+    fn target(d: &mut Device) -> Result<u64, Error> {
+        d.create_texture(&TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [4, 4, 1],
+            1,
+            1,
+            ImageUse::new(true, false, false, false, true),
+        ))
+    }
+
+    fn view(d: &mut Device, texture: u64) -> Result<u64, Error> {
+        d.create_texture_view(
+            texture,
+            &ViewSpec::new(ViewKind::D2, ViewAspect::All, [0, 1], [0, 1]),
+        )
+    }
+
+    fn clear(d: &mut Device, view: u64) -> Result<(), Error> {
+        let mut color = ColorAttachmentSpec::new(view);
+        color.clear = Some([1.0; 4]);
+        let mut pass = PassSpec::default();
+        pass.colors[0] = Some(color);
+        d.record_pass(&pass)?;
+        d.record(Command::EndPass)
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn a_failed_submission_leaves_layouts_and_caches_unchanged() -> Result<(), Error> {
+        let mut d = device()?;
+        let texture = target(&mut d)?;
+        let view = view(&mut d, texture)?;
+        let state = |d: &Device| {
+            (
+                d.dispatch.textures.layouts(texture),
+                d.dispatch.render.passes.len(),
+                d.dispatch.render.frames.len(),
+            )
+        };
+        let before = state(&d);
+        clear(&mut d, view)?;
+        FAILURE.set(Some(Fault::Submit));
+        assert!(matches!(d.submit_recorded(1), Err(Error::Memory(0))));
+        assert!(state(&d) == before);
+        clear(&mut d, view)?;
+        d.submit_recorded(1)?;
+        assert!(state(&d) != before);
+        d.poll(Some(1))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn the_framebuffer_cache_is_bounded() -> Result<(), Error> {
+        let mut d = device()?;
+        let texture = target(&mut d)?;
+        let mut views = Vec::new();
+        for _ in 0..=MAX_CACHED {
+            views.push(view(&mut d, texture)?);
+        }
+        // One submission cannot need more than the cache holds.
+        for view in &views {
+            clear(&mut d, *view)?;
+        }
+        assert!(matches!(d.submit_recorded(1), Err(Error::Interface(_))));
+        assert_eq!(d.dispatch.render.frames.len(), 0);
+        // One at a time the oldest makes room, waiting for it if it is in flight.
+        for (index, view) in (1..).zip(&views) {
+            clear(&mut d, *view)?;
+            d.submit_recorded(index)?;
+        }
+        assert_eq!(d.dispatch.render.frames.len(), MAX_CACHED);
+        d.poll(Some(views.len() as u64))?;
+        Ok(())
+    }
+}

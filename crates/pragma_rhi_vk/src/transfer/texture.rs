@@ -645,6 +645,12 @@ impl State {
         })
     }
 
+    /// The tracked layouts of a texture.
+    #[cfg(test)]
+    pub(super) fn layouts(&self, id: u64) -> Option<Vec<vk::ImageLayout>> {
+        self.images.get(&id).map(|i| i.layouts.clone())
+    }
+
     /// The stream discards a subresource: it reads as never written again.
     pub(super) fn forget(&mut self, id: u64, mip: u32, layer: u32) -> Result<(), Error> {
         let image = self.touch(id)?;
