@@ -22,6 +22,12 @@ pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
 };
+pub use transfer::render::{
+    AspectOps, BlendComponentSpec, BlendFactor, BlendOp, ColorAttachmentSpec, ColorTargetSpec,
+    DepthAttachmentSpec, DepthStateSpec, MAX_COLOR, MAX_INDIRECT_DRAWS, PassSpec,
+    RenderPipelineSpec, StencilFaceSpec, StencilOp, Topology, VertexAttributeSpec,
+    VertexBufferSpec, VertexFormat,
+};
 pub use transfer::texture::{
     Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
     SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,

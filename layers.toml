@@ -22,7 +22,8 @@ pragma_rhi = 1   # devices, resources, pipelines, command recording on the pragm
 "crates/pragma_rhi_vk/src/transfer/cache.rs" = { count = 3, decisions = [50] }
 "crates/pragma_rhi_vk/src/transfer/graphics.rs" = { count = 8, decisions = [45] }
 "crates/pragma_rhi_vk/src/transfer/scan.rs" = { count = 5, decisions = [43] }
-"crates/pragma_rhi_vk/src/transfer/dispatch.rs" = { count = 7, decisions = [53, 55] }
+"crates/pragma_rhi_vk/src/transfer/dispatch.rs" = { count = 9, decisions = [53, 55, 60] }
+"crates/pragma_rhi_vk/src/transfer/render.rs" = { count = 22, decisions = [60] }
 "crates/pragma_rhi_vk/src/transfer/texture.rs" = { count = 15, decisions = [57, 58] }
 "crates/pragma_rhi_vk/src/transfer/compute.rs" = { count = 5, decisions = [40] }
 "crates/pragma_rhi_vk/src/lib.rs" = { count = 2, decisions = [35] }
