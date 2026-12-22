@@ -1467,11 +1467,34 @@ GPU evidence.
   panic in naga. Earlier runs found the defects above. CI runs 100,000 with seed 1.
 - Fuzz target `shaders`: 72,877 runs in 241 s on the final code, no crash.
 
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `658f68c`; the measurements add `tests/admission_cost.rs`.
+
+- Both crates, all features, hardware tests included: 482 passed, 0 failed, none ignored. The
+  mutation sample was left out; CI and the container run it.
+- 15 native test binaries under synchronization validation: every test passes and
+  `check_validation.py` is clean, `native_compressed` included.
+- `forward`, `outline` and `mask` drawn natively and on wgpu: 0 channels differ.
+- `particle` with every guard against the registry's binary, GPU time of 64 dispatches, median of
+  21 interleaved samples, equal results:
+
+| Particles | Registry, ms | Guarded, ms | Ratio |
+|---|---|---|---|
+| 1,024 | 0.501 | 0.511 | 1.020 |
+| 16,384 | 3.066 | 3.054 | 0.996 |
+| 262,144 | 48.697 | 48.674 | 1.000 |
+
+  One kernel on one GPU: the guards cost nothing measurable there. It has few buffer accesses per
+  operation, so this does not bound the cost for every shader.
+- `create_shader_module`, release build, median of 21: `particle` 0.24 ms, `reduce` 0.32 ms,
+  `scanblock` 0.33 ms, `mask` 0.43 ms, `outline` 0.74 ms, `memory` 0.79 ms, `forward` 1.08 ms.
+- The machine had memory errors before; its repair is not confirmed by a long memory test.
+
 #### Gaps
 
-- Not run here, left to the owner's PC: GTX 650, guarded shaders against the registry's
-  `particle` cost, admission time per module, the Null bench gate. Windows was not built.
-- Hosted CI has not run on this branch. The mutation step adds a release build of the facade's
+- The Null bench gate was not run here; the pull request's CI runs it.
+- Hosted CI had not run on this branch when this was written. The mutation step adds a release build of the facade's
   tests; this took five minutes here on four cores, and the job's limit is 30 minutes.
 - The shift mask is proven by the words written only: lavapipe masks counts itself, so removing
   the guard fails no driver test. Removing the NaN, division, index, buffer or image guard does.
