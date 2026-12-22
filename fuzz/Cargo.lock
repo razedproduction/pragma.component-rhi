@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "pragma_rhi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bitflags",
  "naga",
@@ -751,7 +751,19 @@ name = "pragma_rhi_fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "naga",
  "pragma_rhi",
+ "pragma_rhi_vk",
+]
+
+[[package]]
+name = "pragma_rhi_vk"
+version = "1.2.0"
+dependencies = [
+ "ash",
+ "naga",
+ "raw-window-handle",
+ "thiserror",
 ]
 
 [[package]]

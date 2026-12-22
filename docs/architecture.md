@@ -296,8 +296,9 @@ the opaque proof. Vulkan always reads the immutable reviewed words, so a
 later disk change cannot substitute another program. Changes to the trusted
 pair require another disassembly and bounds review. The CI validator is an
 independent Vulkan 1.2 structural check. Keep WGSL and naga on the reference
-path. No general Slang, user SPIR-V, matrix, array-of-descriptors, image
-access from shaders or graphics entry point is admitted.
+path. This closed profile admits no general Slang, user SPIR-V, matrix, array of
+descriptors, image access from shaders or graphics entry point; application
+shaders take the path of "Shader admission" below.
 
 The SPIR-V 1.5 module declares Shader, Logical GLSL450 and GLCompute main
 with local size (8,1,1). Its sole built-in is GlobalInvocationId. Both
@@ -414,7 +415,8 @@ reviewed Slang 2026.24.2 binaries, each with reflection and a host interface (wo
 size and, per binding, set, binding, access and minimum range). `TrustedModule::find`
 compares whole words, so a changed word, a truncation or an extension is not a module, and
 Vulkan always reads the embedded words. The table generalises the single-binary token of
-#39 and #44; there is still no general Slang, user SPIR-V or WGSL on native (V5b).
+#39 and #44; other SPIR-V goes
+through shader admission (#64), and WGSL stays refused on native.
 
 Review of the four added kernels (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`;
 reproduced byte for byte by `tools/package_slang.py`):
@@ -448,6 +450,93 @@ pool each and retire after their last submission. Known tradeoffs: no per-range 
 indirect counts are copied into private scratch and clamped on the device before the
 indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
 synchronously on native.
+
+## Shader admission
+
+**Decision #64.** On the native provider a registry binary keeps its words. Any other SPIR-V
+module is read, checked and written anew, and Vulkan gets only what `pragma_rhi_vk` wrote:
+
+1. `pragma_rhi/src/screen.rs` bounds the size and the structure of the words on every provider,
+   and on native names what is outside the subset.
+2. naga parses and validates.
+3. `pragma_rhi_vk/src/admit` trusts none of that. It checks the subset on naga's module
+   (`rewrite::subset`), validates, inserts guards (`rewrite::rewrite`), validates again, reflects
+   the host interface (`interface`), writes one SPIR-V 1.4 module per entry point and checks the
+   words (`finish`).
+
+**Subset.** Vertex, fragment and compute stages; 32-bit integers and floats, bool, vectors,
+matrices; structured control flow; uniform and storage buffers, workgroup, private and local
+memory; 32-bit atomics on buffers and workgroup memory; sampled 2D, 2D array, 3D and cube
+textures, depth textures, filtering and comparison samplers; write-only or read-write storage
+textures in `rgba8unorm`, `rgba16float`, `r32float`, `rgba32float` or `r32uint`; capabilities
+Matrix, Shader, ImageQuery, DerivativeControl and DrawParameters.
+
+**What becomes defined.** An index out of range is clamped to the last element; a texel outside
+an image reads zero and is not written; a shift count is taken modulo 32; `x / 0` is `x` and
+`x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
+or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
+
+**Limits on every provider.**
+
+| Rule | Limit |
+|---|---|
+| `module-size` | 262,144 words (1 MiB) |
+| `header`, `instruction-length` | a little-endian SPIR-V header; instructions that fill the module |
+| `id-bound` | 65,536 |
+| `control-flow-nesting` | 128 |
+| `type-nesting` | 32 |
+| `functions` | 4,096 |
+| `entry-points` | 64 |
+| `array-size` | 2^24 elements |
+| `recursion` | no function calls itself, directly or not |
+| `translator-panic` | naga panicked on the module |
+
+**Rules of the native provider.**
+
+| Rule | Refuses |
+|---|---|
+| `linkage`, `push-constants`, `specialization-constant`, `unreachable`, `image-atomic` | the construct of that name in the source; the last is an atomic on a texel |
+| `scalar-width` | any width but 32 bits |
+| `subgroup` | subgroup operations and barriers |
+| `descriptor-array`, `formatless-storage-image`, `multisampled-texture`, `texture-dimension`, `storage-texture-format`, `binding` | resources outside the subset; `texture-dimension` covers 1D textures and arrays of cubes |
+| `pointer`, `pointer-argument` | variable and physical pointers; a pointer into a variable passed to a function |
+| `capability`, `extension`, `instruction`, `builtin`, `address-space`, `type`, `stage`, `stage-io` | anything not listed in the subset |
+| `loop-exit` | a loop left from inside a `switch` (below) |
+| `loop-scope`, `loop-end` | the end of a loop's body reads a value that a `continue` skipped, or discards |
+| `type-layout`, `constant-expression` | array elements or members that overlap; a constant computed or made of a named constant vector |
+| `workgroup-layout` | one structure or nested array used in a buffer and in workgroup memory |
+| `graphics-storage`, `graphics-workgroup` | writable buffers, storage textures or workgroup memory in a vertex or fragment stage |
+| `texel-offset` | a constant offset outside -8..=7 |
+| `varying-location` | a value between stages at a location beyond what every device has |
+| `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all |
+| `expanded-size` | over 2^18 operations in a function with everything it calls |
+| `no-entry-point`, `entry-point-name`, `validation`, `translation` | a module without a usable entry point, or one naga refuses |
+
+The wgpu provider has one rule of its own, `draw-parameters`, for `SV_InstanceID` and
+`SV_VertexID`.
+
+**`loop-exit`.** Slang compiles a loop that contains `continue` into a `switch` of one case
+around the body, and leaves the loop from inside it. naga's front end reads the branch as the end
+of the `switch`: the loop never ends. This was seen on both providers on lavapipe. Native refuses
+it. On wgpu the shader still runs forever, as before. Writing the rest of the body in an `if`
+avoids it.
+
+**Fall-through.** naga's writer sends a case that falls through to the wrong case when an empty
+case comes before it. The rewrite repairs that on native; on wgpu it remains.
+
+**What naga cannot read, on any provider.** Comparing and reading the same depth texture in
+one entry point (`Invalid access into expression`); `Texture2DArray.Load` with a constant
+coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); a
+matrix whose stride does not fit its columns, which is what Slang's default layout gives a
+`float2x3` in a buffer (declare it `row_major`, or use rows).
+
+**Panics.** Both crates call naga under `catch_unwind`. Nothing half-built survives. The panic
+hook runs first, so the default hook prints to stderr. `panic = "abort"` still ends the process.
+
+**Tests.** One case per rule (`every_rule_has_a_case`), the results of undefined operations on a
+driver (`tests/admission.rs`), renderer shaders drawn natively and on wgpu, a fuzz target, and
+`backend/mutants.rs`, which checks with `spirv-val` every module written for an admitted mutant.
+A hash of one module pins naga's output.
 
 ## V5b native textures and layout tracking
 
@@ -675,8 +764,9 @@ Shaders are parsed and validated by naga inside `pragma_rhi`, before any backend
 The reflection of each entry point — the resources it uses, its `@location` inputs and outputs,
 its workgroup size — is kept with the module. A build with the `native` feature takes the
 reflection of a registry binary from the registry instead, on every backend (#59): naga cannot
-read every Slang binary (`quadVS`) and reads another interface for some (`gradient`), and the
-wgpu provider refuses those at `create_shader_module`. A build without `native` has no registry,
+read every Slang binary and reads another interface for some (`gradient`), and the wgpu provider
+refuses those at `create_shader_module`, as it does a stage that needs `DrawParameters`
+(`quadVS`). A build without `native` has no registry,
 so there Null and wgpu read every module with naga and refuse what it cannot. Pipeline creation validates in two parts: the
 descriptor's own rules against the device's limits, and the **shader interface** against the
 pipeline layout, vertex buffers and color targets (`RhiError::ShaderInterface`). Only then does
@@ -760,7 +850,8 @@ lost device finishes with `DeviceLost` (DECISIONS #22, `tests/device_loss.rs`).
   descriptor validation, buffer transfers, each against a naive model; run by proptest
   (`tests/oracle.rs`) and by cargo-fuzz (`fuzz/`) with the same byte decoders.
 - **Golden images** (DECISIONS #20): `rhi_golden` hashes seven scenes per software adapter
-  (WARP, lavapipe) against `examples/rhi_golden/golden.txt`.
+  (WARP, lavapipe) against `examples/rhi_golden/golden.txt`. A scene may have several accepted
+  hashes where the runners' CPUs give different images (DECISIONS #65).
 - **Benchmarks** (DECISIONS #23) on the null backend, 1000 operations each, medians on the
   development machine (8 logical cores, Windows, release with thin LTO):
 

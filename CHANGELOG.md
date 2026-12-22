@@ -4,6 +4,34 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Fixed (V5 shader admission)
+
+- `create_shader_module` no longer panics on malformed SPIR-V on the null and wgpu providers:
+  the module's size and structure are checked before naga reads it, and a panic inside naga is
+  returned as an error. New `RhiError::ShaderRejected { rule, message }` names the rule
+  (DECISIONS #64).
+
+### Changed (golden images)
+
+- A line of `rhi_golden`'s `golden.txt` may list several accepted hashes. `srgb` on lavapipe has
+  two, one for each image the hosted runners produce (DECISIONS #65).
+
+### Added (V5 shader admission)
+
+- The native provider creates pipelines from application SPIR-V: the module is screened,
+  validated by naga, guarded and written anew, and Vulkan never receives the caller's words.
+  Leaf: `AdmittedModule`, `StageModule`, `Rejection`. Subset, rules and limits:
+  `docs/architecture.md`, "Shader admission" (DECISIONS #64).
+- Fuzz target `shaders`, and a seeded mutation sample in CI that checks every module written
+  for an admitted mutant with `spirv-val`.
+
+### Changed (V5 shader admission, breaking toward 2.0)
+
+- Size and structure limits on SPIR-V modules, and the rule `recursion`, on every provider;
+  `SV_InstanceID` and `SV_VertexID` are refused by the rule `draw-parameters` on wgpu
+  (ledger L-29).
+- `RhiError::UntrustedShader` now means WGSL on the native provider only (ledger L-13).
+
 ### Added (V5c)
 
 - Ignored CPU against native compute cost study (`tests/compute_cost.rs`,

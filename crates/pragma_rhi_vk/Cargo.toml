@@ -10,8 +10,14 @@ repository.workspace = true
 
 [dependencies]
 ash.workspace = true
+# Validates application shaders and writes the SPIR-V Vulkan receives (DECISIONS.md #64).
+naga = { workspace = true, features = ["spv-out"] }
 raw-window-handle.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The tests admit SPIR-V and WGSL sources.
+naga = { workspace = true, features = ["spv-in", "wgsl-in"] }
 
 [lints]
 workspace = true

@@ -12,7 +12,8 @@ use super::texture::{
 };
 use super::timestamps;
 use super::{Device, Error, NEXT, next_id};
-use crate::registry::{Access, ModuleStage, Slot, TrustedModule};
+use crate::admit::StageModule;
+use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -568,7 +569,7 @@ struct PipelineLayout {
 struct Pipeline {
     raw: vk::Pipeline,
     layout: u64,
-    module: TrustedModule,
+    module: StageModule,
 }
 
 struct Group {
@@ -591,7 +592,7 @@ pub(super) struct State {
     pipeline_layouts: HashMap<u64, PipelineLayout>,
     layout_keys: HashMap<Vec<u64>, u64>,
     pipelines: HashMap<u64, Pipeline>,
-    pipeline_keys: HashMap<(u64, u8), u64>,
+    pipeline_keys: HashMap<(u64, StageModule), u64>,
     groups: HashMap<u64, Group>,
     /// The scratch of indirect dispatches, created at the first one.
     clamp: Option<Clamp>,
@@ -939,27 +940,35 @@ impl Device {
     pub(super) fn check_interface(
         &self,
         layout: u64,
-        module: TrustedModule,
+        interface: View<'_>,
         visible: impl Fn(Stages) -> bool,
     ) -> Result<(), Error> {
-        let interface = module.interface();
+        // Admitted code clamps every index to its array. A buffer range that is not a whole
+        // number of elements, or shorter than the array declares, is left to robust access.
+        if interface.admitted && !self.adapter.robust {
+            return Err(Error::Unavailable);
+        }
+        if interface.draw_parameters && !self.adapter.draw_parameters {
+            return Err(Error::Unavailable);
+        }
         let pipeline_layout = self
             .dispatch
             .pipeline_layouts
             .get(&layout)
             .ok_or(Error::ForeignOwner)?;
-        let (mut unfilterable, mut filters) = (false, false);
-        for slot in interface.slots {
-            let set = usize::try_from(slot.set)
+        let find = |(set, binding): (u32, u32)| {
+            usize::try_from(set)
                 .ok()
                 .and_then(|i| pipeline_layout.sets.get(i))
                 .and_then(|id| self.dispatch.set_layouts.get(id))
-                .ok_or(Error::Interface("the layout lacks a set of the module"))?;
-            let binding = set
+                .ok_or(Error::Interface("the layout lacks a set of the module"))?
                 .bindings
                 .iter()
-                .find(|b| b.binding == slot.binding)
-                .ok_or(Error::Interface("the layout lacks a binding of the module"))?;
+                .find(|b| b.binding == binding)
+                .ok_or(Error::Interface("the layout lacks a binding of the module"))
+        };
+        for slot in interface.slots {
+            let binding = find((slot.set, slot.binding))?;
             let fits = match slot.access {
                 Access::Uniform => binding.kind == BindingKind::Buffer(BufferKind::Uniform),
                 Access::ReadOnly | Access::ReadWrite => {
@@ -986,50 +995,74 @@ impl Device {
                             format: TexelFormat::Rgba8Unorm,
                         }
                 }
+                Access::Texture { view, sample } => match binding.kind {
+                    BindingKind::Texture {
+                        view: bound,
+                        sample: kind,
+                    } => {
+                        bound == view
+                            && (kind == sample
+                                || (sample == SampleKind::Float
+                                    && kind == SampleKind::UnfilterableFloat))
+                    }
+                    _ => false,
+                },
+                Access::ComparisonSampler => matches!(
+                    binding.kind,
+                    BindingKind::Sampler {
+                        comparison: true,
+                        ..
+                    }
+                ),
+                Access::StorageTexture { view, format } => {
+                    binding.kind == BindingKind::StorageTexture { view, format }
+                }
             };
             if !fits || !visible(binding.stages) {
                 return Err(Error::Interface(
                     "a binding's kind or stage differs from the module's",
                 ));
             }
-            unfilterable |= matches!(
-                binding.kind,
+        }
+        for (texture, sampler) in interface.samplings {
+            let filterable = matches!(
+                find(*texture)?.kind,
                 BindingKind::Texture {
-                    sample: SampleKind::UnfilterableFloat,
+                    sample: SampleKind::Float,
                     ..
                 }
             );
-            filters |= matches!(
-                binding.kind,
+            let filters = matches!(
+                find(*sampler)?.kind,
                 BindingKind::Sampler {
                     filtering: true,
-                    ..
+                    comparison: false,
                 }
             );
-        }
-        // The reviewed modules sample every texture with every sampler they declare.
-        if unfilterable && filters {
-            return Err(Error::Interface(
-                "an unfilterable texture is paired with a filtering sampler",
-            ));
+            if filters && !filterable {
+                return Err(Error::Interface(
+                    "an unfilterable texture is paired with a filtering sampler",
+                ));
+            }
         }
         Ok(())
     }
 
-    /// A compute pipeline of a registry module. The layout must declare, in the compute
-    /// stage, every binding of the module's reviewed interface with the matching kind.
+    /// A compute pipeline of a registry or admitted module. The layout must declare, in the
+    /// compute stage, every binding of the module's interface with the matching kind.
     /// Equal requests share one id.
     #[allow(unsafe_code)]
     pub fn create_compute_pipeline(
         &mut self,
         layout: u64,
-        module: TrustedModule,
+        module: impl Into<StageModule>,
     ) -> Result<u64, Error> {
+        let module = module.into();
         self.run(|d| {
-            let interface = module.interface();
+            let interface = module.view();
             // A graphics stage given to the driver as a compute kernel is undefined
             // behaviour.
-            if interface.stage != ModuleStage::Compute {
+            if interface.stage != ModuleStage::Compute || interface.push_bytes != 0 {
                 return Err(Error::Interface("not a compute module"));
             }
             let limits = d.adapter.props.limits;
@@ -1039,11 +1072,12 @@ impl Device {
                 || x > limits.max_compute_work_group_size[0]
                 || y > limits.max_compute_work_group_size[1]
                 || z > limits.max_compute_work_group_size[2]
+                || interface.shared > limits.max_compute_shared_memory_size
             {
                 return Err(Error::Unavailable);
             }
-            d.check_interface(layout, module, |stages| stages.compute)?;
-            let key = (layout, module.index());
+            d.check_interface(layout, interface, |stages| stages.compute)?;
+            let key = (layout, module);
             if let Some(id) = d.dispatch.pipeline_keys.get(&key) {
                 return Ok(*id);
             }
@@ -1059,10 +1093,13 @@ impl Device {
                 .try_reserve(1)
                 .map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
-            let words = module.words();
+            let module = &key.1;
+            let words = module.code();
             let layout_raw = d.dispatch.raw_layout(layout)?;
-            // SAFETY: the words are the reviewed binary of the registry (never the caller's),
-            // the layout is live in this device's table, and the entry point is `main`.
+            // SAFETY: the words are a reviewed binary of the registry or were written by the
+            // admission from a validated module with its bounds checks (never the caller's);
+            // they declare the named entry point and only capabilities this device enabled.
+            // The layout is live in this device's table and fits the module's interface.
             // The temporary shader module is destroyed once the pipeline exists or failed.
             let raw = unsafe {
                 let shader = d.raw.create_shader_module(
@@ -1075,7 +1112,7 @@ impl Device {
                         vk::PipelineShaderStageCreateInfo::default()
                             .module(shader)
                             .stage(vk::ShaderStageFlags::COMPUTE)
-                            .name(c"main"),
+                            .name(module.name()),
                     );
                 let made = d.raw.create_compute_pipelines(d.cache.raw, &[info], None);
                 d.raw.destroy_shader_module(shader, None);
@@ -1091,6 +1128,7 @@ impl Device {
                     }
                 }
             };
+            let module = key.1.clone();
             d.dispatch.pipeline_keys.insert(key, id);
             d.dispatch.pipelines.insert(
                 id,
@@ -1365,17 +1403,17 @@ impl Device {
             .pipelines
             .get(&pipeline.ok_or(Error::Interface("a dispatch without a pipeline"))?)
             .ok_or(Error::ForeignOwner)?;
-        self.check_bindings(pipeline.layout, bound, core::iter::once(pipeline.module))?;
+        self.check_bindings(pipeline.layout, bound, core::iter::once(&pipeline.module))?;
         Ok(pipeline)
     }
 
     /// Checks the bound groups and dynamic offsets against a pipeline layout and the modules
     /// that read them; returns how many sets the layout has.
-    pub(super) fn check_bindings(
+    pub(super) fn check_bindings<'m>(
         &self,
         layout: u64,
         bound: &Bound<'_>,
-        modules: impl Iterator<Item = TrustedModule>,
+        modules: impl Iterator<Item = &'m StageModule>,
     ) -> Result<usize, Error> {
         let state = &self.dispatch;
         let layout = state
@@ -1450,7 +1488,7 @@ impl Device {
         }
         self.check_hazards(layout.sets.len(), bound)?;
         // Each binding the module reads must cover what its declared type needs.
-        for slot in modules.flat_map(|m| m.interface().slots) {
+        for slot in modules.flat_map(|m| m.view().slots) {
             let size = usize::try_from(slot.set)
                 .ok()
                 .and_then(|i| bound.get(i).copied().flatten())
@@ -1720,7 +1758,7 @@ impl Device {
     /// A private storage and indirect buffer of `bytes` with the reviewed kernel `name` and
     /// its group over it: buffer, group, pipeline.
     pub(super) fn make_clamp(&mut self, name: &str, bytes: u64) -> Result<(u64, u64, u64), Error> {
-        let module = TrustedModule::named(name)
+        let module = crate::TrustedModule::named(name)
             .ok_or(Error::Interface("a clamp kernel is not registered"))?;
         let set = self.create_set_layout(&[LayoutBinding::new(
             0,

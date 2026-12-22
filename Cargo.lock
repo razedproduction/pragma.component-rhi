@@ -1004,6 +1004,7 @@ name = "pragma_rhi_vk"
 version = "1.2.0"
 dependencies = [
  "ash",
+ "naga",
  "raw-window-handle",
  "thiserror",
 ]

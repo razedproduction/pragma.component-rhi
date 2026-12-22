@@ -17,7 +17,7 @@ build may differ on a scene (on Windows 10, `textured`). A change that moves ren
 purpose takes the new lines from the `golden-warp` / `golden-lavapipe` CI artifacts rather than
 blessing locally.
 Fuzz targets (Linux, nightly): `cargo +nightly fuzz run handles` (also `descriptors`,
-`transfers`); a crash reproduces as a `tests/oracle.rs` input through the same decoder.
+`transfers`, `shaders`); a crash reproduces as a `tests/oracle.rs` input through the same decoder.
 
 ## Module contract
 

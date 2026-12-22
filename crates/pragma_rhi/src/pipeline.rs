@@ -1960,7 +1960,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         desc: &RenderPipelineDescriptor<'_>,
         group: &[BindGroupLayoutEntry],
     ) -> Result<(RenderKey, RenderPipelineInfo), RhiError> {
-        let parsed = parse(ShaderSource::Wgsl(SHADER)).unwrap();
+        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
         let vertex = parsed.entry_point(ShaderStage::Vertex, None).unwrap();
         let fragment = parsed.entry_point(ShaderStage::Fragment, None).unwrap();
         validate_render(
@@ -2161,7 +2161,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn compute_workgroups_and_bindings() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER)).unwrap();
+        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
         let entry = parsed
             .entry_point(ShaderStage::Compute, Some("cs"))
             .unwrap();

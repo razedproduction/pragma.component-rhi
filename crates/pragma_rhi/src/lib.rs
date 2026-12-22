@@ -8,9 +8,9 @@
 //! including device loss and out-of-memory, is an [`RhiError`]; nothing panics.
 //!
 //! Shader modules (WGSL or SPIR-V) are validated by naga on every backend, except that a
-//! build with the `native` feature describes a reviewed registry binary from the registry;
-//! bind group layouts,
-//! bind groups, pipeline layouts and render and compute pipelines are checked against each
+//! build with the `native` feature describes a reviewed registry binary from the registry. The
+//! native provider takes SPIR-V only and writes the SPIR-V the driver gets itself
+//! ([`Device::create_shader_module`]). Bind group layouts, bind groups, pipeline layouts and render and compute pipelines are checked against each
 //! other and the shaders' interfaces before a backend compiles anything. Pipelines are cached
 //! per device and can be compiled on a pragma.core executor's blocking pool
 //! ([`Device::compile_render_pipeline`]).
@@ -281,6 +281,7 @@ mod limits;
 mod pending;
 mod pipeline;
 mod resource;
+mod screen;
 mod shader;
 mod submit;
 mod surface;

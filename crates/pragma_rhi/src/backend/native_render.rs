@@ -1,20 +1,31 @@
 //! Render pipelines and passes translated to the native leaf (DECISIONS.md #60).
 use pragma_rhi_vk::{self as vk, Command, Device};
 
-use super::{Obj, RenderOp, RenderPassOp, Subresource, native_error, native_id, wrong_backend};
-use crate::pipeline::RenderKey;
+use super::{
+    NativeShader, RenderOp, RenderPassOp, ShaderModuleObj, Subresource, native_error, native_id,
+    wrong_backend,
+};
+use crate::pipeline::{RenderKey, StageKey};
 use crate::{
     BlendComponent, BlendFactor, BlendOperation, Color, CompareFunction, Face, FrontFace,
     IndexFormat, LoadOp, Operations, PrimitiveTopology, RhiError, StencilFaceState,
     StencilOperation, StoreOp, VertexFormat, VertexStepMode,
 };
 
-/// The registry module behind a native shader module object.
-pub(super) fn trusted<W, N>(obj: &Obj<W, N>) -> Result<vk::TrustedModule, RhiError> {
-    u8::try_from(native_id(obj)?)
-        .ok()
-        .and_then(vk::TrustedModule::from_index)
-        .ok_or_else(wrong_backend)
+/// The entry point `key` names in a native shader module object.
+pub(super) fn stage(
+    obj: &ShaderModuleObj,
+    stage: vk::ModuleStage,
+    key: &StageKey,
+) -> Result<vk::StageModule, RhiError> {
+    match obj {
+        ShaderModuleObj::Native(NativeShader::Trusted(module)) => Ok((*module).into()),
+        // The descriptor's validation found the entry point in the same module.
+        ShaderModuleObj::Native(NativeShader::Admitted(module)) => module
+            .entry(stage, &key.entry_point)
+            .ok_or_else(wrong_backend),
+        _ => Err(wrong_backend()),
+    }
 }
 
 const fn vertex_format(format: VertexFormat) -> vk::VertexFormat {
@@ -104,8 +115,8 @@ const fn component(component: BlendComponent) -> vk::BlendComponentSpec {
 pub(super) fn pipeline(
     d: &mut vk::Device,
     layout: u64,
-    vertex: vk::TrustedModule,
-    fragment: Option<vk::TrustedModule>,
+    vertex: vk::StageModule,
+    fragment: Option<vk::StageModule>,
     key: &RenderKey,
 ) -> Result<u64, RhiError> {
     let small = |value: u64| {

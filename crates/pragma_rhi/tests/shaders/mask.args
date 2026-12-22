@@ -1,0 +1,1 @@
+mask.slang -entry mask -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o mask.spv -depfile deps

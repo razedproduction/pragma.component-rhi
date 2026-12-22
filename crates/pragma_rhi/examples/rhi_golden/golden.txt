@@ -1,11 +1,12 @@
-# Golden image hashes of rhi_golden (DECISIONS #20): <adapter> <scene> <FNV-1a 64>.
+# Golden image hashes of rhi_golden (DECISIONS #20): <adapter> <scene> <FNV-1a 64>...
+# Several hashes are images of one adapter on different CPUs (DECISIONS #65).
 # Rewrite an adapter's lines with:
 #   cargo run -p pragma_rhi --example rhi_golden -- --adapter <adapter> --bless
 lavapipe blend 1503daa630c1dd94
 lavapipe compute 9d51dc0715786836
 lavapipe depth_cull 492e794b16462f81
 lavapipe msaa_resolve ed69ffd05ed61b7f
-lavapipe srgb 5d9a5b26c062f17f
+lavapipe srgb 5d9a5b26c062f17f 84b9eafab49e4b84
 lavapipe textured 7d92ddd474574b4c
 lavapipe triangles 5517edf9594cc884
 warp blend 93c4aa22dd1b756d

@@ -1,0 +1,8 @@
+kinds.slang -entry read_depth -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/read_depth.spv -depfile deps
+kinds.slang -entry compare_depth -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/compare_depth.spv -depfile deps
+kinds.slang -entry compare_layers -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/compare_layers.spv -depfile deps
+kinds.slang -entry compare_and_read -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/compare_and_read.spv -depfile deps
+kinds.slang -entry read_cube -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/read_cube.spv -depfile deps
+kinds.slang -entry read_layers -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/read_layers.spv -depfile deps
+kinds.slang -entry read_layers_constant -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/read_layers_constant.spv -depfile deps
+kinds.slang -entry outside -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o kinds/outside.spv -depfile deps

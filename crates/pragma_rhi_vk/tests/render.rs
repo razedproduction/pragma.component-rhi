@@ -113,7 +113,7 @@ impl Scene {
         let buffers = [VertexBufferSpec::new(12, false, &attributes)];
         let targets = targets();
         let mut spec = RenderPipelineSpec::new(layout, module("colorUniformVS")?);
-        spec.fragment = Some(module("colorPS")?);
+        spec.fragment = Some(module("colorPS")?.into());
         spec.buffers = &buffers;
         spec.targets = &targets;
         let pipeline = d.create_render_pipeline(&spec)?;
@@ -342,7 +342,7 @@ fn compute_then_draw_from_one_buffer() -> T {
     let draw_layout = s.d.create_pipeline_layout(&[draw_set])?;
     let targets = targets();
     let mut spec = RenderPipelineSpec::new(draw_layout, module("particleVS")?);
-    spec.fragment = Some(module("particlePS")?);
+    spec.fragment = Some(module("particlePS")?.into());
     spec.targets = &targets;
     let particle_pipeline = s.d.create_render_pipeline(&spec)?;
     let draw_group =
@@ -390,7 +390,7 @@ fn an_attachment_cannot_be_sampled_in_its_own_pass() -> T {
     let buffers = [VertexBufferSpec::new(16, false, &attributes)];
     let targets = targets();
     let mut spec = RenderPipelineSpec::new(layout, module("quadVS")?);
-    spec.fragment = Some(module("quadPS")?);
+    spec.fragment = Some(module("quadPS")?.into());
     spec.buffers = &buffers;
     spec.targets = &targets;
     let pipeline = s.d.create_render_pipeline(&spec)?;
@@ -476,7 +476,7 @@ fn compute_writes_reach_vertex_index_and_indirect_reads() -> T {
     let layout = s.d.create_pipeline_layout(&[set])?;
     let targets = targets();
     let mut spec = RenderPipelineSpec::new(layout, module("colorUniformVS")?);
-    spec.fragment = Some(module("colorPS")?);
+    spec.fragment = Some(module("colorPS")?.into());
     spec.buffers = &buffers;
     spec.targets = &targets;
     s.pipeline = s.d.create_render_pipeline(&spec)?;
@@ -592,7 +592,7 @@ fn a_mip_chain_is_rendered_from_the_level_above() -> T {
     let buffers = [VertexBufferSpec::new(16, false, &attributes)];
     let targets = targets();
     let mut spec = RenderPipelineSpec::new(layout, module("quadVS")?);
-    spec.fragment = Some(module("quadPS")?);
+    spec.fragment = Some(module("quadPS")?.into());
     spec.buffers = &buffers;
     spec.targets = &targets;
     let downsample = s.d.create_render_pipeline(&spec)?;

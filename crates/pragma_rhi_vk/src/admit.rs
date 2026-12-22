@@ -1,0 +1,251 @@
+//! Admission of application shaders (DECISIONS.md #64).
+//!
+//! Vulkan never receives a caller's words. [`AdmittedModule::new`] takes a naga module, which
+//! safe code can build in any shape, and in this order: validates it, refuses what is outside
+//! the subset, rewrites it so that no expression has an undefined result ([`rewrite`]),
+//! validates the rewritten module, has naga write new SPIR-V with bounds checks, and corrects
+//! and checks those words ([`finish`]). The interface the pipelines are checked against is
+//! reflected from the same rewritten module.
+//!
+//! What this rests on: naga's validator and SPIR-V writer. What it does not prove is listed in
+//! `docs/architecture.md`, "Shader admission".
+
+mod finish;
+mod interface;
+mod rewrite;
+
+use std::ffi::CString;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use crate::registry::{ModuleStage, Sampling, Scalar, Slot, TrustedModule, View};
+
+/// The largest variable a shader may keep in function or private memory, in bytes.
+const MAX_VARIABLE: u32 = 65_536;
+/// The most bytes of all such variables of a module.
+const MAX_VARIABLES: u32 = 1 << 20;
+/// The most operations of a function with everything it calls, inlined.
+const MAX_EXPANDED: usize = 1 << 18;
+
+/// Why a module was not admitted.
+/// ```
+/// let refused = pragma_rhi_vk::AdmittedModule::new(&naga::Module::default());
+/// assert_eq!(refused.map_err(|r| r.rule).err(), Some("no-entry-point"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("refused by rule `{rule}`: {message}")]
+#[non_exhaustive]
+pub struct Rejection {
+    /// The rule, a stable short name.
+    pub rule: &'static str,
+    /// What broke it.
+    pub message: String,
+}
+
+fn refuse<T>(rule: &'static str, message: impl Into<String>) -> Result<T, Rejection> {
+    Err(Rejection {
+        rule,
+        message: message.into(),
+    })
+}
+
+/// One admitted entry point: its own SPIR-V module and its reflected host interface.
+///
+/// Entry points do not share a module: a capability then belongs to the stage that needs it,
+/// and NVIDIA 475.14 (GTX 650) passed zero instead of a flat integer between two stages created
+/// from one module, whose SPIR-V was valid. wgpu writes one module per entry point too.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Entry {
+    words: Vec<u32>,
+    draw_parameters: bool,
+    name: CString,
+    stage: ModuleStage,
+    workgroup: [u32; 3],
+    slots: Vec<Slot>,
+    samplings: Vec<Sampling>,
+    inputs: Vec<(u32, Scalar)>,
+    outputs: Vec<(u32, Scalar)>,
+    /// Components of each input and output, in the same order.
+    input_widths: Vec<u8>,
+    output_widths: Vec<u8>,
+    /// Bytes of workgroup memory.
+    shared: u32,
+}
+
+/// Proof that this crate wrote a module itself, from a validated representation of an
+/// application's shader. Holds no caller bytes and cannot be forged.
+/// ```compile_fail
+/// let forged = pragma_rhi_vk::AdmittedModule(unimplemented!());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdmittedModule(Vec<Arc<Entry>>);
+
+impl AdmittedModule {
+    /// Validates, guards and re-emits a module.
+    ///
+    /// A panic inside naga is caught and refused as `translator-panic`; the process's panic
+    /// hook runs first, so the default one prints it to stderr. Nothing the panicking call
+    /// built survives: the source is only borrowed, and only a finished module is returned.
+    ///
+    /// # Errors
+    /// [`Rejection`] with the rule that refused the module.
+    pub fn new(module: &naga::Module) -> Result<Self, Rejection> {
+        catch_unwind(AssertUnwindSafe(|| Self::build(module))).unwrap_or_else(|_| {
+            refuse(
+                "translator-panic",
+                "the shader translator panicked on this module",
+            )
+        })
+    }
+
+    fn build(module: &naga::Module) -> Result<Self, Rejection> {
+        rewrite::subset(module)?;
+        let info = validate(module)?;
+        if module.entry_points.is_empty() {
+            return refuse("no-entry-point", "the module has no entry point");
+        }
+        let guarded = rewrite::rewrite(module, &info)?;
+        // The rewrite is ours, so its result is checked like any other input.
+        let info = validate(&guarded)?;
+        let mut entries = interface::reflect(&guarded, &info)?;
+        for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
+            let emitted = finish::finish(&emit(&guarded, &info, source)?)?;
+            entry.words = emitted.words;
+            entry.draw_parameters = emitted.draw_parameters;
+        }
+        Ok(Self(entries.into_iter().map(Arc::new).collect()))
+    }
+
+    /// The SPIR-V this crate wrote: one module per entry point, in source order.
+    pub fn modules(&self) -> impl Iterator<Item = &[u32]> {
+        self.0.iter().map(|entry| entry.words.as_slice())
+    }
+
+    /// The entry point `name` of `stage`.
+    pub fn entry(&self, stage: ModuleStage, name: &str) -> Option<StageModule> {
+        self.0
+            .iter()
+            .find(|e| e.stage == stage && e.name.as_bytes() == name.as_bytes())
+            .map(|entry| StageModule(Source::Admitted(entry.clone())))
+    }
+}
+
+/// The shader of one pipeline stage: a registry module, or an entry point of an admitted one.
+/// ```
+/// use pragma_rhi_vk::{StageModule, TrustedModule};
+/// let stage: StageModule = TrustedModule::named("reduce").ok_or("missing")?.into();
+/// assert_eq!(stage.clone(), stage);
+/// # Ok::<(), &str>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StageModule(Source);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    Trusted(TrustedModule),
+    Admitted(Arc<Entry>),
+}
+
+impl From<TrustedModule> for StageModule {
+    fn from(module: TrustedModule) -> Self {
+        Self(Source::Trusted(module))
+    }
+}
+
+impl StageModule {
+    /// The host interface.
+    pub(crate) fn view(&self) -> View<'_> {
+        match &self.0 {
+            Source::Trusted(module) => module.view(),
+            Source::Admitted(entry) => View {
+                stage: entry.stage,
+                workgroup: entry.workgroup,
+                slots: &entry.slots,
+                samplings: &entry.samplings,
+                inputs: &entry.inputs,
+                outputs: &entry.outputs,
+                input_widths: &entry.input_widths,
+                output_widths: &entry.output_widths,
+                push_bytes: 0,
+                shared: entry.shared,
+                draw_parameters: entry.draw_parameters,
+                admitted: true,
+            },
+        }
+    }
+
+    /// The words Vulkan receives: a reviewed binary, or what this crate wrote.
+    pub(crate) fn code(&self) -> std::borrow::Cow<'_, [u32]> {
+        match &self.0 {
+            Source::Trusted(module) => module.words().into(),
+            Source::Admitted(entry) => entry.words.as_slice().into(),
+        }
+    }
+
+    /// The entry point's name in [`Self::code`].
+    pub(crate) fn name(&self) -> &std::ffi::CStr {
+        match &self.0 {
+            Source::Trusted(_) => c"main",
+            Source::Admitted(entry) => &entry.name,
+        }
+    }
+}
+
+fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(module)
+    .or_else(|err| {
+        let mut message = err.as_inner().to_string();
+        let mut source = std::error::Error::source(err.as_inner());
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        refuse("validation", message)
+    })
+}
+
+/// How naga writes an admitted module: every index clamped, every texel load checked, integer
+/// division defined, loops counted, all memory zeroed, and no debug information.
+fn options() -> naga::back::spv::Options<'static> {
+    use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
+    use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
+    Options {
+        // naga lays out every array and structure, and later versions forbid that in function
+        // and private memory (VUID-StandaloneSpirv-None-10684).
+        lang_version: (1, 4),
+        flags: WriterFlags::CLAMP_FRAG_DEPTH,
+        bounds_check_policies: BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Restrict,
+            buffer: BoundsCheckPolicy::Restrict,
+            image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+            binding_array: BoundsCheckPolicy::Restrict,
+        },
+        // By a loop at the start of the entry point: needs no device feature.
+        zero_initialize_workgroup_memory: ZeroInitializeWorkgroupMemoryMode::Polyfill,
+        force_loop_bounding: true,
+        emit_int_div_checks: true,
+        use_storage_input_output_16: false,
+        ..Options::default()
+    }
+}
+
+fn emit(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    entry: &naga::EntryPoint,
+) -> Result<Vec<u32>, Rejection> {
+    let only = naga::back::spv::PipelineOptions {
+        shader_stage: entry.stage,
+        entry_point: entry.name.clone(),
+    };
+    naga::back::spv::write_vec(module, info, &options(), Some(&only))
+        .or_else(|err| refuse("translation", err.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

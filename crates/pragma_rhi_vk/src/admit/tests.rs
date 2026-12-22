@@ -1,0 +1,780 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+use super::*;
+use crate::registry::Access;
+use crate::{SampleKind, TexelFormat, ViewKind};
+
+fn wgsl(source: &str) -> naga::Module {
+    naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)))
+}
+
+fn admit(source: &str) -> AdmittedModule {
+    admit_module(&wgsl(source))
+}
+
+/// Admits a module; with `PRAGMA_SPIRV_VAL` set, what was written must satisfy that validator.
+fn admit_module(module: &naga::Module) -> AdmittedModule {
+    let admitted = AdmittedModule::new(module).unwrap_or_else(|e| panic!("{e}"));
+    if let Some(validator) = std::env::var_os("PRAGMA_SPIRV_VAL") {
+        for words in admitted.modules() {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let name = format!(
+                "pragma-admit-{}-{:?}.spv",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let output = std::process::Command::new(&validator)
+                .args(["--target-env", "vulkan1.2"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{text}");
+        }
+    }
+    admitted
+}
+
+/// The module of the first entry point.
+fn words(module: &AdmittedModule) -> &[u32] {
+    module.modules().next().unwrap()
+}
+
+fn compute(globals: &str, body: &str) -> String {
+    format!("{globals}\n@compute @workgroup_size(1) fn main() {{ {body} }}")
+}
+
+fn spirv(bytes: &[u8]) -> naga::Module {
+    naga::front::spv::parse_u8_slice(
+        bytes,
+        &naga::front::spv::Options {
+            adjust_coordinate_space: false,
+            strict_capabilities: true,
+            block_ctx_dump_prefix: None,
+        },
+    )
+    .unwrap()
+}
+
+/// One case per rule that a WGSL source can break; the others are in
+/// `hand_built_modules_are_refused`.
+#[test]
+fn each_rule_refuses() {
+    let output = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;";
+    let deep: String = (1..24)
+        .map(|i| format!("fn f{i}() {{ f{0}(); f{0}(); }}\n", i - 1))
+        .collect();
+    let cases: &[(&str, String)] = &[
+        ("no-entry-point", "fn f() {}".into()),
+        (
+            "validation",
+            "@group(0) @binding(0) var<uniform> u: array<f32, 4>;".into(),
+        ),
+        (
+            "specialization-constant",
+            compute("override n: u32 = 1u;", ""),
+        ),
+        (
+            "push-constants",
+            compute("var<immediate> p: u32;", "let x = p;"),
+        ),
+        ("scalar-width", compute("var<private> d: f64;", "")),
+        ("validation", compute("", "let x = 2.0lf;")),
+        (
+            "multisampled-texture",
+            compute(
+                "@group(0) @binding(0) var t: texture_multisampled_2d<f32>;",
+                "let x = textureNumSamples(t);",
+            ),
+        ),
+        (
+            "descriptor-array",
+            compute(
+                "enable wgpu_binding_array;
+                 @group(0) @binding(0) var t: binding_array<texture_2d<f32>, 4>;",
+                "",
+            ),
+        ),
+        (
+            "variable-size",
+            compute("", "var a: array<u32, 16385>; a[0] = 1u;"),
+        ),
+        ("variable-size", {
+            let many: String = (0..17)
+                .map(|i| format!("var<private> v{i}: array<u32, 16384>;"))
+                .collect();
+            compute(&many, "")
+        }),
+        (
+            "expanded-size",
+            compute(&format!("fn f0() {{}}\n{deep}"), "f23();"),
+        ),
+        (
+            "texel-offset",
+            "@group(0) @binding(0) var t: texture_2d<f32>;
+             @group(0) @binding(1) var s: sampler;
+             @fragment fn main() -> @location(0) vec4f {
+                 return textureSampleLevel(t, s, vec2f(), 0.0, vec2i(0, 8));
+             }"
+            .into(),
+        ),
+        (
+            "instruction",
+            compute(
+                "var<workgroup> w: u32;",
+                "let x = workgroupUniformLoad(&w);",
+            ),
+        ),
+        (
+            "graphics-storage",
+            format!("{output} @fragment fn main() {{ o[0] = 1u; }}"),
+        ),
+        (
+            "graphics-storage",
+            "@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, write>;
+             @fragment fn main() { textureStore(t, vec2i(), vec4f()); }"
+                .into(),
+        ),
+        (
+            "storage-texture-format",
+            compute(
+                "@group(0) @binding(0) var t: texture_storage_2d<rg32float, write>;",
+                "textureStore(t, vec2i(), vec4f());",
+            ),
+        ),
+        (
+            "varying-location",
+            "struct Out { @builtin(position) p: vec4f, @location(15) v: f32 }
+             @vertex fn main() -> Out { return Out(); }"
+                .into(),
+        ),
+        (
+            "builtin",
+            "@fragment fn main(@builtin(sample_mask) i: u32) -> @location(0) vec4f {
+                 return vec4f(f32(i));
+             }"
+            .into(),
+        ),
+        // Interpolation at each sample needs SampleRateShading.
+        (
+            "validation",
+            "@fragment fn main(@location(0) @interpolate(perspective, sample) v: vec4f)
+                 -> @location(0) vec4f { return v; }"
+                .into(),
+        ),
+        (
+            "texture-dimension",
+            compute(
+                "@group(0) @binding(0) var t: texture_storage_1d<rgba8unorm, write>;",
+                "textureStore(t, 0, vec4f());",
+            ),
+        ),
+        (
+            "texture-dimension",
+            compute(
+                "@group(0) @binding(0) var t: texture_cube_array<f32>;",
+                "let n = textureNumLayers(t);",
+            ),
+        ),
+        (
+            "graphics-workgroup",
+            "var<workgroup> w: u32; @fragment fn main() { w = 1u; }".into(),
+        ),
+        (
+            "pointer-argument",
+            compute(
+                "fn f(p: ptr<function, u32>) { *p = 1u; }",
+                "var a: array<u32, 2>; f(&a[1]);",
+            ),
+        ),
+        // The value is computed after a `continue`, and read where that `continue` leads.
+        (
+            "loop-scope",
+            compute(
+                output,
+                "loop {
+                     if o[0] == 1u { continue; }
+                     let x = o[1] + 1u;
+                     continuing { o[2] = x + 1u; break if o[3] > 3u; }
+                 }",
+            ),
+        ),
+        (
+            "loop-scope",
+            compute(
+                output,
+                "loop {
+                     switch o[0] { case 1u: { continue; } default: {} }
+                     let x = o[1] > 1u;
+                     continuing { break if x; }
+                 }",
+            ),
+        ),
+        (
+            "loop-end",
+            "@fragment fn main(@location(0) x: f32) {
+                 loop { continuing { if x > 1.0 { discard; } break if x > 0.5; } }
+             }"
+            .into(),
+        ),
+        (
+            "loop-end",
+            "@fragment fn main(@location(0) x: f32) { loop { continuing { discard; } } }".into(),
+        ),
+        (
+            "workgroup-layout",
+            compute(
+                "struct S { a: u32, b: vec4u }
+                 @group(0) @binding(0) var<storage, read_write> o: S;
+                 var<workgroup> w: S;",
+                "o = w;",
+            ),
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .map(|(expected, source)| {
+            let found = AdmittedModule::new(&wgsl(source)).map_or_else(|e| e.rule, |_| "admitted");
+            (*expected, found, source)
+        })
+        .filter(|(expected, found, _)| expected != found)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Rules no WGSL source can break, on a module built or changed by hand.
+#[test]
+fn hand_built_modules_are_refused() {
+    let mut module = wgsl("@compute @workgroup_size(1) fn main() {}");
+    module.entry_points[0].name = "a\0b".into();
+    assert_eq!(
+        AdmittedModule::new(&module).unwrap_err().rule,
+        "entry-point-name"
+    );
+
+    let global = |module: &mut naga::Module, space, inner| {
+        let ty = module
+            .types
+            .insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED);
+        module.global_variables.append(
+            naga::GlobalVariable {
+                name: None,
+                space,
+                binding: None,
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+    };
+    let base = wgsl("@compute @workgroup_size(1) fn main() {}");
+    let refused = |module: &naga::Module| AdmittedModule::new(module).unwrap_err().rule;
+    let mut module = base.clone();
+    global(
+        &mut module,
+        naga::AddressSpace::Handle,
+        naga::TypeInner::Scalar(naga::Scalar::U32),
+    );
+    assert_eq!(refused(&module), "validation");
+    let mut module = base.clone();
+    module.entry_points[0].stage = naga::ShaderStage::Mesh;
+    assert_eq!(refused(&module), "validation");
+    for flags in [naga::Barrier::SUB_GROUP, naga::Barrier::all()] {
+        let mut statement = naga::Block::new();
+        statement.push(
+            naga::Statement::ControlBarrier(flags),
+            naga::Span::UNDEFINED,
+        );
+        let mut module = base.clone();
+        module.entry_points[0].function.body = statement;
+        // naga's validator, which was not given the subgroup capability, is first.
+        assert_eq!(refused(&module), "validation");
+    }
+    let mut module = base.clone();
+    global(
+        &mut module,
+        naga::AddressSpace::TaskPayload,
+        naga::TypeInner::Scalar(naga::Scalar::U32),
+    );
+    assert_eq!(refused(&module), "address-space");
+    let mut module = base.clone();
+    global(
+        &mut module,
+        naga::AddressSpace::Handle,
+        naga::TypeInner::AccelerationStructure {
+            vertex_return: false,
+        },
+    );
+    assert_eq!(refused(&module), "type");
+    // Elements closer to each other than their size, and an offset whose end overflows.
+    let source = "struct S { a: vec4u, b: u32 }
+         @group(0) @binding(0) var<storage, read_write> o: array<S>;
+         @compute @workgroup_size(1) fn main() { o[1].b = 1u; }";
+    for change in [
+        |inner: &mut naga::TypeInner| {
+            if let naga::TypeInner::Array { stride, .. } = inner {
+                *stride = 16;
+            }
+        },
+        |inner: &mut naga::TypeInner| {
+            if let naga::TypeInner::Struct { members, .. } = inner {
+                members[1].offset = u32::MAX - 3;
+            }
+        },
+    ] {
+        let mut module = wgsl(source);
+        for (handle, ty) in module.types.clone().iter() {
+            let mut ty = ty.clone();
+            let before = ty.clone();
+            change(&mut ty.inner);
+            if ty != before {
+                module.types.replace(handle, ty);
+            }
+        }
+        assert_eq!(refused(&module), "type-layout");
+    }
+    // `vec4(C, 1.0)` where `C` is a named constant vector.
+    let mut module = vector_of_constants();
+    let vec4 = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: naga::TypeInner::Vector {
+                size: naga::VectorSize::Quad,
+                scalar: naga::Scalar::F32,
+            },
+        },
+        naga::Span::UNDEFINED,
+    );
+    let (named, _) = module.constants.iter().next().unwrap();
+    let whole = module
+        .global_expressions
+        .append(naga::Expression::Constant(named), naga::Span::UNDEFINED);
+    let one = module.global_expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(1.0)),
+        naga::Span::UNDEFINED,
+    );
+    module.global_expressions.append(
+        naga::Expression::Compose {
+            ty: vec4,
+            components: vec![whole, one],
+        },
+        naga::Span::UNDEFINED,
+    );
+    assert_eq!(refused(&module), "constant-expression");
+    let mut module = base;
+    let expressions = &mut module.global_expressions;
+    let one = expressions.append(
+        naga::Expression::Literal(naga::Literal::I32(1)),
+        naga::Span::UNDEFINED,
+    );
+    expressions.append(
+        naga::Expression::Unary {
+            op: naga::UnaryOperator::Negate,
+            expr: one,
+        },
+        naga::Span::UNDEFINED,
+    );
+    assert_eq!(refused(&module), "constant-expression");
+
+    // Handles of another module: the validator reports them.
+    let mut module = wgsl("@compute @workgroup_size(1) fn main() { var a = 1u; a += 2u; }");
+    let other = wgsl("@compute @workgroup_size(1) fn main() {}");
+    module.entry_points[0].function.expressions =
+        other.entry_points[0].function.expressions.clone();
+    assert_eq!(AdmittedModule::new(&module).unwrap_err().rule, "validation");
+}
+
+/// A shader that builds a vector from a named constant vector.
+fn vector_of_constants() -> naga::Module {
+    let source = compute(
+        "@group(0) @binding(0) var<storage, read_write> o: vec4f;
+         const c = vec3f(1.0, 2.0, 3.0);",
+        "o = vec4f(4.0, 5.0, 6.0, 7.0);",
+    );
+    let mut module = wgsl(&source);
+    let (named, _) = module.constants.iter().next().unwrap();
+    let function = &mut module.entry_points[0].function;
+    // The front end folded it all; name the constant again.
+    let old = core::mem::take(&mut function.expressions);
+    let mut moved = Vec::new();
+    for (_, expression) in old.iter() {
+        let expression = match expression {
+            naga::Expression::Compose { ty, .. } => {
+                let whole = function
+                    .expressions
+                    .append(naga::Expression::Constant(named), naga::Span::UNDEFINED);
+                let one = function.expressions.append(
+                    naga::Expression::Literal(naga::Literal::F32(9.0)),
+                    naga::Span::UNDEFINED,
+                );
+                naga::Expression::Compose {
+                    ty: *ty,
+                    components: vec![whole, one],
+                }
+            }
+            other => other.clone(),
+        };
+        moved.push(
+            function
+                .expressions
+                .append(expression, naga::Span::UNDEFINED),
+        );
+    }
+    let place = |old: &naga::Handle<naga::Expression>| moved[old.index()];
+    let mut body = naga::Block::new();
+    for statement in function.body.iter() {
+        body.push(
+            match statement {
+                naga::Statement::Emit(range) => {
+                    let (first, last) = range.first_and_last().unwrap();
+                    naga::Statement::Emit(naga::Range::new_from_bounds(place(&first), place(&last)))
+                }
+                naga::Statement::Store { pointer, value } => naga::Statement::Store {
+                    pointer: place(pointer),
+                    value: place(value),
+                },
+                other => other.clone(),
+            },
+            naga::Span::UNDEFINED,
+        );
+    }
+    function.body = body;
+    module
+}
+
+/// What naga's writer would turn into invalid SPIR-V. `PRAGMA_SPIRV_VAL` checks the result.
+#[test]
+fn the_writer_is_given_what_it_can_write() {
+    let module = admit_module(&vector_of_constants());
+    // No constant composite of a constant composite: the vector is composed at run time.
+    let construct = words(&module).contains(&((7 << 16) | 80));
+    assert!(construct, "no OpCompositeConstruct of four scalars");
+
+    for statement in [
+        naga::Statement::ControlBarrier(naga::Barrier::empty()),
+        naga::Statement::MemoryBarrier(naga::Barrier::empty()),
+    ] {
+        let mut module = wgsl("@compute @workgroup_size(1) fn main() {}");
+        let mut body = naga::Block::new();
+        body.push(statement, naga::Span::UNDEFINED);
+        module.entry_points[0].function.body = body;
+        let module = admit_module(&module);
+        // The constant for acquire-release semantics over workgroup memory.
+        let semantics = words(&module)
+            .windows(4)
+            .any(|w| w[0] == ((4 << 16) | 43) && w[3] == 0x108);
+        assert!(semantics);
+    }
+
+    // An empty case before one that falls through: each leads to the next.
+    let mut module = wgsl(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32>;",
+        "switch o[0] {
+             case 0u: {} case 1u: { o[1] = 1u; } case 2u: { o[2] = 2u; } default: {}
+         }",
+    ));
+    for statement in module.entry_points[0].function.body.iter_mut() {
+        if let naga::Statement::Switch { cases, .. } = statement {
+            for case in &mut cases[..2] {
+                // WGSL ends every case with a `break`.
+                let end = case.body.len() - 1;
+                case.body.cull(end..);
+                case.fall_through = true;
+            }
+        }
+    }
+    let module = admit_module(&module);
+    let written = words(&module);
+    let [zero, one, two] = written
+        .windows(9)
+        .find(|w| w[0] == ((9 << 16) | 251))
+        .map(|w| [w[4], w[6], w[8]])
+        .unwrap();
+    let branches = |to| {
+        written
+            .windows(2)
+            .filter(|w| **w == [(2 << 16) | 249, to])
+            .count()
+    };
+    assert_eq!([zero, one, two].map(branches), [0, 1, 1]);
+
+    // Local and private memory of the types a buffer lays out, which only SPIR-V 1.4 allows.
+    let module = admit(&compute(
+        "struct S { a: u32, b: array<vec4u, 2>, m: mat3x3f }
+         @group(0) @binding(0) var<storage, read_write> o: array<S>;
+         var<private> p: S;
+         var<private> q: array<S, 3>;",
+        "var s = o[3]; var a: array<vec4u, 2> = s.b; a[o[0].a] = vec4u(1u); s.b = a;
+         p = s; q[o[1].a] = p; o[1] = q[o[2].a];",
+    ));
+    assert_eq!(words(&module)[1], 0x0001_0400);
+
+    // A `continue` that skips nothing the end of the body reads.
+    admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32>;",
+        "loop {
+             let x = o[1] + 1u;
+             if o[0] == 1u { continue; }
+             loop { if o[4] == 1u { continue; } let y = o[5]; continuing { break if o[6] == 1u; } }
+             o[7] = x;
+             continuing { o[2] = x; break if x > 3u; }
+         }",
+    ));
+}
+
+/// Every rule named in the sources has a test here.
+#[test]
+fn every_rule_has_a_case() {
+    let sources = [
+        include_str!("../admit.rs"),
+        include_str!("finish.rs"),
+        include_str!("interface.rs"),
+        include_str!("rewrite.rs"),
+    ];
+    let tests = include_str!("tests.rs");
+    // Unreachable behind naga's validator, which would have to change first; and a panic or a
+    // failure of naga's writer, for which no input is known.
+    let unreachable = [
+        "stage",
+        "stage-io",
+        "binding",
+        "subgroup",
+        "translator-panic",
+    ];
+    let mut missing = Vec::new();
+    for source in sources {
+        for call in source.split("refuse(").skip(1) {
+            let Some(rule) = call.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let (rule, _) = rule.split_once('"').unwrap();
+            if !unreachable.contains(&rule) && !tests.contains(&format!("\"{rule}\"")) {
+                missing.push(rule);
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn a_bad_word_stream_is_refused() {
+    let good = words(&admit("@compute @workgroup_size(1) fn main() {}")).to_vec();
+    let refused = |words: &[u32]| finish::finish(words).map(|_| ()).unwrap_err().rule;
+    assert_eq!(refused(&[]), "translation");
+    let mut with = good.clone();
+    with.push(2 << 16);
+    assert_eq!(refused(&with), "translation");
+    let mut with = good.clone();
+    with.splice(5..5, [(2 << 16) | 17, 5]);
+    assert_eq!(refused(&with), "capability");
+    let mut with = good.clone();
+    with.splice(5..5, [(2 << 16) | 10, 0]);
+    assert_eq!(refused(&with), "extension");
+    // A branch to a block that ends in OpUnreachable.
+    let mut with = good;
+    with.extend([(2 << 16) | 249, 1, (2 << 16) | 248, 1, (1 << 16) | 255]);
+    assert_eq!(refused(&with), "unreachable");
+}
+
+#[test]
+fn an_unreached_block_is_admitted() {
+    let module = admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+         fn f(x: u32) -> u32 { if x > 1u { return 1u; } else { return 2u; } }",
+        "o[0] = f(o[1]);",
+    ));
+    assert!(!words(&module).is_empty());
+}
+
+#[test]
+fn the_interface_is_reflected() {
+    let module = admit(
+        "struct P { a: vec4f, tail: array<vec4u> }
+         @group(1) @binding(2) var<storage, read_write> p: P;
+         @group(0) @binding(0) var d: texture_depth_2d;
+         @group(0) @binding(1) var c: sampler_comparison;
+         @group(0) @binding(2) var cube: texture_cube<f32>;
+         @group(0) @binding(3) var s: sampler;
+         @group(0) @binding(4) var i: texture_storage_2d_array<r32uint, write>;
+         @group(3) @binding(9) var<uniform> unused: vec4f;
+         var<workgroup> w: array<u32, 5>;
+         @compute @workgroup_size(4, 2, 1) fn go() {
+             w[p.tail[0].x] = 1u;
+             p.a.x = textureSampleCompareLevel(d, c, vec2f(), 0.5)
+                 + textureSampleLevel(cube, s, vec3f(), 0.0).x;
+             textureStore(i, vec2i(), 0, vec4u());
+         }",
+    );
+    assert!(module.entry(ModuleStage::Compute, "main").is_none());
+    assert!(module.entry(ModuleStage::Vertex, "go").is_none());
+    let stage = module.entry(ModuleStage::Compute, "go").unwrap();
+    let view = stage.view();
+    assert_eq!(view.workgroup, [4, 2, 1]);
+    assert_eq!(view.shared, 32);
+    assert!(view.admitted && !view.draw_parameters);
+    let slots: Vec<_> = view
+        .slots
+        .iter()
+        .map(|s| (s.set, s.binding, s.access, s.min_size))
+        .collect();
+    let texture = |view, sample| Access::Texture { view, sample };
+    assert_eq!(
+        slots,
+        [
+            (0, 0, texture(ViewKind::D2, SampleKind::Depth), 0),
+            (0, 1, Access::ComparisonSampler, 0),
+            (0, 2, texture(ViewKind::Cube, SampleKind::Float), 0),
+            (0, 3, Access::Sampler, 0),
+            (
+                0,
+                4,
+                Access::StorageTexture {
+                    view: ViewKind::D2Array,
+                    format: TexelFormat::R32Uint
+                },
+                0
+            ),
+            // One element of the runtime array is required, not only the fixed part.
+            (1, 2, Access::ReadWrite, 32),
+        ]
+    );
+    assert_eq!(view.samplings, [((0, 0), (0, 1)), ((0, 2), (0, 3))]);
+}
+
+/// The corrections of `finish` and the guards of `rewrite` exist because naga's writer leaves
+/// these open. When this fails after an upgrade, review what the new writer emits, then the
+/// corrections (DECISIONS.md #64).
+#[test]
+fn naga_still_needs_the_corrections() {
+    let raw = |source: &str| {
+        let module = wgsl(source);
+        emit(
+            &module,
+            &validate(&module).unwrap(),
+            &module.entry_points[0],
+        )
+        .unwrap()
+    };
+    let has = |words: &[u32], instruction: &[u32]| {
+        words.windows(instruction.len()).any(|w| w == instruction)
+    };
+    let draw = [(2 << 16) | 17, 4427];
+    // SPIR-V's BaseInstance is only reachable through the SPIR-V front end's built-ins.
+    let mut module = wgsl(
+        "@vertex fn main(@builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+             return vec4f(f32(i));
+         }",
+    );
+    module.entry_points[0].function.arguments[0].binding =
+        Some(naga::Binding::BuiltIn(naga::BuiltIn::BaseInstance));
+    let written = emit(
+        &module,
+        &validate(&module).unwrap(),
+        &module.entry_points[0],
+    )
+    .unwrap();
+    assert!(
+        !has(&written, &draw),
+        "naga now declares DrawParameters itself"
+    );
+    let admitted = admit_module(&module);
+    assert!(has(words(&admitted), &draw));
+    assert!(
+        admitted
+            .entry(ModuleStage::Vertex, "main")
+            .unwrap()
+            .view()
+            .draw_parameters
+    );
+
+    let source = compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32, 4>;
+         var<workgroup> w: array<u32, 4>;",
+        "o[0] = w[o[1]] << o[2];",
+    );
+    // Whether an array that a workgroup pointer leads to has an ArrayStride.
+    let decorated = |words: &[u32]| {
+        words
+            .windows(4)
+            .filter(|w| w[0] == ((4 << 16) | 32) && w[2] == 4)
+            .any(|pointer| has(words, &[(4 << 16) | 71, pointer[3], 6]))
+    };
+    assert!(
+        decorated(&raw(&source)),
+        "naga no longer lays out workgroup arrays"
+    );
+    assert!(!decorated(words(&admit(&source))));
+
+    // OpShiftLeftLogical whose count is no OpBitwiseAnd.
+    let masked = |words: &[u32]| {
+        let count = words
+            .windows(5)
+            .find(|w| w[0] == ((5 << 16) | 196))
+            .unwrap()[4];
+        words
+            .windows(5)
+            .any(|w| w[0] == ((5 << 16) | 199) && w[2] == count)
+    };
+    assert!(!masked(&raw(&source)), "naga now masks shift counts");
+    assert!(masked(words(&admit(&source))));
+}
+
+/// The exact shape of one module that needs every guard, so that any change of the writer is
+/// seen: buffer and array indices, division, float to integer, a shift, a loop, a texel load
+/// and workgroup memory.
+#[test]
+fn the_writer_output_is_known() {
+    let module = admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<i32>;
+         @group(0) @binding(1) var<storage, read> f: array<f32>;
+         @group(0) @binding(2) var t: texture_2d<f32>;
+         var<workgroup> w: array<i32, 4>;",
+        "for (var i = 0; i < o[3]; i++) { w[i] = i32(textureLoad(t, vec2i(i), i).x); }
+         o[1] = i32(f[2]) / o[0] << u32(w[o[2]]);",
+    ));
+    // FNV-1a over the words.
+    let hash = words(&module)
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, w| {
+            (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3)
+        });
+    assert_eq!(
+        (words(&module).len(), hash),
+        (876, 4_584_415_457_713_237_906),
+        "the SPIR-V writer changed"
+    );
+}
+
+/// The registry's own binaries that naga can read are inside the subset.
+#[test]
+fn registry_modules_are_in_the_subset() {
+    for bytes in [
+        &include_bytes!("../../shaders/reduce.spv")[..],
+        include_bytes!("../../shaders/scanblock.spv"),
+        include_bytes!("../../shaders/particle.spv"),
+        include_bytes!("../../shaders/texsample.spv"),
+        include_bytes!("../../shaders/texstore.spv"),
+        include_bytes!("../../shaders/quadPS.spv"),
+        include_bytes!("../../shaders/particleVS.spv"),
+    ] {
+        admit_module(&spirv(bytes));
+    }
+}
+
+#[test]
+fn stages_compare_by_content() {
+    let source = "@compute @workgroup_size(1) fn a() {} @compute @workgroup_size(2) fn b() {}";
+    let (first, second) = (admit(source), admit(source));
+    let entry = |m: &AdmittedModule, name| m.entry(ModuleStage::Compute, name).unwrap();
+    assert_eq!(entry(&first, "a"), entry(&second, "a"));
+    assert_ne!(entry(&first, "a"), entry(&first, "b"));
+    assert_eq!(entry(&first, "b").name(), c"b");
+}

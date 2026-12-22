@@ -8,6 +8,15 @@
 mod convert;
 #[cfg(feature = "wgpu")]
 mod gpu;
+#[cfg(all(test, feature = "native"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod mutants;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(feature = "native")]
@@ -77,12 +86,47 @@ object!(BufferObj, Buffer, NullId);
 object!(TextureObj, Texture, NullId);
 object!(TextureViewObj, TextureView);
 object!(SamplerObj, Sampler);
-object!(ShaderModuleObj, ShaderModule);
 object!(BindGroupLayoutObj, BindGroupLayout);
 object!(BindGroupObj, BindGroup);
 object!(PipelineLayoutObj, PipelineLayout);
 object!(RenderPipelineObj, RenderPipeline);
 object!(ComputePipelineObj, ComputePipeline);
+
+/// A shader module as its backend keeps it.
+#[derive(Debug, Clone)]
+pub(crate) enum ShaderModuleObj {
+    #[cfg(feature = "native")]
+    Native(NativeShader),
+    #[cfg(feature = "wgpu")]
+    Wgpu(wgpu::ShaderModule),
+    Null,
+}
+
+/// What the native leaf takes: a reviewed binary, or a module its admission wrote.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone)]
+pub(crate) enum NativeShader {
+    Trusted(pragma_rhi_vk::TrustedModule),
+    Admitted(pragma_rhi_vk::AdmittedModule),
+}
+
+#[cfg(feature = "native")]
+fn native_shader(
+    source: ShaderSource<'_>,
+    module: Option<&naga::Module>,
+) -> Result<NativeShader, RhiError> {
+    let ShaderSource::SpirV(words) = source else {
+        return Err(RhiError::UntrustedShader);
+    };
+    if let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words) {
+        return Ok(NativeShader::Trusted(trusted));
+    }
+    // Only a registry binary has no naga module.
+    let module = module.ok_or(RhiError::UntrustedShader)?;
+    pragma_rhi_vk::AdmittedModule::new(module)
+        .map(NativeShader::Admitted)
+        .map_err(|refused| crate::screen::rejected(refused.rule, refused.message))
+}
 
 /// How a buffer is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,25 +636,31 @@ impl DeviceBackend {
         &mut self,
         label: Option<&str>,
         source: ShaderSource<'_>,
-        module: Result<&naga::Module, &str>,
+        parsed: &crate::shader::ParsedShader,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => {
-                let module = module.map_err(|why| RhiError::Shader {
+                if parsed.draw_parameters {
+                    return Err(crate::screen::rejected(
+                        "draw-parameters",
+                        "the wgpu provider has no first vertex or instance in a shader; read \
+                         SV_VulkanVertexID or SV_VulkanInstanceID",
+                    ));
+                }
+                let module = parsed.module.as_ref().map_err(|why| RhiError::Shader {
                     message: format!("the wgpu provider cannot take this module: {why}"),
                     location: None,
                 })?;
-                device.create_shader_module(label, module).map(Obj::Wgpu)
+                device
+                    .create_shader_module(label, module)
+                    .map(ShaderModuleObj::Wgpu)
             }
             #[cfg(feature = "native")]
-            Self::Native(_) => match source {
-                ShaderSource::SpirV(words) => pragma_rhi_vk::TrustedModule::find(words)
-                    .map(|module| Obj::Native(u64::from(module.index())))
-                    .ok_or(RhiError::UntrustedShader),
-                _ => Err(RhiError::UntrustedShader),
-            },
-            Self::Null(_) => Ok(Obj::Null(())),
+            Self::Native(_) => {
+                native_shader(source, parsed.module.as_deref().ok()).map(ShaderModuleObj::Native)
+            }
+            Self::Null(_) => Ok(ShaderModuleObj::Null),
         }
     }
 
@@ -764,19 +814,23 @@ impl DeviceBackend {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
                 layout: wgpu_of(layout)?.clone(),
-                vertex: wgpu_of(vertex)?.clone(),
-                fragment: fragment.map(wgpu_of).transpose()?.cloned(),
+                vertex: wgpu_shader(vertex)?.clone(),
+                fragment: fragment.map(wgpu_shader).transpose()?.cloned(),
                 key: key.clone(),
             }),
             #[cfg(feature = "native")]
-            Self::Native(d) => native_render::pipeline(
-                d,
-                native_id(layout)?,
-                native_render::trusted(vertex)?,
-                fragment.map(native_render::trusted).transpose()?,
-                key,
-            )
-            .map(RenderJob::Native),
+            Self::Native(d) => {
+                use pragma_rhi_vk::ModuleStage::{Fragment, Vertex};
+                let vertex = native_render::stage(vertex, Vertex, &key.vertex)?;
+                let fragment = match (fragment, &key.fragment) {
+                    (Some(module), Some(key)) => {
+                        Some(native_render::stage(module, Fragment, &key.stage)?)
+                    }
+                    _ => None,
+                };
+                native_render::pipeline(d, native_id(layout)?, vertex, fragment, key)
+                    .map(RenderJob::Native)
+            }
             Self::Null(_) => Ok(RenderJob::Null),
         }
     }
@@ -794,12 +848,13 @@ impl DeviceBackend {
                 context: device.context().clone(),
                 label: label.map(str::to_owned),
                 layout: wgpu_of(layout)?.clone(),
-                module: wgpu_of(module)?.clone(),
+                module: wgpu_shader(module)?.clone(),
                 key: key.clone(),
             }),
             #[cfg(feature = "native")]
             Self::Native(d) => {
-                let module = native_render::trusted(module)?;
+                let module =
+                    native_render::stage(module, pragma_rhi_vk::ModuleStage::Compute, &key.stage)?;
                 d.create_compute_pipeline(native_id(layout)?, module)
                     .map(ComputeJob::Native)
                     .map_err(native_error)
@@ -1069,6 +1124,14 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
         Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
         other => RhiError::backend(other.to_string()),
+    }
+}
+#[cfg(feature = "wgpu")]
+fn wgpu_shader(obj: &ShaderModuleObj) -> Result<&wgpu::ShaderModule, RhiError> {
+    if let ShaderModuleObj::Wgpu(module) = obj {
+        Ok(module)
+    } else {
+        Err(wrong_backend())
     }
 }
 #[cfg(feature = "native")]

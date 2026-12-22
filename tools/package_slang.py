@@ -89,3 +89,21 @@ for stem in ("reduce", "scanblock", "scanadd", "particle", "clampargs", "texsamp
         sys.exit(f"Unreviewed {stem} SPIR-V")
     if (out / f"{stem}.json").read_text() != (source / f"{stem}.json").read_text():
         sys.exit(f"Unreviewed {stem} reflection")
+
+# Reproduce the application shaders of the admission tests (DECISIONS.md #64). A line of an
+# `.args` file is one run of the compiler.
+source = pathlib.Path("crates/pragma_rhi/tests/shaders")
+out = root / "admission"
+outputs = set()
+for path in sorted(source.glob("*.slang")):
+    (out / path.stem).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, out / path.name)
+    for line in path.with_suffix(".args").read_text().splitlines():
+        args = line.split()
+        subprocess.run([compiler, *args], cwd=out, check=True, timeout=30, capture_output=True)
+        name = args[args.index("-o") + 1]
+        outputs.add(source / name)
+        if (out / name).read_bytes() != (source / name).read_bytes():
+            sys.exit(f"Unreviewed {name}")
+if outputs != set(source.rglob("*.spv")):
+    sys.exit("A test shader binary without a source")

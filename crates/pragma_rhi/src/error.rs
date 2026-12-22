@@ -29,9 +29,9 @@ pub enum RhiError {
     /// The selected native provider does not implement this operation yet.
     #[error("unsupported native operation: {0}")]
     NativeUnsupported(&'static str),
-    /// The native provider only admits the reviewed modules of its registry; this module is
-    /// not one of them (DECISIONS.md #53).
-    #[error("shader module is not in the native trusted-module registry")]
+    /// The native provider takes no WGSL, only SPIR-V (DECISIONS.md #64). A SPIR-V module it
+    /// refuses is [`RhiError::ShaderRejected`].
+    #[error("the native provider takes SPIR-V shader modules only")]
     UntrustedShader,
     /// The native queue wait failed with this Vulkan result. Recreate the device.
     #[error("native queue wait failed ({0}), device epoch closed")]
@@ -116,6 +116,17 @@ pub enum RhiError {
         message: String,
         /// Where in the WGSL source, when the error has a location (SPIR-V errors have none).
         location: Option<SourceLocation>,
+    },
+    /// A SPIR-V module was refused before or during translation, by a named rule: its size or
+    /// structure on every provider, or the subset the native provider admits
+    /// (`docs/architecture.md`, "Shader admission").
+    #[error("shader module refused by rule `{rule}`: {message}")]
+    #[non_exhaustive]
+    ShaderRejected {
+        /// The rule that refused the module, a stable short name such as `module-size`.
+        rule: &'static str,
+        /// What broke the rule.
+        message: String,
     },
     /// A pipeline's shader does not fit the rest of its descriptor: a missing entry point, a
     /// binding missing from the pipeline layout or of another type, a vertex input without an
