@@ -240,3 +240,22 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Declare the sampler `NonFiltering` and create it with nearest filters.
 - **Verify.** `*_filtering`, `hazards_and_filtering_are_checked`.
 - **Status.** open.
+
+## V5b part B entries (native rendering)
+
+### L-25 Registry binaries are described by the registry, not by naga
+
+- **Change.** In a build with the `native` feature, a SPIR-V binary of the trusted registry is
+  reflected from the registry on every provider (DECISIONS.md #59). wgpu returns
+  `RhiError::Shader` from `create_shader_module` for a registry binary naga rejects
+  (`quadVS`) or reads differently (`gradient`, whose storage texture naga takes as
+  read-write; the registry says write-only). `colorVS` is refused by every provider because
+  it reads push constants. A build without `native` still reflects through naga, so its null
+  provider rejects the binaries naga cannot read.
+- **Affects.** wgpu users of the `gradient` binary; code that creates `colorVS` through the
+  facade.
+- **Rework.** Declare `gradient`'s storage texture write-only and use it on the native
+  provider; replace `colorVS` with `colorUniformVS` and pass the matrix and scale in a
+  uniform buffer at set 0, binding 0.
+- **Verify.** `registry_and_naga_reflection_agree`, `trusted_stages_reflect_from_the_registry`.
+- **Status.** open.
