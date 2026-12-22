@@ -7,6 +7,8 @@
 //! Changing a binary, its reflection or its interface requires another disassembly and bounds
 //! review (docs/architecture.md, "V5a trusted modules").
 
+use crate::{SampleKind, TexelFormat, ViewKind};
+
 /// How a module accesses one binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -23,6 +25,62 @@ pub enum Access {
     Sampler,
     /// A two-dimensional `rgba8` storage image the module only writes.
     StorageImage,
+    /// A sampled view of an admitted module.
+    Texture {
+        /// The view's dimension.
+        view: ViewKind,
+        /// What it reads; [`SampleKind::Float`] also takes an unfilterable binding.
+        sample: SampleKind,
+    },
+    /// A sampler that compares.
+    ComparisonSampler,
+    /// A storage view of an admitted module.
+    StorageTexture {
+        /// The view's dimension.
+        view: ViewKind,
+        /// The texel format.
+        format: TexelFormat,
+    },
+}
+
+/// What pipelines and draws are checked against, for registry and admitted modules alike.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View<'a> {
+    pub(crate) stage: ModuleStage,
+    pub(crate) workgroup: [u32; 3],
+    pub(crate) slots: &'a [Slot],
+    pub(crate) samplings: &'a [Sampling],
+    pub(crate) inputs: &'a [(u32, Scalar)],
+    pub(crate) outputs: &'a [(u32, Scalar)],
+    /// Components of each input and output; for a registry module, of its varyings only.
+    pub(crate) input_widths: &'a [u8],
+    pub(crate) output_widths: &'a [u8],
+    pub(crate) push_bytes: u32,
+    /// Bytes of workgroup memory; zero for registry modules, reviewed to be within limits.
+    pub(crate) shared: u32,
+    pub(crate) draw_parameters: bool,
+    pub(crate) cube_array: bool,
+    /// Whether the module is an application's.
+    pub(crate) admitted: bool,
+}
+
+impl View<'_> {
+    /// Fits no pipeline.
+    pub(crate) const NONE: View<'static> = View {
+        stage: ModuleStage::Compute,
+        workgroup: [u32::MAX; 3],
+        slots: &[],
+        samplings: &[],
+        inputs: &[],
+        outputs: &[],
+        input_widths: &[],
+        output_widths: &[],
+        push_bytes: u32::MAX,
+        shared: u32::MAX,
+        draw_parameters: false,
+        cube_array: false,
+        admitted: true,
+    };
 }
 
 /// One binding of a trusted module.
@@ -328,6 +386,33 @@ impl TrustedModule {
     /// The reviewed host interface.
     pub fn interface(self) -> Interface {
         self.entry().interface
+    }
+
+    pub(crate) fn view(self) -> View<'static> {
+        let interface = self.interface();
+        // The reviewed varyings are a color, or a texture coordinate and an instance.
+        let widths = |list: &[(u32, Scalar)]| -> &'static [u8] {
+            if list == QUAD_VARYINGS {
+                &[2, 1]
+            } else {
+                &[4, 4]
+            }
+        };
+        View {
+            stage: interface.stage,
+            workgroup: interface.workgroup,
+            slots: interface.slots,
+            samplings: interface.samplings,
+            inputs: interface.inputs,
+            outputs: interface.outputs,
+            input_widths: widths(interface.inputs),
+            output_widths: widths(interface.outputs),
+            push_bytes: interface.push_bytes,
+            shared: 0,
+            draw_parameters: matches!(self.name(), "quadVS"),
+            cube_array: false,
+            admitted: false,
+        }
     }
 
     /// The reviewed SPIR-V words, for passing the module to a front end.

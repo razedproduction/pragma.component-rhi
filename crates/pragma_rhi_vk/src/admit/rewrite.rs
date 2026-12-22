@@ -1,0 +1,747 @@
+//! The subset, and the rewrite that leaves no expression with an undefined result.
+//!
+//! Both are one walk: every type, expression and statement is matched against what is allowed,
+//! and anything else is refused, so a construct a later naga adds is outside the subset until
+//! someone lists it here.
+//!
+//! The rewrite adds what naga's writer leaves open:
+//!
+//! - a shift by the operand's width or more is poison in SPIR-V: the count is masked to 5 bits,
+//!   as WGSL defines it;
+//! - `OpConvertFToS` and `OpConvertFToU` of a value out of range is undefined behaviour: naga
+//!   clamps with `FClamp`, whose result for a NaN is undefined, so a NaN becomes zero first.
+//!   The test for it reads the bits, because `x != x` may be folded away.
+//!
+//! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
+//! drop the layout decorations Vulkan refuses there.
+
+use naga::{
+    AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal,
+    Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner, VectorSize,
+};
+
+use super::{MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, refuse};
+
+const INTERNAL: &str = "the module refers to something it does not contain";
+
+/// The rules that need no validated module; run before validation, because naga's own words
+/// for the same defects do not name a rule.
+pub(super) fn subset(module: &Module) -> Result<(), Rejection> {
+    if !module.overrides.is_empty() {
+        return refuse("specialization-constant", "specialization constants");
+    }
+    for (_, ty) in module.types.iter() {
+        check_type(&ty.inner)?;
+    }
+    for (_, expr) in module.global_expressions.iter() {
+        match expr {
+            Expression::Literal(literal) => check_literal(*literal)?,
+            Expression::Constant(_)
+            | Expression::ZeroValue(_)
+            | Expression::Compose { .. }
+            | Expression::Splat { .. } => {}
+            _ => return refuse("constant-expression", "a constant that is computed"),
+        }
+    }
+    for (_, var) in module.global_variables.iter() {
+        match var.space {
+            AddressSpace::Uniform
+            | AddressSpace::Storage { .. }
+            | AddressSpace::Handle
+            | AddressSpace::WorkGroup
+            | AddressSpace::Private => {}
+            AddressSpace::Immediate => return refuse("push-constants", "push constants"),
+            _ => return refuse("address-space", format!("{:?} memory", var.space)),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn rewrite(
+    module: &Module,
+    info: &naga::valid::ModuleInfo,
+) -> Result<Module, Rejection> {
+    check_expansion(module)?;
+    let mut memory = 0u32;
+    let mut out = module.clone();
+    out.functions = Arena::new();
+    for (_, var) in module.global_variables.iter() {
+        if var.space == AddressSpace::Private {
+            add_variable(module, var.ty, &mut memory)?;
+        }
+    }
+    let mut whole_workgroup_array = false;
+    for (handle, function) in module.functions.iter() {
+        let new = Rewriter::new(module, function, &info[handle], &mut memory)?
+            .run(&mut whole_workgroup_array)?;
+        out.functions.append(new, Span::UNDEFINED);
+    }
+    for (index, entry) in out.entry_points.iter_mut().enumerate() {
+        entry.function = Rewriter::new(
+            module,
+            &entry.function,
+            info.get_entry_point(index),
+            &mut memory,
+        )?
+        .run(&mut whole_workgroup_array)?;
+    }
+    if !whole_workgroup_array {
+        separate_workgroup_arrays(&mut out);
+    }
+    Ok(out)
+}
+
+/// Bounds what a driver compiles, which inlines every call: a chain of functions that each
+/// call the previous one twice doubles with every link.
+fn check_expansion(module: &Module) -> Result<(), Rejection> {
+    // Validation proved that a function calls only earlier ones.
+    let mut costs: Vec<usize> = Vec::with_capacity(module.functions.len());
+    let mut total = 0usize;
+    for function in module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|e| &e.function))
+    {
+        let mut cost = function.expressions.len();
+        let mut pending = vec![&function.body];
+        while let Some(block) = pending.pop() {
+            cost = cost.saturating_add(block.len());
+            for statement in block.iter() {
+                match statement {
+                    Statement::Block(inner) => pending.push(inner),
+                    Statement::If { accept, reject, .. } => pending.extend([accept, reject]),
+                    Statement::Switch { cases, .. } => {
+                        pending.extend(cases.iter().map(|case| &case.body));
+                    }
+                    Statement::Loop {
+                        body, continuing, ..
+                    } => pending.extend([body, continuing]),
+                    Statement::Call { function, .. } => {
+                        let callee = costs.get(function.index()).copied().unwrap_or(usize::MAX);
+                        cost = cost.saturating_add(callee);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        costs.push(cost);
+        total = total.max(cost);
+    }
+    if total > MAX_EXPANDED {
+        return refuse(
+            "expanded-size",
+            format!("a function of {total} operations with its calls, at most {MAX_EXPANDED}"),
+        );
+    }
+    Ok(())
+}
+
+/// Gives every workgroup array a type no buffer shares: a name makes a naga type distinct.
+/// Not done when a shader copies such an array whole, whose other side has the shared type.
+fn separate_workgroup_arrays(module: &mut Module) {
+    let mut number = 0u32;
+    for (_, var) in module.global_variables.iter_mut() {
+        if var.space != AddressSpace::WorkGroup {
+            continue;
+        }
+        let Ok(ty) = module.types.get_handle(var.ty) else {
+            continue;
+        };
+        if matches!(ty.inner, TypeInner::Array { .. }) {
+            let inner = ty.inner.clone();
+            number = number.saturating_add(1);
+            var.ty = module.types.insert(
+                Type {
+                    name: Some(format!("pragma workgroup {number}")),
+                    inner,
+                },
+                Span::UNDEFINED,
+            );
+        }
+    }
+}
+
+fn add_variable(module: &Module, ty: Handle<Type>, total: &mut u32) -> Result<(), Rejection> {
+    let size = module
+        .types
+        .get_handle(ty)
+        .ok()
+        .and_then(|ty| ty.inner.try_size(module.to_ctx()))
+        .unwrap_or(u32::MAX);
+    *total = total.saturating_add(size);
+    if size > MAX_VARIABLE || *total > MAX_VARIABLES {
+        return refuse(
+            "variable-size",
+            format!(
+                "a variable of {size} bytes, {total} in all; at most {MAX_VARIABLE} and {MAX_VARIABLES}"
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn check_scalar(scalar: naga::Scalar) -> Result<(), Rejection> {
+    match (scalar.kind, scalar.width) {
+        (ScalarKind::Bool, _) | (ScalarKind::Sint | ScalarKind::Uint | ScalarKind::Float, 4) => {
+            Ok(())
+        }
+        _ => refuse(
+            "scalar-width",
+            format!("{:?} of {} bytes", scalar.kind, scalar.width),
+        ),
+    }
+}
+
+fn check_type(ty: &TypeInner) -> Result<(), Rejection> {
+    match ty {
+        TypeInner::Scalar(scalar)
+        | TypeInner::Vector { scalar, .. }
+        | TypeInner::Matrix { scalar, .. }
+        | TypeInner::Atomic(scalar)
+        | TypeInner::ValuePointer { scalar, .. } => check_scalar(*scalar),
+        TypeInner::Array {
+            size: ArraySize::Constant(_) | ArraySize::Dynamic,
+            ..
+        }
+        | TypeInner::Pointer { .. }
+        | TypeInner::Struct { .. }
+        | TypeInner::Sampler { .. } => Ok(()),
+        TypeInner::Image { class, .. } => match class {
+            naga::ImageClass::Sampled { multi: true, .. }
+            | naga::ImageClass::Depth { multi: true } => {
+                refuse("multisampled-texture", "a multisampled texture")
+            }
+            naga::ImageClass::External => refuse("type", "an external texture"),
+            _ => Ok(()),
+        },
+        TypeInner::BindingArray { .. } => refuse("descriptor-array", "an array of descriptors"),
+        other => refuse("type", format!("{other:?}")),
+    }
+}
+
+fn check_literal(literal: Literal) -> Result<(), Rejection> {
+    match literal {
+        Literal::F32(_) | Literal::U32(_) | Literal::I32(_) | Literal::Bool(_) => Ok(()),
+        _ => refuse("scalar-width", format!("{literal:?}")),
+    }
+}
+
+/// Where an old expression's replacement starts (what was inserted for it included) and is.
+#[derive(Clone, Copy)]
+struct Place {
+    first: Handle<Expression>,
+    at: Handle<Expression>,
+}
+
+struct Rewriter<'a> {
+    module: &'a Module,
+    old: &'a Function,
+    info: &'a naga::valid::FunctionInfo,
+    new: Arena<Expression>,
+    places: Vec<Place>,
+    shift_mask: Handle<Expression>,
+    magnitude: Handle<Expression>,
+    infinity: Handle<Expression>,
+    zero: Handle<Expression>,
+}
+
+type Expr = Handle<Expression>;
+
+impl<'a> Rewriter<'a> {
+    fn new(
+        module: &'a Module,
+        old: &'a Function,
+        info: &'a naga::valid::FunctionInfo,
+        memory: &mut u32,
+    ) -> Result<Self, Rejection> {
+        for (_, var) in old.local_variables.iter() {
+            add_variable(module, var.ty, memory)?;
+        }
+        let mut new = Arena::new();
+        let mut literal = |l| new.append(Expression::Literal(l), Span::UNDEFINED);
+        let (shift_mask, magnitude, infinity, zero) = (
+            literal(Literal::U32(31)),
+            literal(Literal::U32(0x7fff_ffff)),
+            literal(Literal::U32(0x7f80_0000)),
+            literal(Literal::F32(0.0)),
+        );
+        Ok(Self {
+            module,
+            old,
+            info,
+            new,
+            places: Vec::with_capacity(old.expressions.len()),
+            shift_mask,
+            magnitude,
+            infinity,
+            zero,
+        })
+    }
+
+    fn run(mut self, whole_workgroup_array: &mut bool) -> Result<Function, Rejection> {
+        for (_, expr) in self.old.expressions.iter() {
+            let before = self.new.len();
+            let expr = self.expression(expr, whole_workgroup_array)?;
+            let at = self.add(expr);
+            let first = self
+                .new
+                .range_from(before)
+                .first_and_last()
+                .map_or(at, |(first, _)| first);
+            self.places.push(Place { first, at });
+        }
+        let mut locals = self.old.local_variables.clone();
+        for (_, var) in locals.iter_mut() {
+            var.init = self.option(var.init)?;
+        }
+        let body = self.block(&self.old.body, whole_workgroup_array)?;
+        Ok(Function {
+            name: self.old.name.clone(),
+            arguments: self.old.arguments.clone(),
+            result: self.old.result.clone(),
+            local_variables: locals,
+            expressions: self.new,
+            named_expressions: Default::default(),
+            body,
+            diagnostic_filter_leaf: self.old.diagnostic_filter_leaf,
+        })
+    }
+
+    fn add(&mut self, expr: Expression) -> Expr {
+        self.new.append(expr, Span::UNDEFINED)
+    }
+
+    fn place(&self, old: Expr) -> Result<Place, Rejection> {
+        self.places
+            .get(old.index())
+            .copied()
+            .map_or_else(|| refuse("validation", INTERNAL), Ok)
+    }
+
+    fn at(&self, old: Expr) -> Result<Expr, Rejection> {
+        Ok(self.place(old)?.at)
+    }
+
+    fn option(&self, old: Option<Expr>) -> Result<Option<Expr>, Rejection> {
+        old.map(|e| self.at(e)).transpose()
+    }
+
+    fn list(&self, old: &[Expr]) -> Result<Vec<Expr>, Rejection> {
+        old.iter().map(|e| self.at(*e)).collect()
+    }
+
+    fn type_of(&self, old: Expr) -> &TypeInner {
+        self.info[old].ty.inner_with(&self.module.types)
+    }
+
+    fn splat(&mut self, value: Expr, size: Option<VectorSize>) -> Expr {
+        match size {
+            Some(size) => self.add(Expression::Splat { size, value }),
+            None => value,
+        }
+    }
+
+    fn binary(&mut self, op: BinaryOperator, left: Expr, right: Expr) -> Expr {
+        self.add(Expression::Binary { op, left, right })
+    }
+
+    /// `value`, with every NaN component replaced by zero.
+    fn without_nan(&mut self, value: Expr, size: Option<VectorSize>) -> Expr {
+        let bits = self.add(Expression::As {
+            expr: value,
+            kind: ScalarKind::Uint,
+            convert: None,
+        });
+        let mask = self.splat(self.magnitude, size);
+        let magnitude = self.binary(BinaryOperator::And, bits, mask);
+        let infinity = self.splat(self.infinity, size);
+        let condition = self.binary(BinaryOperator::Greater, magnitude, infinity);
+        let accept = self.splat(self.zero, size);
+        self.add(Expression::Select {
+            condition,
+            accept,
+            reject: value,
+        })
+    }
+
+    /// Whether every component of a constant offset is within what Vulkan guarantees.
+    fn small_offset(&self, offset: Expr) -> bool {
+        // An expression refers to earlier ones, so the walk is finite; the budget keeps a
+        // chain of composites from repeating its parts.
+        let mut budget = 64u32;
+        let mut pending = vec![(false, offset)];
+        while let Some((global, handle)) = pending.pop() {
+            let Some(left) = budget.checked_sub(1) else {
+                return false;
+            };
+            budget = left;
+            let arena = if global {
+                &self.module.global_expressions
+            } else {
+                &self.old.expressions
+            };
+            match arena.try_get(handle) {
+                Ok(Expression::Literal(Literal::I32(-8..=7)) | Expression::ZeroValue(_)) => {}
+                Ok(Expression::Constant(constant)) => {
+                    match self.module.constants.try_get(*constant) {
+                        Ok(constant) => pending.push((true, constant.init)),
+                        Err(_) => return false,
+                    }
+                }
+                Ok(Expression::Splat { value, .. }) => pending.push((global, *value)),
+                Ok(Expression::Compose { components, .. }) => {
+                    pending.extend(components.iter().map(|c| (global, *c)));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether `pointer` points at a whole array in workgroup memory.
+    fn is_workgroup_array(&self, pointer: Expr) -> bool {
+        matches!(
+            self.type_of(pointer),
+            TypeInner::Pointer { base, space: AddressSpace::WorkGroup }
+                if self.module.types.get_handle(*base)
+                    .is_ok_and(|ty| matches!(ty.inner, TypeInner::Array { .. }))
+        )
+    }
+
+    fn expression(
+        &mut self,
+        expr: &Expression,
+        whole_workgroup_array: &mut bool,
+    ) -> Result<Expression, Rejection> {
+        use Expression as E;
+        Ok(match *expr {
+            E::Literal(literal) => {
+                check_literal(literal)?;
+                E::Literal(literal)
+            }
+            E::Constant(_)
+            | E::ZeroValue(_)
+            | E::FunctionArgument(_)
+            | E::GlobalVariable(_)
+            | E::LocalVariable(_)
+            | E::CallResult(_)
+            | E::AtomicResult { .. } => expr.clone(),
+            E::Compose { ty, ref components } => E::Compose {
+                ty,
+                components: self.list(components)?,
+            },
+            E::Access { base, index } => E::Access {
+                base: self.at(base)?,
+                index: self.at(index)?,
+            },
+            E::AccessIndex { base, index } => E::AccessIndex {
+                base: self.at(base)?,
+                index,
+            },
+            E::Splat { size, value } => E::Splat {
+                size,
+                value: self.at(value)?,
+            },
+            E::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => E::Swizzle {
+                size,
+                vector: self.at(vector)?,
+                pattern,
+            },
+            E::Load { pointer } => {
+                *whole_workgroup_array |= self.is_workgroup_array(pointer);
+                E::Load {
+                    pointer: self.at(pointer)?,
+                }
+            }
+            E::ImageSample {
+                image,
+                sampler,
+                gather,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                clamp_to_edge: false,
+            } => {
+                use naga::SampleLevel as L;
+                if let Some(offset) = offset
+                    && !self.small_offset(offset)
+                {
+                    return refuse(
+                        "texel-offset",
+                        "a texel offset outside -8..=7, the range every device has",
+                    );
+                }
+                E::ImageSample {
+                    image: self.at(image)?,
+                    sampler: self.at(sampler)?,
+                    gather,
+                    coordinate: self.at(coordinate)?,
+                    array_index: self.option(array_index)?,
+                    offset: self.option(offset)?,
+                    level: match level {
+                        L::Auto => L::Auto,
+                        L::Zero => L::Zero,
+                        L::Exact(e) => L::Exact(self.at(e)?),
+                        L::Bias(e) => L::Bias(self.at(e)?),
+                        L::Gradient { x, y } => L::Gradient {
+                            x: self.at(x)?,
+                            y: self.at(y)?,
+                        },
+                    },
+                    depth_ref: self.option(depth_ref)?,
+                    clamp_to_edge: false,
+                }
+            }
+            E::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample: None,
+                level,
+            } => E::ImageLoad {
+                image: self.at(image)?,
+                coordinate: self.at(coordinate)?,
+                array_index: self.option(array_index)?,
+                sample: None,
+                level: self.option(level)?,
+            },
+            E::ImageQuery { image, query } => E::ImageQuery {
+                image: self.at(image)?,
+                query: match query {
+                    naga::ImageQuery::Size { level } => naga::ImageQuery::Size {
+                        level: self.option(level)?,
+                    },
+                    other => other,
+                },
+            },
+            E::Unary { op, expr } => E::Unary {
+                op,
+                expr: self.at(expr)?,
+            },
+            E::Binary { op, left, right } => {
+                let (value, mut count) = (self.at(left)?, self.at(right)?);
+                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+                    let size = vector_size(self.type_of(right));
+                    let mask = self.splat(self.shift_mask, size);
+                    count = self.binary(BinaryOperator::And, count, mask);
+                }
+                E::Binary {
+                    op,
+                    left: value,
+                    right: count,
+                }
+            }
+            E::Select {
+                condition,
+                accept,
+                reject,
+            } => E::Select {
+                condition: self.at(condition)?,
+                accept: self.at(accept)?,
+                reject: self.at(reject)?,
+            },
+            E::Derivative { axis, ctrl, expr } => E::Derivative {
+                axis,
+                ctrl,
+                expr: self.at(expr)?,
+            },
+            E::Relational { fun, argument } => E::Relational {
+                fun,
+                argument: self.at(argument)?,
+            },
+            E::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                arg3,
+            } => E::Math {
+                fun,
+                arg: self.at(arg)?,
+                arg1: self.option(arg1)?,
+                arg2: self.option(arg2)?,
+                arg3: self.option(arg3)?,
+            },
+            E::As {
+                expr,
+                kind,
+                convert,
+            } => {
+                let mut value = self.at(expr)?;
+                let from = self.type_of(expr);
+                let float = from.scalar_kind() == Some(ScalarKind::Float);
+                let size = vector_size(from);
+                if float && convert.is_some() && matches!(kind, ScalarKind::Sint | ScalarKind::Uint)
+                {
+                    value = self.without_nan(value, size);
+                }
+                E::As {
+                    expr: value,
+                    kind,
+                    convert,
+                }
+            }
+            E::ArrayLength(pointer) => E::ArrayLength(self.at(pointer)?),
+            ref other => {
+                let text = format!("{other:?}");
+                let name = text.split([' ', '(']).next().unwrap_or_default();
+                return refuse("instruction", format!("the {name} operation"));
+            }
+        })
+    }
+
+    fn block(&self, block: &Block, whole: &mut bool) -> Result<Block, Rejection> {
+        let mut out = Block::with_capacity(block.len());
+        for statement in block.iter() {
+            out.push(self.statement(statement, whole)?, Span::UNDEFINED);
+        }
+        Ok(out)
+    }
+
+    fn statement(&self, statement: &Statement, whole: &mut bool) -> Result<Statement, Rejection> {
+        use Statement as S;
+        Ok(match *statement {
+            S::Emit(ref range) => match range.first_and_last() {
+                // What was inserted for an expression sits right before it.
+                Some((first, last)) => S::Emit(Range::new_from_bounds(
+                    self.place(first)?.first,
+                    self.at(last)?,
+                )),
+                None => S::Block(Block::new()),
+            },
+            S::Block(ref block) => S::Block(self.block(block, whole)?),
+            S::If {
+                condition,
+                ref accept,
+                ref reject,
+            } => S::If {
+                condition: self.at(condition)?,
+                accept: self.block(accept, whole)?,
+                reject: self.block(reject, whole)?,
+            },
+            S::Switch {
+                selector,
+                ref cases,
+            } => S::Switch {
+                selector: self.at(selector)?,
+                cases: cases
+                    .iter()
+                    .map(|case| {
+                        Ok(SwitchCase {
+                            value: case.value,
+                            body: self.block(&case.body, whole)?,
+                            fall_through: case.fall_through,
+                        })
+                    })
+                    .collect::<Result<_, Rejection>>()?,
+            },
+            S::Loop {
+                ref body,
+                ref continuing,
+                break_if,
+            } => S::Loop {
+                body: self.block(body, whole)?,
+                continuing: self.block(continuing, whole)?,
+                break_if: self.option(break_if)?,
+            },
+            S::Break => S::Break,
+            S::Continue => S::Continue,
+            S::Return { value } => S::Return {
+                value: self.option(value)?,
+            },
+            S::Kill => S::Kill,
+            S::ControlBarrier(barrier) => S::ControlBarrier(check_barrier(barrier)?),
+            S::MemoryBarrier(barrier) => S::MemoryBarrier(check_barrier(barrier)?),
+            S::Store { pointer, value } => {
+                *whole |= self.is_workgroup_array(pointer);
+                S::Store {
+                    pointer: self.at(pointer)?,
+                    value: self.at(value)?,
+                }
+            }
+            S::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => S::ImageStore {
+                image: self.at(image)?,
+                coordinate: self.at(coordinate)?,
+                array_index: self.option(array_index)?,
+                value: self.at(value)?,
+            },
+            S::Atomic {
+                pointer,
+                fun,
+                value,
+                result,
+            } => {
+                use naga::AtomicFunction as A;
+                S::Atomic {
+                    pointer: self.at(pointer)?,
+                    fun: match fun {
+                        A::Exchange { compare } => A::Exchange {
+                            compare: self.option(compare)?,
+                        },
+                        other => other,
+                    },
+                    value: self.at(value)?,
+                    result: self.option(result)?,
+                }
+            }
+            S::Call {
+                function,
+                ref arguments,
+                result,
+            } => {
+                for argument in arguments {
+                    // SPIR-V takes only whole variables as pointer arguments.
+                    let pointer = matches!(
+                        self.type_of(*argument),
+                        TypeInner::Pointer { .. } | TypeInner::ValuePointer { .. }
+                    );
+                    let variable = matches!(
+                        self.old.expressions.try_get(*argument),
+                        Ok(Expression::LocalVariable(_)
+                            | Expression::GlobalVariable(_)
+                            | Expression::FunctionArgument(_))
+                    );
+                    if pointer && !variable {
+                        return refuse("pointer-argument", "a pointer into a variable is passed");
+                    }
+                }
+                S::Call {
+                    function,
+                    arguments: self.list(arguments)?,
+                    result: self.option(result)?,
+                }
+            }
+            ref other => {
+                let text = format!("{other:?}");
+                let name = text.split([' ', '(']).next().unwrap_or_default();
+                return refuse("instruction", format!("the {name} statement"));
+            }
+        })
+    }
+}
+
+fn check_barrier(barrier: naga::Barrier) -> Result<naga::Barrier, Rejection> {
+    if barrier.contains(naga::Barrier::SUB_GROUP) {
+        return refuse("subgroup", "a subgroup barrier");
+    }
+    Ok(barrier)
+}
+
+const fn vector_size(ty: &TypeInner) -> Option<VectorSize> {
+    match ty {
+        TypeInner::Vector { size, .. } => Some(*size),
+        _ => None,
+    }
+}

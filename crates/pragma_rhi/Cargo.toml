@@ -28,7 +28,7 @@ smallvec = { workspace = true }
 pragma_core = { workspace = true, features = ["jobs", "graph", "async"] }
 thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
-naga = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in", "spv-in"] }
 pollster = { workspace = true, optional = true }
 raw-window-handle = { workspace = true }
 bitflags = { workspace = true }

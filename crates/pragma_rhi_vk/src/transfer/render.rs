@@ -5,7 +5,8 @@
 use super::dispatch::{Bound, Command};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
 use super::{Device, Error, NEXT, next_id};
-use crate::registry::{Access, ModuleStage, Scalar, TrustedModule};
+use crate::admit::StageModule;
+use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -332,7 +333,7 @@ impl<'a> VertexBufferSpec<'a> {
     }
 }
 
-/// A graphics pipeline of registry stages.
+/// A graphics pipeline of registry or admitted stages.
 /// ```
 /// use pragma_rhi_vk::{RenderPipelineSpec, TrustedModule};
 /// let vertex = TrustedModule::named("particleVS").ok_or("missing")?;
@@ -340,15 +341,15 @@ impl<'a> VertexBufferSpec<'a> {
 /// assert_eq!(spec.samples, 1);
 /// # Ok::<(), &str>(())
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RenderPipelineSpec<'a> {
     /// The pipeline layout's id.
     pub layout: u64,
     /// The vertex stage.
-    pub vertex: TrustedModule,
+    pub vertex: StageModule,
     /// The fragment stage, if color or per-fragment work is needed.
-    pub fragment: Option<TrustedModule>,
+    pub fragment: Option<StageModule>,
     /// Vertex buffer slots.
     pub buffers: &'a [VertexBufferSpec<'a>],
     /// Primitive topology.
@@ -373,10 +374,10 @@ pub struct RenderPipelineSpec<'a> {
 
 impl RenderPipelineSpec<'_> {
     /// A vertex-only pipeline with one sample and no attachments yet.
-    pub const fn new(layout: u64, vertex: TrustedModule) -> Self {
+    pub fn new(layout: u64, vertex: impl Into<StageModule>) -> Self {
         Self {
             layout,
-            vertex,
+            vertex: vertex.into(),
             fragment: None,
             buffers: &[],
             topology: Topology::TriangleList,
@@ -468,8 +469,8 @@ pub struct PassSpec {
 #[derive(PartialEq, Eq)]
 struct PipelineKey {
     layout: u64,
-    vertex: TrustedModule,
-    fragment: Option<TrustedModule>,
+    vertex: StageModule,
+    fragment: Option<StageModule>,
     buffers: Vec<(u32, bool, Vec<VertexAttributeSpec>)>,
     topology: Topology,
     strip_wide: Option<bool>,
@@ -718,19 +719,16 @@ impl Device {
     fn check_stage(
         &self,
         layout: u64,
-        module: TrustedModule,
+        module: &StageModule,
         expected: ModuleStage,
     ) -> Result<(), Error> {
-        let interface = module.interface();
+        let interface = module.view();
         if interface.stage != expected || interface.push_bytes != 0 {
             return Err(Error::Interface(
                 "a module that is not this stage, or needs push constants",
             ));
         }
-        if !self.adapter.draw_parameters && needs_draw_parameters(&module.words()) {
-            return Err(Error::Unavailable);
-        }
-        self.check_interface(layout, module, |stages| {
+        self.check_interface(layout, interface, |stages| {
             if expected == ModuleStage::Vertex {
                 stages.vertex
             } else {
@@ -777,7 +775,7 @@ impl Device {
                 locations |= bit;
             }
         }
-        for (location, scalar) in spec.vertex.interface().inputs {
+        for (location, scalar) in spec.vertex.view().inputs {
             let fed = spec
                 .buffers
                 .iter()
@@ -810,15 +808,38 @@ impl Device {
         if spec.strip_wide.is_some() && !strip {
             return Err(Error::Interface("primitive restart needs a strip topology"));
         }
-        let outputs = spec.fragment.map_or(&[][..], |m| m.interface().outputs);
-        let inputs = spec.fragment.map_or(&[][..], |m| m.interface().inputs);
-        if inputs
-            .iter()
-            .any(|input| !spec.vertex.interface().outputs.contains(input))
-        {
-            return Err(Error::Interface(
-                "a fragment input the vertex stage does not write",
-            ));
+        let vertex = spec.vertex.view();
+        let fragment = spec.fragment.as_ref().map(StageModule::view);
+        let outputs = fragment.map_or(&[][..], |v| v.outputs);
+        if let Some(fragment) = fragment {
+            let written = || vertex.outputs.iter().zip(vertex.output_widths);
+            // Without maintenance4 the types of both sides must be equal.
+            if fragment
+                .inputs
+                .iter()
+                .zip(fragment.input_widths)
+                .any(|input| !written().any(|output| output == input))
+            {
+                return Err(Error::Interface(
+                    "a fragment input the vertex stage does not write with the same type",
+                ));
+            }
+            let limits = self.adapter.props.limits;
+            let storage = fragment
+                .slots
+                .iter()
+                .filter(|s| s.access == Access::ReadOnly);
+            if outputs
+                .iter()
+                .any(|(at, _)| *at >= limits.max_fragment_output_attachments)
+                || outputs.len().saturating_add(storage.count())
+                    > usize::try_from(limits.max_fragment_combined_output_resources)
+                        .unwrap_or(usize::MAX)
+            {
+                return Err(Error::Interface(
+                    "more fragment outputs and storage buffers than the device allows",
+                ));
+            }
         }
         let mut signature = Signature {
             colors: [None; MAX_COLOR],
@@ -890,16 +911,16 @@ impl Device {
         if !self.adapter.robust {
             return Err(Error::Unavailable);
         }
-        self.check_stage(spec.layout, spec.vertex, ModuleStage::Vertex)?;
-        if let Some(fragment) = spec.fragment {
+        self.check_stage(spec.layout, &spec.vertex, ModuleStage::Vertex)?;
+        if let Some(fragment) = &spec.fragment {
             self.check_stage(spec.layout, fragment, ModuleStage::Fragment)?;
         }
         self.check_vertex_input(spec)?;
         let signature = self.check_targets(spec)?;
         let key = PipelineKey {
             layout: spec.layout,
-            vertex: spec.vertex,
-            fragment: spec.fragment,
+            vertex: spec.vertex.clone(),
+            fragment: spec.fragment.clone(),
             buffers: spec
                 .buffers
                 .iter()
@@ -1054,12 +1075,17 @@ impl Device {
             vk::DynamicState::BLEND_CONSTANTS,
         ]);
         let words = [
-            Some(spec.vertex.words()),
-            spec.fragment.map(TrustedModule::words),
+            Some(spec.vertex.code()),
+            spec.fragment.as_ref().map(StageModule::code),
+        ];
+        let names = [
+            spec.vertex.name(),
+            spec.fragment.as_ref().map_or(c"main", StageModule::name),
         ];
         let mut modules = [vk::ShaderModule::null(); 2];
-        // SAFETY: the words are reviewed registry binaries (never the caller's) whose stage,
-        // bindings, inputs and outputs were checked against this layout, the vertex buffers
+        // SAFETY: the words are reviewed registry binaries, or were written by the admission
+        // from validated modules with their bounds checks (never the caller's); their stage,
+        // capabilities, bindings, inputs and outputs were checked against this layout, the vertex buffers
         // and the targets; the layout and the compatible render pass are live. Every borrowed
         // array lives through the calls, and the temporary shader modules (null when unused)
         // are destroyed once the pipeline exists or failed.
@@ -1074,15 +1100,16 @@ impl Device {
                     }
                 }
                 let [vs, fs] = modules;
-                let stage = |module, kind| {
+                let [vertex_name, fragment_name] = names;
+                let stage = |module, kind, name| {
                     vk::PipelineShaderStageCreateInfo::default()
                         .module(module)
                         .stage(kind)
-                        .name(c"main")
+                        .name(name)
                 };
                 let both = [
-                    stage(vs, vk::ShaderStageFlags::VERTEX),
-                    stage(fs, vk::ShaderStageFlags::FRAGMENT),
+                    stage(vs, vk::ShaderStageFlags::VERTEX, vertex_name),
+                    stage(fs, vk::ShaderStageFlags::FRAGMENT, fragment_name),
                 ];
                 let stages = both
                     .get(..if spec.fragment.is_some() { 2 } else { 1 })
@@ -1544,7 +1571,7 @@ impl Device {
             .pipelines
             .get(&state.pipeline.ok_or(ABSENT)?)
             .ok_or(Error::ForeignOwner)?;
-        let modules = [Some(pipeline.key.vertex), pipeline.key.fragment];
+        let modules = [Some(&pipeline.key.vertex), pipeline.key.fragment.as_ref()];
         let sets = self.check_bindings(
             pipeline.key.layout,
             bound,
@@ -1552,8 +1579,8 @@ impl Device {
         )?;
         // A subresource the pass renders to cannot also be read by its draws.
         for module in modules.iter().flatten() {
-            for slot in module.interface().slots {
-                if slot.access != Access::Sampled {
+            for slot in module.view().slots {
+                if !matches!(slot.access, Access::Sampled | Access::Texture { .. }) {
                     continue;
                 }
                 let view = self.dispatch.bound_view(sets, bound, slot)?;
@@ -1801,11 +1828,6 @@ impl Device {
     }
 }
 
-/// Whether the binary declares the `DrawParameters` capability (`OpCapability` 4427).
-fn needs_draw_parameters(words: &[u32]) -> bool {
-    words.windows(2).any(|w| w == [0x0002_0011, 4427])
-}
-
 fn blend_state(target: ColorTargetSpec) -> vk::PipelineColorBlendAttachmentState {
     let state = vk::PipelineColorBlendAttachmentState::default().color_write_mask(
         vk::ColorComponentFlags::from_raw(u32::from(target.write_mask)),
@@ -2024,10 +2046,10 @@ impl Device {
                         .pipelines
                         .get(&pipeline.ok_or(ABSENT)?)
                         .ok_or(Error::ForeignOwner)?;
-                    let modules = [Some(pipeline.key.vertex), pipeline.key.fragment];
+                    let modules = [Some(&pipeline.key.vertex), pipeline.key.fragment.as_ref()];
                     for module in modules.iter().flatten() {
-                        for slot in module.interface().slots {
-                            if slot.access != Access::Sampled {
+                        for slot in module.view().slots {
+                            if !matches!(slot.access, Access::Sampled | Access::Texture { .. }) {
                                 continue;
                             }
                             let view = self.dispatch.bound_view(usize::MAX, &bound, slot)?;
@@ -2489,7 +2511,7 @@ mod tests {
         let module = |name| TrustedModule::named(name).ok_or(Error::Invalid);
         let targets = [Some(ColorTargetSpec::new(TexelFormat::Rgba8Unorm))];
         let mut spec = RenderPipelineSpec::new(layout, module("particleVS")?);
-        spec.fragment = Some(module("particlePS")?);
+        spec.fragment = Some(module("particlePS")?.into());
         spec.targets = &targets;
         change(&mut spec);
         d.create_render_pipeline(&spec)
