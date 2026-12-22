@@ -23,6 +23,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   (ledger L-25).
 - What native rendering refuses, and how instance and vertex indices differ between WGSL and
   Slang: ledger L-26 and L-27.
+- An indexed strip draw needs the pipeline's `strip_index_format` on every provider, the
+  null one included (ledger L-28).
 
 ### Fixed (V5b part B)
 

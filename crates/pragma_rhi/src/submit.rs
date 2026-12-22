@@ -1037,12 +1037,9 @@ impl<'d> Ctx<'d> {
                     let entry = self.draw_state(site, pipeline, &groups)?;
                     let (format, range) =
                         index.ok_or_else(|| site.fail("no index buffer is set"))?;
-                    if let Some(strip) = entry.meta.strip_index_format {
-                        site.check(strip == format, || {
-                            "the index format differs from the pipeline's strip_index_format"
-                                .to_owned()
-                        })?;
-                    }
+                    site.check(strip_format_fits(&entry.meta, format), || {
+                        STRIP_FORMAT.to_owned()
+                    })?;
                     let needed = u64::from(indices.end).saturating_mul(index_size(format));
                     site.check(needed <= range.size, || {
                         format!(
@@ -1070,12 +1067,9 @@ impl<'d> Ctx<'d> {
                     if indexed {
                         let (format, _) =
                             index.ok_or_else(|| site.fail("no index buffer is set"))?;
-                        if let Some(strip) = entry.meta.strip_index_format {
-                            site.check(strip == format, || {
-                                "the index format differs from the pipeline's strip_index_format"
-                                    .to_owned()
-                            })?;
-                        }
+                        site.check(strip_format_fits(&entry.meta, format), || {
+                            STRIP_FORMAT.to_owned()
+                        })?;
                     }
                     Self::check_vertices(site, &entry.meta, &vertex, 0, 0, false)?;
                     let target = self.buffer(*buffer)?;
@@ -1274,6 +1268,14 @@ impl<'d> Ctx<'d> {
             indirect,
         })
     }
+}
+
+const STRIP_FORMAT: &str =
+    "an indexed strip draw needs the pipeline's strip_index_format to be the index format";
+
+/// WebGPU's rule for indexed draws: a strip pipeline names the index format it is drawn with.
+fn strip_format_fits(meta: &PipelineMeta, format: IndexFormat) -> bool {
+    !meta.strip || meta.strip_index_format == Some(format)
 }
 
 const fn index_size(format: IndexFormat) -> u64 {

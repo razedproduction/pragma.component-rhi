@@ -292,3 +292,17 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Verify.** Draw with a non-zero `first_instance` and `first_vertex` and compare with the
   wgpu reference.
 - **Status.** open.
+
+### L-28 Indexed strip draws need the pipeline's `strip_index_format`
+
+- **Change.** A `draw_indexed` or `draw_indexed_indirect` of a strip pipeline whose
+  `strip_index_format` is `None`, or differs from the bound index format, is
+  `RhiError::InvalidCommand` on every provider, as WebGPU requires. The null provider
+  accepted the `None` case before; wgpu and native refused it at submission with
+  `RhiError::Backend`.
+- **Affects.** Code that draws indexed strips and leaves the format unset, in tests that run
+  on the null provider first of all.
+- **Rework.** Set `PrimitiveState::strip_index_format` to the format of the index buffer.
+- **Verify.** `null_requires_the_strip_index_format`, `native_strip_formats` and
+  `wgpu_strip_formats` in `crates/pragma_rhi/tests/render.rs`.
+- **Status.** open.

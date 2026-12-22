@@ -587,6 +587,97 @@ fn target_lists(d: &mut Device) -> Result {
     Ok(())
 }
 
+/// An indexed draw of a strip pipeline needs the pipeline's `strip_index_format`, as WebGPU
+/// requires: direct and indirect, on every provider.
+fn strip_formats(d: &mut Device) -> Result {
+    let s = Scene::new(d)?;
+    let vertex = module(
+        d,
+        include_bytes!("../../pragma_rhi_vk/shaders/colorUniformVS.spv"),
+    )?;
+    let fragment = module(d, include_bytes!("../../pragma_rhi_vk/shaders/colorPS.spv"))?;
+    let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[s.group_layout],
+    })?;
+    let index = buffer(d, BufferUsages::INDEX, &le(&[3, 4, 5]))?;
+    let args = buffer(d, BufferUsages::INDIRECT, &le(&[3, 1, 0, 0, 0]))?;
+    for format in [None, Some(IndexFormat::Uint16), Some(IndexFormat::Uint32)] {
+        let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout,
+            vertex: VertexState {
+                module: vertex,
+                entry_point: None,
+                buffers: &[VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &[
+                        VertexAttribute {
+                            format: VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        VertexAttribute {
+                            format: VertexFormat::Unorm8x4,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleStrip,
+                strip_index_format: format,
+                ..PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: fragment,
+                entry_point: None,
+                targets: &[Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))],
+            }),
+        })?;
+        for indirect in [false, true] {
+            let mut e = CommandEncoder::new(None);
+            {
+                let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+                    color_attachments: &[Some(RenderPassColorAttachment::clear(
+                        s.view,
+                        Color::new(0.0, 0.0, 1.0, 1.0),
+                    ))],
+                    ..RenderPassDescriptor::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, s.group, &[]);
+                pass.set_vertex_buffer(0, s.vertices, 0, None);
+                pass.set_index_buffer(index, IndexFormat::Uint32, 0, None);
+                if indirect {
+                    pass.draw_indexed_indirect(args, 0);
+                } else {
+                    pass.draw_indexed(0..3, 0, 0..1);
+                }
+            }
+            let got = d.submit([e.finish()]);
+            if format == Some(IndexFormat::Uint32) {
+                got?;
+            } else {
+                assert!(
+                    matches!(got, Err(RhiError::InvalidCommand { .. })),
+                    "{format:?} indirect={indirect}: {got:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn null_requires_the_strip_index_format() -> Result {
+    strip_formats(&mut device(Provider::Null)?)
+}
+
 /// Every provider refuses the same broken indirect draws and non-finite constants.
 #[test]
 fn null_rejects_broken_render_commands() -> Result {
@@ -659,3 +750,4 @@ providers!(
     compute_then_draw
 );
 providers!(native_target_lists, wgpu_target_lists, target_lists);
+providers!(native_strip_formats, wgpu_strip_formats, strip_formats);

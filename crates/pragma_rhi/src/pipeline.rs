@@ -371,7 +371,8 @@ pub enum Face {
 pub struct PrimitiveState {
     /// The topology.
     pub topology: PrimitiveTopology,
-    /// The index format of indexed strip draws (strip topologies only).
+    /// The index format of indexed strip draws (strip topologies only). An indexed draw of a
+    /// strip pipeline needs it, and its index buffer must have this format.
     pub strip_index_format: Option<IndexFormat>,
     /// The front face.
     pub front_face: FrontFace,
@@ -1175,6 +1176,8 @@ pub(crate) struct PipelineMeta {
     pub(crate) late_sizes: Vec<LateSize>,
     pub(crate) slots: Vec<VertexSlot>,
     pub(crate) strip_index_format: Option<IndexFormat>,
+    /// Whether the topology is a strip, which makes that format required by indexed draws.
+    pub(crate) strip: bool,
 }
 
 /// The buffer bindings of `entries` whose layout entry has no `min_binding_size`.
@@ -1242,6 +1245,7 @@ impl RenderKey {
                 })
                 .collect(),
             strip_index_format: self.primitive.strip_index_format,
+            strip: self.primitive.topology.is_strip(),
         }
     }
 }
