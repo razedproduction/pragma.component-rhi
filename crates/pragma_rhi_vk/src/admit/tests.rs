@@ -218,6 +218,17 @@ fn each_rule_refuses() {
             ),
         ),
         (
+            "loop-end",
+            "@fragment fn main(@location(0) x: f32) {
+                 loop { continuing { if x > 1.0 { discard; } break if x > 0.5; } }
+             }"
+            .into(),
+        ),
+        (
+            "loop-end",
+            "@fragment fn main(@location(0) x: f32) { loop { continuing { discard; } } }".into(),
+        ),
+        (
             "workgroup-layout",
             compute(
                 "struct S { a: u32, b: vec4u }
@@ -463,6 +474,49 @@ fn the_writer_is_given_what_it_can_write() {
         assert!(semantics);
     }
 
+    // An empty case before one that falls through: each leads to the next.
+    let mut module = wgsl(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32>;",
+        "switch o[0] {
+             case 0u: {} case 1u: { o[1] = 1u; } case 2u: { o[2] = 2u; } default: {}
+         }",
+    ));
+    for statement in module.entry_points[0].function.body.iter_mut() {
+        if let naga::Statement::Switch { cases, .. } = statement {
+            for case in &mut cases[..2] {
+                // WGSL ends every case with a `break`.
+                let end = case.body.len() - 1;
+                case.body.cull(end..);
+                case.fall_through = true;
+            }
+        }
+    }
+    let module = admit_module(&module);
+    let written = words(&module);
+    let [zero, one, two] = written
+        .windows(9)
+        .find(|w| w[0] == ((9 << 16) | 251))
+        .map(|w| [w[4], w[6], w[8]])
+        .unwrap();
+    let branches = |to| {
+        written
+            .windows(2)
+            .filter(|w| **w == [(2 << 16) | 249, to])
+            .count()
+    };
+    assert_eq!([zero, one, two].map(branches), [0, 1, 1]);
+
+    // Local and private memory of the types a buffer lays out, which only SPIR-V 1.4 allows.
+    let module = admit(&compute(
+        "struct S { a: u32, b: array<vec4u, 2>, m: mat3x3f }
+         @group(0) @binding(0) var<storage, read_write> o: array<S>;
+         var<private> p: S;
+         var<private> q: array<S, 3>;",
+        "var s = o[3]; var a: array<vec4u, 2> = s.b; a[o[0].a] = vec4u(1u); s.b = a;
+         p = s; q[o[1].a] = p; o[1] = q[o[2].a];",
+    ));
+    assert_eq!(words(&module)[1], 0x0001_0400);
+
     // A `continue` that skips nothing the end of the body reads.
     admit(&compute(
         "@group(0) @binding(0) var<storage, read_write> o: array<u32>;",
@@ -694,7 +748,7 @@ fn the_writer_output_is_known() {
         });
     assert_eq!(
         (words(&module).len(), hash),
-        (876, 8_071_669_650_350_715_538),
+        (876, 4_584_415_457_713_237_906),
         "the SPIR-V writer changed"
     );
 }

@@ -12,13 +12,16 @@
 //!   clamps with `FClamp`, whose result for a NaN is undefined, so a NaN becomes zero first.
 //!   The test for it reads the bits, because `x != x` may be folded away.
 //!
-//! It also corrects what naga's validator lets through and its writer turns into invalid SPIR-V
+//! It also corrects what naga's validator lets through and its writer gets wrong
 //! (found by `mutants.rs` of the facade):
 //!
+//! - a `switch` whose cases fall through after an empty case would run the wrong case: the
+//!   empty case gets a body;
 //! - a barrier over no memory becomes one over workgroup memory, which is stronger;
 //! - a vector composed of a named constant vector is composed of its components;
 //! - an array whose elements overlap, a constant vector that would need the same decomposition,
-//!   and a loop whose continuing block reads a value that a `continue` skipped are refused.
+//!   and a loop whose continuing block reads a value that a `continue` skipped, or discards,
+//!   are refused.
 //!
 //! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
 //! drop the layout decorations Vulkan refuses there.
@@ -796,24 +799,41 @@ impl<'a> Rewriter<'a> {
             S::Switch {
                 selector,
                 ref cases,
-            } => S::Switch {
-                selector: self.at(selector)?,
-                cases: cases
-                    .iter()
-                    .map(|case| {
-                        Ok(SwitchCase {
-                            value: case.value,
-                            body: self.block(&case.body, whole)?,
-                            fall_through: case.fall_through,
-                        })
-                    })
-                    .collect::<Result<_, Rejection>>()?,
-            },
+            } => {
+                let selector = self.at(selector)?;
+                // naga's writer counts only the cases it writes a block for when it looks up
+                // the one a case falls into, and it writes none for an empty case. So where a
+                // case with a body falls through, every case gets a body.
+                let falls = |case: &SwitchCase| case.fall_through && !case.body.is_empty();
+                let fill = cases.iter().any(falls);
+                let mut new = Vec::with_capacity(cases.len());
+                for case in cases {
+                    let mut body = self.block(&case.body, whole)?;
+                    if fill && body.is_empty() {
+                        body.push(S::Block(Block::new()), Span::UNDEFINED);
+                    }
+                    new.push(SwitchCase {
+                        value: case.value,
+                        body,
+                        fall_through: case.fall_through,
+                    });
+                }
+                S::Switch {
+                    selector,
+                    cases: new,
+                }
+            }
             S::Loop {
                 ref body,
                 ref continuing,
                 break_if,
             } => {
+                if continuing.iter().any(kills) {
+                    return refuse(
+                        "loop-end",
+                        "a discard in the part of a loop that leads back to its start",
+                    );
+                }
                 let new = self.block(body, whole)?;
                 self.mark_skipped(body);
                 S::Loop {
@@ -913,6 +933,29 @@ fn check_barrier(barrier: naga::Barrier) -> Result<naga::Barrier, Rejection> {
     } else {
         barrier
     })
+}
+
+/// Whether a statement may discard the fragment. In a continuing block SPIR-V forbids it: the
+/// branch back must be reached from everywhere in that block.
+fn kills(statement: &Statement) -> bool {
+    let mut pending = vec![statement];
+    while let Some(statement) = pending.pop() {
+        match statement {
+            Statement::Kill => return true,
+            Statement::Block(block) => pending.extend(block.iter()),
+            Statement::If { accept, reject, .. } => {
+                pending.extend(accept.iter().chain(reject.iter()));
+            }
+            Statement::Switch { cases, .. } => {
+                pending.extend(cases.iter().flat_map(|case| case.body.iter()));
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => pending.extend(body.iter().chain(continuing.iter())),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether a statement may continue the loop it is directly in.

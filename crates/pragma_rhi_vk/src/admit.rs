@@ -215,7 +215,9 @@ fn options() -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
     Options {
-        lang_version: (1, 5),
+        // naga lays out every array and structure, and later versions forbid that in function
+        // and private memory (VUID-StandaloneSpirv-None-10684).
+        lang_version: (1, 4),
         flags: WriterFlags::CLAMP_FRAG_DEPTH,
         bounds_check_policies: BoundsCheckPolicies {
             index: BoundsCheckPolicy::Restrict,
