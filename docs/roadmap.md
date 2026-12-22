@@ -1386,6 +1386,112 @@ weaker evidence until the memory is repaired.
   compile-checked only. `rhi_golden`, `rhi_sim` and Miri were not rerun. All results come
   from the machine with the faulty memory described above.
 
+### V5 shader admission review — 2026-12-22
+
+- Range `a00f27a..HEAD` on `codex/rhi-v5-shaders`, pushed, no PR. Finished in a cloud container
+  from the unverified snapshot `c1b4696`, which built and passed the workspace tests as it was.
+  No V5 checkbox is ticked here; that is the coordinator's.
+- Scope. The native provider takes application SPIR-V: it is screened, validated by naga,
+  guarded, validated again and written anew (DECISIONS #64). Subset, rules and limits:
+  `docs/architecture.md`, "Shader admission". Ledger: L-09, L-10, L-13 updated, L-29 and L-30
+  new.
+- API impact. Facade, additive: `RhiError::ShaderRejected`; semver-checks passes against
+  `a00f27a`. Leaf: `AdmittedModule`, `StageModule`, `Rejection`; two breaks (L-30). Unsafe
+  budget and unsafe sites unchanged.
+
+#### Accepted and refused
+
+- Accepted: vertex, fragment and compute stages in the subset; the renderer's `forward`,
+  `outline` and `mask` shaders; depth textures read as floats; comparison samplers on 2D and 2D
+  array depth textures; cube textures; 2D array textures, sampled and loaded; 3D textures by
+  rule, without a test on a driver.
+- Refused by one typed rule each: what the brief lists. Added because naga or its writer needs
+  it: `loop-exit`, `loop-scope`, `loop-end`, `type-layout`, `constant-expression`,
+  `workgroup-layout`, `graphics-workgroup`.
+- Blocked textures, and by which layer. Comparing and reading one depth texture in one entry
+  point: naga's front end, every provider. `Texture2DArray.Load` with a constant coordinate in a
+  module without an `int2` type: a panic in naga's front end, returned as `translator-panic`,
+  every provider. Arrays of cubes and 1D textures: the leaf's subset, because their capabilities
+  (SampledCubeArray, Sampled1D) are not in the approved list. Earlier commits of this branch
+  accepted both; that was removed.
+
+#### What the review found in naga 30.0.1
+
+| Defect | Seen on | Handling on native |
+|---|---|---|
+| A loop left from inside a `switch` is read as leaving the `switch`: it never ends. Slang writes this for a `continue`. | native and wgpu, a test that hung on lavapipe | refused, `loop-exit` |
+| A case that falls through after an empty case branches to the wrong case | mutant; writer code | repaired in the IR rewrite |
+| Types in function and private memory carry a layout, forbidden above SPIR-V 1.4 | mutants, then every shader with a local array or structure shared with a buffer | SPIR-V 1.4 is written |
+| Layouts in workgroup memory | mutants | removed from the words; `workgroup-layout` if a buffer shares the type |
+| Empty barriers, nested constant vectors | mutants | repaired |
+| Overlapping array elements, values skipped by `continue`, a discard at a loop's end | mutants | refused |
+
+wgpu uses the same front end and writer, so the first two remain on the reference provider.
+
+#### Changes beyond the letter of the approved design
+
+- The words pass drops member offsets and matrix strides of workgroup types, not only
+  `ArrayStride`: the same Vulkan rule forbids them.
+- `OpUnreachable` is refused in the source. One that naga writes itself stays when no branch
+  leads to its block; naga writes it after every selection whose arms all return.
+- `loop-exit` refuses ordinary Slang loops with `continue`. See the open questions.
+
+#### Checks
+
+In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe (Mesa 25.2.8, LLVM 20.1.2), validation layer
+1.3.275, `spirv-val` v2026.5 built from the commit CI pins. lavapipe is a software driver, not
+GPU evidence.
+
+- fmt with the fuzz workspace; clippy `-D warnings`, workspace, all targets and features: clean.
+- Workspace tests, all features: 387 passed, 88 ignored. Facade with none, native, wgpu and both:
+  131, 156, 133, 159 passed. No failure.
+- rustdoc `-D warnings`; MSRV 1.88 all targets (199 passed) and doctests (188); cargo-deny;
+  audit against the `layers.toml` of `a00f27a`; `package_slang.py`, with every test shader
+  reproduced byte for byte; `rhi_sim --null`: pass.
+- Miri on the leaf's lib: 38 passed, 15 ignored (Vulkan tests and other code Miri cannot run), in 697 s
+  with other work on the machine.
+- Native steps of `ci.yml` on lavapipe under synchronization validation: every test passes and
+  `check_validation.py` is clean for 12 of 13 logs. The `textures` log has four
+  `SYNC-HAZARD-WRITE-AFTER-WRITE` reports in `native_compressed`. `a00f27a` gives the same four
+  here, and passed hosted CI, which has layer 1.4.341. The cause was not looked into.
+- Operations with undefined results run on lavapipe against an oracle: NaN, infinities and
+  floats out of range to integers, shifts of 32 and more, division by zero and `MIN / -1`, indices
+  out of range in every kind of memory, texels outside an image: as documented.
+- `forward`, `outline` and `mask` drawn natively and on wgpu: 0 channels differ.
+- `rhi_golden --compare-vulkan`: pass. `rhi_golden --adapter lavapipe`: `textured` and `srgb`
+  differ from the goldens, which belong to the Mesa of the CI runner; `a00f27a` gives the same
+  hashes here.
+- Mutation sample: 17 seed modules, 1 to 3 changes each. Final code, random seeds 1000 to 8000 by
+  thousands, 2,000,000 mutants each: 16,000,000 mutants, 1,948,933 admitted, 210,425 distinct modules
+  written, summed over runs, **0 invalid**. The rest was refused, about 1% of all by a contained
+  panic in naga. Earlier runs found the defects above. CI runs 100,000 with seed 1.
+- Fuzz target `shaders`: 72,877 runs in 241 s on the final code, no crash.
+
+#### Gaps
+
+- Not run here, left to the owner's PC: GTX 650, guarded shaders against the registry's
+  `particle` cost, admission time per module, the Null bench gate. Windows was not built.
+- Hosted CI has not run on this branch. The mutation step adds a release build of the facade's
+  tests; this took five minutes here on four cores, and the job's limit is 30 minutes.
+- The shift mask is proven by the words written only: lavapipe masks counts itself, so removing
+  the guard fails no driver test. Removing the NaN, division, index, buffer or image guard does.
+  Removing loop bounding or workgroup zeroing was not tried.
+- `spirv-val` proves validity, not meaning. The fall-through and `loop-exit` defects gave valid
+  modules; there may be others of that kind in naga that no test here has met.
+- A wait for a submission passes `u64::MAX` to `vkWaitSemaphores` (`transfer.rs`), unchanged as
+  agreed: with an endless shader on a driver that does not reset, it does not return.
+- Undefined values from derivatives, GLSL.std.450 domain errors and data races stay, as
+  documented.
+
+#### Open questions
+
+1. `continue` is common, and `loop-exit` refuses it in most Slang loops. Is a rewrite of the
+   source by consumers acceptable, or should naga be fixed upstream, or the shape be rewritten
+   before naga reads it? The last changes the approved design, so it was not done.
+2. Should wgpu and null refuse `loop-exit` too? A shader that hangs is accepted there today.
+3. Should arrays of cubes be added to the capability list? The renderer may want them for point
+   light shadows.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
