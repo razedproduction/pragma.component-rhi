@@ -1,0 +1,17 @@
+refused.slang -entry push_constant -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/push_constant.spv -depfile deps
+refused.slang -entry specialization -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/specialization.spv -depfile deps
+refused.slang -entry int64 -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/int64.spv -depfile deps
+refused.slang -entry int16 -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/int16.spv -depfile deps
+refused.slang -entry float16 -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/float16.spv -depfile deps
+refused.slang -entry float64 -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/float64.spv -depfile deps
+refused.slang -entry subgroup -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/subgroup.spv -depfile deps
+refused.slang -entry descriptor_array -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/descriptor_array.spv -depfile deps
+refused.slang -entry unbounded_array -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/unbounded_array.spv -depfile deps
+refused.slang -entry physical_pointer -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/physical_pointer.spv -depfile deps
+refused.slang -entry formatless_image -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/formatless_image.spv -depfile deps
+refused.slang -entry multisampled -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/multisampled.spv -depfile deps
+refused.slang -entry one_dimensional -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/one_dimensional.spv -depfile deps
+refused.slang -entry cube_array -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/cube_array.spv -depfile deps
+refused.slang -entry image_atomic -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/image_atomic.spv -depfile deps
+refused.slang -entry draw_parameters -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/draw_parameters.spv -depfile deps
+refused.slang -entry vertex_write -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/vertex_write.spv -depfile deps

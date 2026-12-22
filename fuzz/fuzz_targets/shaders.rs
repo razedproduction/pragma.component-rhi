@@ -57,7 +57,9 @@ fn decode(data: &[u8]) -> Option<Vec<u32>> {
 fuzz_target!(|data: &[u8]| {
     hook();
     let Some(words) = decode(data) else { return };
-    let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    let adapter = Instance::new(&InstanceDescriptor::null())
+        .adapters()
+        .remove(0);
     let mut device = adapter
         .request_device(&DeviceDescriptor::default())
         .expect("a null device");

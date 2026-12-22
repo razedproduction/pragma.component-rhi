@@ -15,11 +15,17 @@ use super::{NativeShader, native_shader};
 use crate::RhiError;
 use crate::shader::{ShaderSource, parse};
 
-const SEEDS: [&[u8]; 10] = [
+const SEEDS: [&[u8]; 16] = [
     include_bytes!("../../tests/shaders/forward.spv"),
     include_bytes!("../../tests/shaders/outline.spv"),
     include_bytes!("../../tests/shaders/mask.spv"),
     include_bytes!("../../tests/shaders/edge.spv"),
+    include_bytes!("../../tests/shaders/kinds/read_depth.spv"),
+    include_bytes!("../../tests/shaders/kinds/compare_layers.spv"),
+    include_bytes!("../../tests/shaders/kinds/read_cube.spv"),
+    include_bytes!("../../tests/shaders/kinds/read_layers.spv"),
+    include_bytes!("../../tests/shaders/kinds/outside.spv"),
+    include_bytes!("../../tests/shaders/refused/draw_parameters.spv"),
     include_bytes!("../../../pragma_rhi_vk/shaders/reduce.spv"),
     include_bytes!("../../../pragma_rhi_vk/shaders/particle.spv"),
     include_bytes!("../../../pragma_rhi_vk/shaders/texsample.spv"),
@@ -217,6 +223,19 @@ fn every_admitted_mutant_is_valid_spirv() {
         start.elapsed().as_secs(),
     );
     assert!(get(&checked) > total / 100, "too few mutants were admitted");
-    let shown = &invalid[..invalid.len().min(8)];
-    assert!(invalid.is_empty(), "{shown:#?}");
+    // One module for each kind of message, whose ids and lines differ from case to case.
+    let mut kinds = std::collections::BTreeMap::new();
+    for (path, text) in invalid {
+        let kind: String = text
+            .chars()
+            .filter(|c| !c.is_ascii_digit())
+            .take(120)
+            .collect();
+        kinds
+            .entry(kind)
+            .or_insert_with(Vec::new)
+            .push((path, text));
+    }
+    let shown: Vec<_> = kinds.values().map(|of| (of.len(), &of[0])).collect();
+    assert!(shown.is_empty(), "{shown:#?}");
 }

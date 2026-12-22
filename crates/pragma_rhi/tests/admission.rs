@@ -20,6 +20,13 @@ const FORWARD: &[u8] = include_bytes!("shaders/forward.spv");
 const OUTLINE: &[u8] = include_bytes!("shaders/outline.spv");
 const MASK: &[u8] = include_bytes!("shaders/mask.spv");
 const EDGE: &[u8] = include_bytes!("shaders/edge.spv");
+/// A construct of `refused.slang` or a texture kind of `kinds.slang`, one entry point each.
+macro_rules! shaders {
+    ($directory:literal: $($name:literal $value:expr),+ $(,)?) => {
+        [$(($name, include_bytes!(concat!("shaders/", $directory, "/", $name, ".spv")) as &[u8], $value)),+]
+    };
+}
+
 const QUAD_VS: &[u8] = include_bytes!("../../pragma_rhi_vk/shaders/quadVS.spv");
 
 fn device(provider: Provider) -> Result<Device> {
@@ -212,6 +219,37 @@ fn null_refuses_structure_and_keeps_the_rest() -> Result {
     Ok(())
 }
 
+/// A module cut anywhere is refused with an error. Only a cut before the first entry point
+/// leaves a module, an empty one, which the native provider refuses too.
+fn refuses_cuts(provider: Provider) -> Result {
+    let mut d = device(provider)?;
+    for bytes in [FORWARD, OUTLINE, MASK, EDGE] {
+        let all = words(bytes);
+        for part in 0..48 {
+            // A prime step, so that the cuts fall inside instructions and between them.
+            let length = (part * all.len() / 48 + part * 7) % all.len();
+            if let Ok(rest) = spirv(&mut d, &all[..length]) {
+                assert_eq!(provider, Provider::Null, "{length}");
+                assert!(d.shader_module_info(rest)?.entry_points.is_empty());
+            }
+        }
+        assert_ne!(rule(spirv(&mut d, &all[..all.len() - 1])), "accepted");
+        assert_eq!(rule(spirv(&mut d, &all)), "accepted");
+    }
+    Ok(())
+}
+
+#[test]
+fn null_refuses_cut_modules() -> Result {
+    refuses_cuts(Provider::Null)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_refuses_cut_modules() -> Result {
+    refuses_cuts(Provider::Native)
+}
+
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_names_the_rule() -> Result {
@@ -219,10 +257,32 @@ fn native_names_the_rule() -> Result {
     for bytes in [FORWARD, OUTLINE, MASK, EDGE, QUAD_VS] {
         module(&mut d, bytes)?;
     }
-    // Geometry, and variable pointers.
-    for capability in [2, 4442] {
+    // Geometry, linkage and variable pointers.
+    for (capability, expected) in [(2, "capability"), (5, "linkage"), (4442, "pointer")] {
         let words = with_capability(MASK, capability);
-        assert_eq!(rule(spirv(&mut d, &words)), "capability");
+        assert_eq!(rule(spirv(&mut d, &words)), expected);
+    }
+    let cases = shaders!("refused":
+        "push_constant" "push-constants",
+        "specialization" "specialization-constant",
+        "int64" "scalar-width",
+        "int16" "scalar-width",
+        "float16" "scalar-width",
+        "float64" "scalar-width",
+        "subgroup" "subgroup",
+        "descriptor_array" "descriptor-array",
+        "unbounded_array" "descriptor-array",
+        "physical_pointer" "pointer",
+        "formatless_image" "formatless-storage-image",
+        "multisampled" "multisampled-texture",
+        "one_dimensional" "capability",
+        "cube_array" "texture-dimension",
+        "image_atomic" "image-atomic",
+        "vertex_write" "graphics-storage",
+        "draw_parameters" "accepted",
+    );
+    for (name, bytes, expected) in cases {
+        assert_eq!(rule(spirv(&mut d, &words(bytes))), expected, "{name}");
     }
     let wgsl = d.create_shader_module(&ShaderModuleDescriptor {
         label: None,
@@ -412,6 +472,290 @@ fn native_stays_inside_the_binding() -> Result {
         &[(kinds[0], whole(short)), (kinds[1], part(64))],
     )?;
     assert!(dispatch(&mut d, pipeline, bound, [1, 1, 1]).is_err());
+    Ok(())
+}
+
+/// A pipeline and a group over bindings with these numbers.
+fn numbered(
+    d: &mut Device,
+    shader: ShaderModule,
+    entry: &str,
+    list: &[(u32, BindingType, BindingResource)],
+) -> Result<(ComputePipeline, BindGroup)> {
+    let entries: Vec<_> = list
+        .iter()
+        .map(|(binding, ty, _)| BindGroupLayoutEntry {
+            binding: *binding,
+            visibility: ShaderStages::COMPUTE,
+            ty: *ty,
+        })
+        .collect();
+    let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &entries,
+    })?;
+    let entries: Vec<_> = list
+        .iter()
+        .map(|(binding, _, resource)| BindGroupEntry {
+            binding: *binding,
+            resource: *resource,
+        })
+        .collect();
+    let group = d.create_bind_group(
+        layout,
+        &BindGroupDescriptor {
+            label: None,
+            entries: &entries,
+        },
+    )?;
+    Ok((compute(d, shader, entry, layout)?, group))
+}
+
+/// A square texture of two texels a side; layer `n` of a colour one holds the red value `n`.
+fn small(d: &mut Device, format: TextureFormat, layers: u32) -> Result<Texture> {
+    let depth = format == TextureFormat::Depth32Float;
+    let size = Extent3d {
+        width: 2,
+        height: 2,
+        depth_or_array_layers: layers,
+    };
+    let texture = d.create_texture(&TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::TEXTURE_BINDING
+            | if depth {
+                TextureUsages::RENDER_ATTACHMENT
+            } else {
+                TextureUsages::COPY_DST | TextureUsages::COPY_SRC | TextureUsages::STORAGE_BINDING
+            },
+    })?;
+    let mut e = CommandEncoder::new(None);
+    for layer in 0..layers {
+        if depth {
+            let view = d.create_texture_view(
+                texture,
+                &TextureViewDescriptor {
+                    dimension: Some(TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            // 0.5 in the first layer, 0.75 in the second.
+            let value = if layer == 0 { 0.5 } else { 0.75 };
+            e.begin_render_pass(&RenderPassDescriptor {
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(value),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        } else {
+            let source = buffer(
+                d,
+                BufferUsages::COPY_SRC,
+                &le(&[0xff00_0000 | layer; 4 * 64]),
+            )?;
+            e.copy_buffer_to_texture(
+                TexelCopyBufferInfo {
+                    buffer: source,
+                    layout: TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                },
+                Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    d.submit([e.finish()])?;
+    Ok(texture)
+}
+
+/// Depth textures, comparison samplers, cube and array textures: which are accepted, and what
+/// they read. The two that are not are refused by naga's front end, on every provider.
+#[allow(clippy::too_many_lines)]
+fn texture_kinds(provider: Provider) -> Result {
+    use TextureViewDimension as V;
+    let mut d = device(provider)?;
+    let blocked = shaders!("kinds":
+        "compare_and_read" "Invalid access into expression",
+        "read_layers_constant" "translator-panic",
+    );
+    for (name, bytes, expected) in blocked {
+        let found = rule(spirv(&mut d, &words(bytes)));
+        assert!(found.contains(expected), "{name}: {found}");
+    }
+
+    let depth = small(&mut d, TextureFormat::Depth32Float, 2)?;
+    let color = small(&mut d, TextureFormat::Rgba8Unorm, 6)?;
+    let nearest = d.create_sampler(&SamplerDescriptor::default())?;
+    let compare = d.create_sampler(&SamplerDescriptor {
+        compare: Some(CompareFunction::Less),
+        ..Default::default()
+    })?;
+    let view = |d: &mut Device, texture, dimension, layers| {
+        d.create_texture_view(
+            texture,
+            &TextureViewDescriptor {
+                dimension: Some(dimension),
+                array_layer_count: Some(layers),
+                ..Default::default()
+            },
+        )
+    };
+    let textures = [
+        (3, V::D2, depth, 1),
+        (4, V::Cube, color, 6),
+        (5, V::D2Array, color, 6),
+        (6, V::D2Array, depth, 2),
+    ];
+    let float = TextureSampleType::Float { filterable: false };
+    // The red of layer `n` is `n / 255`.
+    let red = |n: f32| n / 255.0;
+    let cases = shaders!("kinds":
+        "read_depth" (3, float, false, [0.5, 0.5]),
+        "compare_depth" (3, TextureSampleType::Depth, true, [1.0, 0.0]),
+        "compare_layers" (6, TextureSampleType::Depth, true, [0.0, 1.0]),
+        "read_cube" (4, float, false, [red(0.0), red(5.0)]),
+        "read_layers" (5, float, false, [red(1.0), red(2.0)]),
+    );
+    for (name, bytes, (binding, sample_type, compares, expected)) in cases {
+        let output = buffer(&mut d, BufferUsages::STORAGE, &[0xcd; 8])?;
+        let (_, view_dimension, texture, layers) = textures[binding as usize - 3];
+        let bound = view(&mut d, texture, view_dimension, layers)?;
+        let (sampler, ty) = if compares {
+            (compare, SamplerBindingType::Comparison)
+        } else {
+            (nearest, SamplerBindingType::NonFiltering)
+        };
+        let shader = module(&mut d, bytes)?;
+        let (pipeline, group) = numbered(
+            &mut d,
+            shader,
+            name,
+            &[
+                (0, storage(false), whole(output)),
+                (
+                    1 + u32::from(compares),
+                    BindingType::Sampler(ty),
+                    BindingResource::Sampler(sampler),
+                ),
+                (
+                    binding,
+                    BindingType::Texture {
+                        sample_type,
+                        view_dimension,
+                        multisampled: false,
+                    },
+                    BindingResource::TextureView(bound),
+                ),
+            ],
+        )?;
+        dispatch(&mut d, pipeline, group, [1, 1, 1])?;
+        let found = words(&d.read_buffer(output, 0, 8)?);
+        assert_eq!(found, expected.map(f32::to_bits), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_reads_every_texture_kind() -> Result {
+    texture_kinds(Provider::Native)
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn wgpu_reads_every_texture_kind() -> Result {
+    texture_kinds(Provider::Wgpu)
+}
+
+/// Texels outside an image read zero, by coordinate and by level, and writes there are lost.
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_stays_inside_the_image() -> Result {
+    let mut d = device(Provider::Native)?;
+    let color = small(&mut d, TextureFormat::Rgba8Unorm, 1)?;
+    let image = small(&mut d, TextureFormat::Rgba8Unorm, 1)?;
+    let read = d.create_texture_view(color, &TextureViewDescriptor::default())?;
+    let write = d.create_texture_view(image, &TextureViewDescriptor::default())?;
+    let output = buffer(&mut d, BufferUsages::STORAGE, &[0xcd; 8])?;
+    let shader = module(&mut d, include_bytes!("shaders/kinds/outside.spv"))?;
+    let (pipeline, group) = numbered(
+        &mut d,
+        shader,
+        "outside",
+        &[
+            (0, storage(false), whole(output)),
+            (
+                7,
+                texture(TextureSampleType::Float { filterable: true }),
+                BindingResource::TextureView(read),
+            ),
+            (
+                8,
+                BindingType::StorageTexture {
+                    access: StorageTextureAccess::WriteOnly,
+                    format: TextureFormat::Rgba8Unorm,
+                    view_dimension: TextureViewDimension::D2,
+                },
+                BindingResource::TextureView(write),
+            ),
+        ],
+    )?;
+    dispatch(&mut d, pipeline, group, [1, 1, 1])?;
+    assert_eq!(words(&d.read_buffer(output, 0, 8)?), [0, 0]);
+    let out = buffer(&mut d, BufferUsages::COPY_DST, &[0; 512])?;
+    let mut e = CommandEncoder::new(None);
+    e.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: image,
+            mip_level: 0,
+            origin: Origin3d::default(),
+        },
+        TexelCopyBufferInfo {
+            buffer: out,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+        },
+        Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    d.submit([e.finish()])?;
+    let texels = words(&d.read_buffer(out, 0, 512)?);
+    let black = 0xff00_0000;
+    assert_eq!([texels[0], texels[1], texels[64]], [black; 3]);
+    assert_eq!(texels[65], 0xff00_ff00);
     Ok(())
 }
 
@@ -809,6 +1153,11 @@ fn native_matches_wgpu() -> Result {
     eprintln!("native against wgpu: {different} channels differ, by at most {largest}");
     assert!(largest <= 1);
     // The first instance of a draw reaches a shader on native only.
-    assert_eq!(rule(spirv(&mut wgpu, &words(QUAD_VS))), "draw-parameters");
+    for bytes in [
+        QUAD_VS,
+        include_bytes!("shaders/refused/draw_parameters.spv"),
+    ] {
+        assert_eq!(rule(spirv(&mut wgpu, &words(bytes))), "draw-parameters");
+    }
     Ok(())
 }
