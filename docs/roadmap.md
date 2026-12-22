@@ -1194,9 +1194,17 @@ Use a standalone consumer before integrating any solver.
   same hash at `e2ceba8` (#26). Hosted CI, including the new `render` and `timing` steps,
   has not run; Linux is compile-checked only. No registry graphics stage uses a storage
   texture, so attachment against storage use in one pass cannot be expressed; only the
-  sampled case is tested. Indirect draws were not measured on DX12, other adapters or wgpu
+  sampled case is tested. That test is due with the first registry graphics stage that uses a
+  storage texture. Indirect draws were not measured on DX12, other adapters or wgpu
   with indirect validation off. Native reports no record and queue CPU times. `6f168f5`
   changed reflection without its ledger entry; `c8f3837` adds it.
+- Review fixes after `ed5ca85`: colour target lists ending in or holding only `None` built an
+  invalid pipeline (VUID-VkGraphicsPipelineCreateInfo-renderPass-07609, which the native
+  tests passed through); `Device::release` could release the draw clamp's argument buffer;
+  the leaf accepted states and attachment counts and sizes the device refuses; the null
+  provider accepted an indexed strip draw without `strip_index_format` (ledger L-28). The
+  native adapter still reports `Limits::default()`, so on a device with fewer than eight
+  colour attachments the facade accepts what the leaf then refuses.
 
 ## V6 — Vulkan-only release
 

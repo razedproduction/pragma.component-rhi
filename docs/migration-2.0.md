@@ -289,8 +289,9 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `SV_VulkanVertexID`. Use `SV_InstanceID` or `SV_VertexID` only where the value must start
   at zero whatever the draw's base. `quadVS` uses `SV_InstanceID`, so its offsets start at
   zero for any `first_instance`.
-- **Verify.** Draw with a non-zero `first_instance` and `first_vertex` and compare with the
-  wgpu reference.
+- **Verify.** No test compares this yet: the statement rests on the SPIR-V that slangc
+  emits. A port has to draw with a non-zero `first_instance` and `first_vertex` and compare
+  with the wgpu reference.
 - **Status.** open.
 
 ### L-28 Indexed strip draws need the pipeline's `strip_index_format`
