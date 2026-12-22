@@ -4,6 +4,18 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added (V5c)
+
+- Ignored CPU against native compute cost study (`tests/compute_cost.rs`,
+  `tools/compute_cost.py`) and a tick N to N+1 coupling harness with replayed readiness,
+  late results, CPU fallback, retry, device loss and ring backpressure (`tests/coupling.rs`).
+
+### Fixed (V5c)
+
+- Native buffers the host reads (`MAP_READ` or `COPY_SRC`, without `MAP_WRITE`) prefer
+  cached host memory: a 16 MiB readback on a GTX 650 went from 166 ms to 8 ms, and uploads
+  into `COPY_SRC` buffers from 3.6 ms to 5 ms (DECISIONS #63). Leaf: `BufferUse::host_read`.
+
 ### Added (V5b part B)
 
 - Native render passes, graphics pipelines from registry modules, `render_job` and direct,

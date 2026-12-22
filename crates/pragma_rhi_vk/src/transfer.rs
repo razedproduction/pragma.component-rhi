@@ -488,11 +488,35 @@ impl Drop for Device {
         }
     }
 }
+/// The type of a mapped buffer. With `host_read`, memory the host reads, a `HOST_CACHED` type
+/// is preferred: reads of uncached memory are an order of magnitude slower. It may be
+/// non-coherent, which every mapping already handles. Without such a type the request
+/// permits, or with its heap too small, the choice is that of every other buffer (#63).
 fn memory_type(
     memory: &vk::PhysicalDeviceMemoryProperties,
     req: vk::MemoryRequirements,
     non_coherent: bool,
+    host_read: bool,
 ) -> Result<u32, Error> {
+    if host_read {
+        let cached = memory
+            .memory_types
+            .iter()
+            .take(memory.memory_type_count as usize)
+            .zip(0u32..32)
+            .filter(|(t, _)| {
+                t.property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            })
+            .fold(0, |bits, (_, i)| bits | 1u32 << i);
+        let preferred = vk::MemoryRequirements {
+            memory_type_bits: req.memory_type_bits & cached,
+            ..req
+        };
+        if let Ok(index) = select_memory(memory, preferred, non_coherent, true) {
+            return Ok(index);
+        }
+    }
     select_memory(memory, req, non_coherent, true)
 }
 fn select_memory(
@@ -681,7 +705,7 @@ impl Device {
         if graphics {
             usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
         }
-        self.allocate_flags(size, non_coherent, usage)
+        self.allocate_flags(size, non_coherent, usage, false)
     }
     #[allow(unsafe_code)]
     fn allocate_flags(
@@ -689,6 +713,7 @@ impl Device {
         size: u64,
         non_coherent: bool,
         usage: vk::BufferUsageFlags,
+        host_read: bool,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
@@ -712,7 +737,7 @@ impl Device {
             let init = (|| {
                 // SAFETY: newly created unbound buffer from this device.
                 let req = unsafe { d.raw.get_buffer_memory_requirements(raw) };
-                let n = memory_type(&d.adapter.memory, req, non_coherent)?;
+                let n = memory_type(&d.adapter.memory, req, non_coherent, host_read)?;
                 let total = d
                     .allocated
                     .checked_add(req.size)
@@ -1019,19 +1044,75 @@ mod tests {
             memory_type_bits: 0b1011,
             ..Default::default()
         };
-        assert_eq!(memory_type(&props, req, false)?, 0);
-        assert_eq!(memory_type(&props, req, true)?, 3);
+        assert_eq!(memory_type(&props, req, false, false)?, 0);
+        assert_eq!(memory_type(&props, req, true, false)?, 3);
         req.memory_type_bits = 0b0011;
         assert!(matches!(
-            memory_type(&props, req, true),
+            memory_type(&props, req, true, false),
             Err(Error::MemoryType { .. })
         ));
         req.memory_type_bits = 0b0100;
         req.size = 65;
         assert!(matches!(
-            memory_type(&props, req, true),
+            memory_type(&props, req, true, false),
             Err(Error::Memory(65))
         ));
+        Ok(())
+    }
+
+    /// Memory the host reads prefers a cached type; anything that rules one out falls back
+    /// to the choice made for every other allocation.
+    #[test]
+    fn host_read_memory_prefers_cached() -> Result<(), Error> {
+        use vk::MemoryPropertyFlags as F;
+        let table = |types: &[(F, u32)], cached_heap: u64| {
+            let mut props = vk::PhysicalDeviceMemoryProperties {
+                memory_type_count: types.len() as u32,
+                memory_heap_count: 2,
+                ..Default::default()
+            };
+            for (heap, size) in props.memory_heaps.iter_mut().zip([64, cached_heap]) {
+                heap.size = size;
+            }
+            for (t, (flags, heap)) in props.memory_types.iter_mut().zip(types) {
+                t.property_flags = *flags;
+                t.heap_index = *heap;
+            }
+            props
+        };
+        let mut req = vk::MemoryRequirements {
+            size: 64,
+            memory_type_bits: 0b11,
+            ..Default::default()
+        };
+        let plain = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let cached = plain | F::HOST_CACHED;
+        // Present: taken for reads only.
+        let present = table(&[(plain, 0), (cached, 1)], 64);
+        assert_eq!(memory_type(&present, req, false, true)?, 1);
+        assert_eq!(memory_type(&present, req, false, false)?, 0);
+        // Absent.
+        let absent = table(&[(plain, 0), (plain, 1)], 64);
+        assert_eq!(memory_type(&absent, req, false, true)?, 0);
+        // Excluded by the type bits.
+        req.memory_type_bits = 0b01;
+        assert_eq!(memory_type(&present, req, false, true)?, 0);
+        req.memory_type_bits = 0b11;
+        // Its heap is too small.
+        let small = table(&[(plain, 0), (cached, 1)], 63);
+        assert_eq!(memory_type(&small, req, false, true)?, 0);
+        // Cached but not host visible, and cached of an excluded kind.
+        let hidden = table(&[(plain, 0), (F::HOST_CACHED, 1)], 64);
+        assert_eq!(memory_type(&hidden, req, false, true)?, 0);
+        let protected = table(&[(plain, 0), (cached | F::PROTECTED, 1)], 64);
+        assert_eq!(memory_type(&protected, req, false, true)?, 0);
+        // The non-coherent probe still gets a non-coherent type, cached when there is one.
+        let probe = table(
+            &[(F::HOST_VISIBLE, 0), (F::HOST_VISIBLE | F::HOST_CACHED, 1)],
+            64,
+        );
+        assert_eq!(memory_type(&probe, req, true, true)?, 1);
+        assert_eq!(memory_type(&probe, req, true, false)?, 0);
         Ok(())
     }
 
