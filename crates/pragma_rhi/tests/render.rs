@@ -76,6 +76,7 @@ struct Scene {
     out: Buffer,
     pipeline: RenderPipeline,
     group: BindGroup,
+    group_layout: BindGroupLayout,
     vertices: Buffer,
 }
 
@@ -232,6 +233,7 @@ impl Scene {
             out,
             pipeline,
             group,
+            group_layout,
             vertices,
         })
     }
@@ -511,6 +513,80 @@ fn compute_then_draw(d: &mut Device) -> Result {
     Ok(())
 }
 
+/// A colour target list may end in gaps wherever the pass does. Run under validation: a
+/// pipeline that disagrees with its pass still draws on some drivers. Leading gaps and empty
+/// lists are tested on the leaf: every registry fragment stage writes location 0, which
+/// validation reports when nothing is attached there.
+fn target_lists(d: &mut Device) -> Result {
+    let s = Scene::new(d)?;
+    let vertex = module(
+        d,
+        include_bytes!("../../pragma_rhi_vk/shaders/colorUniformVS.spv"),
+    )?;
+    let fragment = module(d, include_bytes!("../../pragma_rhi_vk/shaders/colorPS.spv"))?;
+    let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[s.group_layout],
+    })?;
+    let written = ColorTargetState::from(TextureFormat::Rgba8Unorm);
+    let lists: [&[Option<ColorTargetState>]; 2] =
+        [&[Some(written), None], &[Some(written), None, None]];
+    for targets in lists {
+        let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout,
+            vertex: VertexState {
+                module: vertex,
+                entry_point: None,
+                buffers: &[VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &[
+                        VertexAttribute {
+                            format: VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        VertexAttribute {
+                            format: VertexFormat::Unorm8x4,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: fragment,
+                entry_point: None,
+                targets,
+            }),
+        })?;
+        let colors: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                t.map(|_| RenderPassColorAttachment::clear(s.view, Color::new(0.0, 0.0, 1.0, 1.0)))
+            })
+            .collect();
+        let mut e = CommandEncoder::new(None);
+        {
+            let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &colors,
+                ..RenderPassDescriptor::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, s.group, &[]);
+            pass.set_vertex_buffer(0, s.vertices, 0, None);
+            pass.draw(3..6, 0..1);
+        }
+        d.submit([e.finish()])?;
+        d.wait_idle()?;
+    }
+    Ok(())
+}
+
 /// Every provider refuses the same broken indirect draws and non-finite constants.
 #[test]
 fn null_rejects_broken_render_commands() -> Result {
@@ -582,3 +658,4 @@ providers!(
     wgpu_compute_then_draw,
     compute_then_draw
 );
+providers!(native_target_lists, wgpu_target_lists, target_lists);

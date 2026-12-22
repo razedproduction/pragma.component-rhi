@@ -1018,14 +1018,18 @@ impl Device {
                 .front(face(d.front))
                 .back(face(d.back));
         }
-        let mut blend: Vec<_> = spec
+        // One state per color attachment of the subpass, which `create_pass` counts alike.
+        let targets = spec
             .targets
+            .get(..color_count(spec.targets))
+            .ok_or(Error::Invalid)?;
+        let mut blend: Vec<_> = targets
             .iter()
             .map(|target| target.map_or_else(Default::default, blend_state))
             .collect();
         // Without independent blending every state must be equal, gaps included.
         if !self.adapter.independent_blend
-            && let Some(at) = spec.targets.iter().position(Option::is_some)
+            && let Some(at) = targets.iter().position(Option::is_some)
             && let Some(first) = blend.get(at).copied()
         {
             blend.iter_mut().for_each(|b| *b = first);
@@ -1168,10 +1172,7 @@ impl Device {
                     .stencil_store_op(store(stencil_store)),
             );
         }
-        let used = colors
-            .iter()
-            .rposition(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-            .map_or(0, |i| i.saturating_add(1));
+        let used = color_count(&key.colors);
         let mut subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(colors.get(..used).ok_or(Error::Invalid)?);
@@ -1854,6 +1855,14 @@ impl Attached {
 pub(super) struct Added {
     passes: Vec<PassKey>,
     frames: Vec<FrameKey>,
+}
+
+/// The color attachments of a subpass over `slots`: up to the last one used.
+fn color_count<T>(slots: &[Option<T>]) -> usize {
+    slots
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |at| at.saturating_add(1))
 }
 
 fn compatible_key(signature: &Signature) -> PassKey {

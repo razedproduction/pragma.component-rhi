@@ -24,6 +24,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 - What native rendering refuses, and how instance and vertex indices differ between WGSL and
   Slang: ledger L-26 and L-27.
 
+### Fixed (V5b part B)
+
+- Native pipelines whose colour target list ends in `None`, or holds only `None`, match
+  their render pass.
+
 ### Changed (breaking toward 2.0; see docs/migration-2.0.md)
 
 - Native provider: `create_shader_module` accepts only reviewed registry

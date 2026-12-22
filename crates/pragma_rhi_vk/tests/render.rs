@@ -4,10 +4,10 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 use pragma_rhi_vk::{
     Adapter, Address, BindingKind, BufferKind, BufferLayout, BufferUse, ColorAttachmentSpec,
-    ColorTargetSpec, Command, Device, Error, GroupEntry, ImageKind, ImageUse, LayoutBinding,
-    Loader, PassSpec, RenderPipelineSpec, SampleKind, SamplerSpec, Stages, TexelFormat,
-    TexturePoint, TextureSpec, TrustedModule, VertexAttributeSpec, VertexBufferSpec, VertexFormat,
-    ViewAspect, ViewKind, ViewSpec,
+    ColorTargetSpec, Command, DepthAttachmentSpec, DepthStateSpec, Device, Error, GroupEntry,
+    ImageKind, ImageUse, LayoutBinding, Loader, PassSpec, RenderPipelineSpec, SampleKind,
+    SamplerSpec, Stages, TexelFormat, TexturePoint, TextureSpec, TrustedModule,
+    VertexAttributeSpec, VertexBufferSpec, VertexFormat, ViewAspect, ViewKind, ViewSpec,
 };
 
 type T = Result<(), Error>;
@@ -710,5 +710,72 @@ fn releasing_what_a_pending_pass_uses_is_safe() -> T {
     s.d.record_pass(&pass)?;
     s.d.record(Command::EndPass)?;
     s.d.submit_recorded(s.index.saturating_add(1))?;
+    Ok(())
+}
+
+/// Target lists that begin with a gap or hold nothing. Without a fragment stage nothing
+/// writes a missing location, so validation judges only the pipeline against its pass. (A
+/// trailing gap with a fragment stage is in the facade's `target_lists`.)
+#[test]
+#[ignore = "Vulkan hardware"]
+fn pipelines_with_leading_and_empty_target_lists_fit_their_passes() -> T {
+    let mut s = Scene::new()?;
+    let vertices = s.vertices(&UPPER)?;
+    let depth = s.d.create_texture(&TextureSpec::new(
+        ImageKind::D2,
+        TexelFormat::Depth32Float,
+        [SIDE, SIDE, 1],
+        1,
+        1,
+        ImageUse::new(false, false, false, false, true),
+    ))?;
+    let depth = s.d.create_texture_view(
+        depth,
+        &ViewSpec::new(ViewKind::D2, ViewAspect::All, [0, 1], [0, 1]),
+    )?;
+    let set = s.d.create_set_layout(&[LayoutBinding::new(
+        0,
+        BufferKind::Uniform,
+        false,
+        Stages::new(false, true, false),
+    )])?;
+    let layout = s.d.create_pipeline_layout(&[set])?;
+    let attributes = [
+        VertexAttributeSpec::new(0, VertexFormat::Float32x2, 0),
+        VertexAttributeSpec::new(1, VertexFormat::Unorm8x4, 8),
+    ];
+    let buffers = [VertexBufferSpec::new(12, false, &attributes)];
+    let mut unwritten = ColorTargetSpec::new(TexelFormat::Rgba8Unorm);
+    unwritten.write_mask = 0;
+    let lists: [&[Option<ColorTargetSpec>]; 4] = [
+        &[None],
+        &[None, None],
+        &[None, Some(unwritten)],
+        &[Some(unwritten), None],
+    ];
+    for targets in lists {
+        let mut spec = RenderPipelineSpec::new(layout, module("colorUniformVS")?);
+        spec.buffers = &buffers;
+        spec.targets = targets;
+        spec.depth = Some(DepthStateSpec::new(TexelFormat::Depth32Float));
+        let pipeline = s.d.create_render_pipeline(&spec)?;
+        let mut pass = PassSpec::default();
+        for (slot, target) in pass.colors.iter_mut().zip(targets) {
+            *slot = target.map(|_| ColorAttachmentSpec::new(s.view));
+        }
+        pass.depth = Some(DepthAttachmentSpec::new(depth));
+        s.d.record_pass(&pass)?;
+        s.d.record(Command::RenderPipeline(pipeline))?;
+        s.d.record_group(0, s.group, &[])?;
+        s.d.record(Command::VertexBuffer {
+            slot: 0,
+            buffer: vertices,
+            offset: 0,
+            size: 72,
+        })?;
+        s.d.record(draw(6))?;
+        s.d.record(Command::EndPass)?;
+        s.finish()?;
+    }
     Ok(())
 }
