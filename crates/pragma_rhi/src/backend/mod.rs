@@ -8,6 +8,15 @@
 mod convert;
 #[cfg(feature = "wgpu")]
 mod gpu;
+#[cfg(all(test, feature = "native"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod mutants;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(feature = "native")]

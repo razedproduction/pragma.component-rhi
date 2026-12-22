@@ -5,6 +5,7 @@
 #   cargo +nightly fuzz run handles
 #   cargo +nightly fuzz run descriptors
 #   cargo +nightly fuzz run transfers
+#   cargo +nightly fuzz run shaders
 
 [package]
 name = "pragma_rhi_fuzz"
@@ -17,7 +18,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+naga = { version = "=30.0.1", default-features = false, features = ["spv-in"] }
 pragma_rhi = { path = "../crates/pragma_rhi" }
+pragma_rhi_vk = { path = "../crates/pragma_rhi_vk" }
 
 [[bin]]
 name = "handles"
@@ -36,6 +39,13 @@ bench = false
 [[bin]]
 name = "transfers"
 path = "fuzz_targets/transfers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shaders"
+path = "fuzz_targets/shaders.rs"
 test = false
 doc = false
 bench = false

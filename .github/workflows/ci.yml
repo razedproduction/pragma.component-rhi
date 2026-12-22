@@ -85,6 +85,8 @@ jobs:
           for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs texsample texstore drawclamp colorUniformVS particleVS particlePS; do
             target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
           done
+          # What the native admission writes for mutated shaders (DECISIONS #64). Fixed seed.
+          PRAGMA_SPIRV_VAL="$PWD/target/validator/tools/spirv-val" PRAGMA_MUTANTS=12000 PRAGMA_SEED=1 cargo test --release -p pragma_rhi --all-features --lib mutants -- --ignored --nocapture
       - name: Native headless transfers and compute with synchronization validation
         if: runner.os == 'Linux'
         shell: bash
@@ -119,9 +121,11 @@ jobs:
           cargo test -p pragma_rhi --no-default-features --features native --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/render.log
           cargo test -p pragma_rhi --no-default-features --features native --test timing -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/timing.log
           cargo test -p pragma_rhi --no-default-features --features native --test coupling -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/coupling.log
+          cargo test -p pragma_rhi --all-features --test admission -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/admission.log
+          grep -F 'native against wgpu' target/admission.log
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/parity.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
@@ -137,6 +141,7 @@ jobs:
             target/dispatch.log
             target/compute.log
             target/textures.log
+            target/admission.log
             target/parity.log
           if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})
@@ -156,7 +161,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [handles, descriptors, transfers]
+        target: [handles, descriptors, transfers, shaders]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

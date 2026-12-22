@@ -1,0 +1,1 @@
+forward.slang -entry vs_skin -entry fs_ids -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o forward.spv -depfile deps

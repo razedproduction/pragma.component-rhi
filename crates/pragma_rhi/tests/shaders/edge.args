@@ -1,0 +1,1 @@
+edge.slang -entry edge -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o edge.spv -depfile deps

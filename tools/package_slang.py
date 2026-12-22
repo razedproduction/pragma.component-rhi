@@ -89,3 +89,14 @@ for stem in ("reduce", "scanblock", "scanadd", "particle", "clampargs", "texsamp
         sys.exit(f"Unreviewed {stem} SPIR-V")
     if (out / f"{stem}.json").read_text() != (source / f"{stem}.json").read_text():
         sys.exit(f"Unreviewed {stem} reflection")
+
+# Reproduce the application shaders of the admission tests (DECISIONS.md #64).
+source = pathlib.Path("crates/pragma_rhi/tests/shaders")
+out = root / "admission"
+out.mkdir(exist_ok=True)
+for stem in ("forward", "outline", "mask", "edge"):
+    shutil.copyfile(source / f"{stem}.slang", out / f"{stem}.slang")
+    args = (source / f"{stem}.args").read_text().split()
+    subprocess.run([compiler, *args], cwd=out, check=True, timeout=30)
+    if (out / f"{stem}.spv").read_bytes() != (source / f"{stem}.spv").read_bytes():
+        sys.exit(f"Unreviewed {stem} SPIR-V")
