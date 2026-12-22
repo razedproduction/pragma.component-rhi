@@ -1490,6 +1490,10 @@ Windows 10, NVIDIA GeForce GTX 650, on `658f68c`; the measurements add `tests/ad
 - `create_shader_module`, release build, median of 21: `particle` 0.24 ms, `reduce` 0.32 ms,
   `scanblock` 0.33 ms, `mask` 0.43 ms, `outline` 0.74 ms, `memory` 0.79 ms, `forward` 1.08 ms.
 - The machine had memory errors before; its repair is not confirmed by a long memory test.
+- The run under validation left out the tests on wgpu. Hosted CI has them and found one defect of
+  the reference provider: naga puts an `ArrayStride` on workgroup arrays, which layer 1.4.341
+  refuses (VUID-StandaloneSpirv-None-10684). The native leaf removes it. CI runs
+  `wgpu_keeps_what_memory_holds` without the layer; everything else stays under it.
 
 #### Gaps
 
