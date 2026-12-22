@@ -64,25 +64,6 @@ pub(crate) struct View<'a> {
     pub(crate) admitted: bool,
 }
 
-impl View<'_> {
-    /// Fits no pipeline.
-    pub(crate) const NONE: View<'static> = View {
-        stage: ModuleStage::Compute,
-        workgroup: [u32::MAX; 3],
-        slots: &[],
-        samplings: &[],
-        inputs: &[],
-        outputs: &[],
-        input_widths: &[],
-        output_widths: &[],
-        push_bytes: u32::MAX,
-        shared: u32::MAX,
-        draw_parameters: false,
-        cube_array: false,
-        admitted: true,
-    };
-}
-
 /// One binding of a trusted module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

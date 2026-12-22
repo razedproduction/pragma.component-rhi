@@ -11,6 +11,11 @@ fn admit(source: &str) -> AdmittedModule {
     AdmittedModule::new(&wgsl(source)).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// The module of the first entry point.
+fn words(module: &AdmittedModule) -> &[u32] {
+    module.modules().next().unwrap()
+}
+
 fn compute(globals: &str, body: &str) -> String {
     format!("{globals}\n@compute @workgroup_size(1) fn main() {{ {body} }}")
 }
@@ -223,22 +228,20 @@ fn hand_built_modules_are_refused() {
 
 #[test]
 fn a_bad_word_stream_is_refused() {
-    let words = admit("@compute @workgroup_size(1) fn main() {}")
-        .words()
-        .to_vec();
+    let good = words(&admit("@compute @workgroup_size(1) fn main() {}")).to_vec();
     let refused = |words: &[u32]| finish::finish(words).map(|_| ()).unwrap_err().rule;
     assert_eq!(refused(&[]), "translation");
-    let mut with = words.clone();
+    let mut with = good.clone();
     with.push(2 << 16);
     assert_eq!(refused(&with), "translation");
-    let mut with = words.clone();
+    let mut with = good.clone();
     with.splice(5..5, [(2 << 16) | 17, 5]);
     assert_eq!(refused(&with), "capability");
-    let mut with = words.clone();
+    let mut with = good.clone();
     with.splice(5..5, [(2 << 16) | 10, 0]);
     assert_eq!(refused(&with), "extension");
     // A branch to a block that ends in OpUnreachable.
-    let mut with = words;
+    let mut with = good;
     with.extend([(2 << 16) | 249, 1, (2 << 16) | 248, 1, (1 << 16) | 255]);
     assert_eq!(refused(&with), "unreachable");
 }
@@ -250,7 +253,7 @@ fn an_unreached_block_is_admitted() {
          fn f(x: u32) -> u32 { if x > 1u { return 1u; } else { return 2u; } }",
         "o[0] = f(o[1]);",
     ));
-    assert!(!module.words().is_empty());
+    assert!(!words(&module).is_empty());
 }
 
 #[test]
@@ -315,7 +318,12 @@ fn the_interface_is_reflected() {
 fn naga_still_needs_the_corrections() {
     let raw = |source: &str| {
         let module = wgsl(source);
-        emit(&module, &validate(&module).unwrap()).unwrap()
+        emit(
+            &module,
+            &validate(&module).unwrap(),
+            &module.entry_points[0],
+        )
+        .unwrap()
     };
     let has = |words: &[u32], instruction: &[u32]| {
         words.windows(instruction.len()).any(|w| w == instruction)
@@ -329,13 +337,18 @@ fn naga_still_needs_the_corrections() {
     );
     module.entry_points[0].function.arguments[0].binding =
         Some(naga::Binding::BuiltIn(naga::BuiltIn::BaseInstance));
-    let words = emit(&module, &validate(&module).unwrap()).unwrap();
+    let written = emit(
+        &module,
+        &validate(&module).unwrap(),
+        &module.entry_points[0],
+    )
+    .unwrap();
     assert!(
-        !has(&words, &draw),
+        !has(&written, &draw),
         "naga now declares DrawParameters itself"
     );
     let admitted = AdmittedModule::new(&module).unwrap();
-    assert!(has(admitted.words(), &draw));
+    assert!(has(words(&admitted), &draw));
     assert!(
         admitted
             .entry(ModuleStage::Vertex, "main")
@@ -360,7 +373,7 @@ fn naga_still_needs_the_corrections() {
         decorated(&raw(&source)),
         "naga no longer lays out workgroup arrays"
     );
-    assert!(!decorated(admit(&source).words()));
+    assert!(!decorated(words(&admit(&source))));
 
     // OpShiftLeftLogical whose count is no OpBitwiseAnd.
     let masked = |words: &[u32]| {
@@ -373,7 +386,7 @@ fn naga_still_needs_the_corrections() {
             .any(|w| w[0] == ((5 << 16) | 199) && w[2] == count)
     };
     assert!(!masked(&raw(&source)), "naga now masks shift counts");
-    assert!(masked(admit(&source).words()));
+    assert!(masked(words(&admit(&source))));
 }
 
 /// The exact shape of one small module, so that any change of the writer is seen.
@@ -385,14 +398,13 @@ fn the_writer_output_is_known() {
         "o[1] = i32(f[2]) / o[0] << 3u;",
     ));
     // FNV-1a over the words.
-    let hash = module
-        .words()
+    let hash = words(&module)
         .iter()
         .fold(0xcbf2_9ce4_8422_2325_u64, |h, w| {
             (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3)
         });
     assert_eq!(
-        (module.words().len(), hash),
+        (words(&module).len(), hash),
         (395, 13_092_476_466_789_014_391),
         "the SPIR-V writer changed"
     );

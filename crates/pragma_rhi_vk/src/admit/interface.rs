@@ -101,6 +101,10 @@ pub(super) fn reflect(
             );
         }
         entries.push(Entry {
+            // Filled when the entry point is written.
+            words: Vec::new(),
+            draw_parameters: false,
+            cube_array: false,
             name,
             stage,
             workgroup: if stage == ModuleStage::Compute {

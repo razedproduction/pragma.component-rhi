@@ -49,9 +49,16 @@ fn refuse<T>(rule: &'static str, message: impl Into<String>) -> Result<T, Reject
     })
 }
 
-/// The reflected host interface of one admitted entry point.
+/// One admitted entry point: its own SPIR-V module and its reflected host interface.
+///
+/// Entry points do not share a module: a capability then belongs to the stage that needs it,
+/// and NVIDIA 475.14 (GTX 650) passed zero instead of a flat integer between two stages created
+/// from one module, whose SPIR-V was valid. wgpu writes one module per entry point too.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Entry {
+    words: Vec<u32>,
+    draw_parameters: bool,
+    cube_array: bool,
     name: CString,
     stage: ModuleStage,
     workgroup: [u32; 3],
@@ -66,21 +73,13 @@ struct Entry {
     shared: u32,
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Admitted {
-    words: Vec<u32>,
-    draw_parameters: bool,
-    cube_array: bool,
-    entries: Vec<Entry>,
-}
-
 /// Proof that this crate wrote a module itself, from a validated representation of an
 /// application's shader. Holds no caller bytes and cannot be forged.
 /// ```compile_fail
 /// let forged = pragma_rhi_vk::AdmittedModule(unimplemented!());
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AdmittedModule(Arc<Admitted>);
+pub struct AdmittedModule(Vec<Arc<Entry>>);
 
 impl AdmittedModule {
     /// Validates, guards and re-emits a module.
@@ -109,28 +108,27 @@ impl AdmittedModule {
         let guarded = rewrite::rewrite(module, &info)?;
         // The rewrite is ours, so its result is checked like any other input.
         let info = validate(&guarded)?;
-        let entries = interface::reflect(&guarded, &info)?;
-        let emitted = finish::finish(&emit(&guarded, &info)?)?;
-        Ok(Self(Arc::new(Admitted {
-            words: emitted.words,
-            draw_parameters: emitted.draw_parameters,
-            cube_array: emitted.cube_array,
-            entries,
-        })))
+        let mut entries = interface::reflect(&guarded, &info)?;
+        for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
+            let emitted = finish::finish(&emit(&guarded, &info, source)?)?;
+            entry.words = emitted.words;
+            entry.draw_parameters = emitted.draw_parameters;
+            entry.cube_array = emitted.cube_array;
+        }
+        Ok(Self(entries.into_iter().map(Arc::new).collect()))
     }
 
-    /// The SPIR-V this crate wrote.
-    pub fn words(&self) -> &[u32] {
-        &self.0.words
+    /// The SPIR-V this crate wrote: one module per entry point, in source order.
+    pub fn modules(&self) -> impl Iterator<Item = &[u32]> {
+        self.0.iter().map(|entry| entry.words.as_slice())
     }
 
     /// The entry point `name` of `stage`.
     pub fn entry(&self, stage: ModuleStage, name: &str) -> Option<StageModule> {
         self.0
-            .entries
             .iter()
-            .position(|e| e.stage == stage && e.name.as_bytes() == name.as_bytes())
-            .map(|index| StageModule(Source::Admitted(self.0.clone(), index)))
+            .find(|e| e.stage == stage && e.name.as_bytes() == name.as_bytes())
+            .map(|entry| StageModule(Source::Admitted(entry.clone())))
     }
 }
 
@@ -147,7 +145,7 @@ pub struct StageModule(Source);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Source {
     Trusted(TrustedModule),
-    Admitted(Arc<Admitted>, usize),
+    Admitted(Arc<Entry>),
 }
 
 impl From<TrustedModule> for StageModule {
@@ -161,23 +159,21 @@ impl StageModule {
     pub(crate) fn view(&self) -> View<'_> {
         match &self.0 {
             Source::Trusted(module) => module.view(),
-            Source::Admitted(module, index) => {
-                module.entries.get(*index).map_or(View::NONE, |entry| View {
-                    stage: entry.stage,
-                    workgroup: entry.workgroup,
-                    slots: &entry.slots,
-                    samplings: &entry.samplings,
-                    inputs: &entry.inputs,
-                    outputs: &entry.outputs,
-                    input_widths: &entry.input_widths,
-                    output_widths: &entry.output_widths,
-                    push_bytes: 0,
-                    shared: entry.shared,
-                    draw_parameters: module.draw_parameters,
-                    cube_array: module.cube_array,
-                    admitted: true,
-                })
-            }
+            Source::Admitted(entry) => View {
+                stage: entry.stage,
+                workgroup: entry.workgroup,
+                slots: &entry.slots,
+                samplings: &entry.samplings,
+                inputs: &entry.inputs,
+                outputs: &entry.outputs,
+                input_widths: &entry.input_widths,
+                output_widths: &entry.output_widths,
+                push_bytes: 0,
+                shared: entry.shared,
+                draw_parameters: entry.draw_parameters,
+                cube_array: entry.cube_array,
+                admitted: true,
+            },
         }
     }
 
@@ -185,7 +181,7 @@ impl StageModule {
     pub(crate) fn code(&self) -> std::borrow::Cow<'_, [u32]> {
         match &self.0 {
             Source::Trusted(module) => module.words().into(),
-            Source::Admitted(module, _) => module.words.as_slice().into(),
+            Source::Admitted(entry) => entry.words.as_slice().into(),
         }
     }
 
@@ -193,10 +189,7 @@ impl StageModule {
     pub(crate) fn name(&self) -> &std::ffi::CStr {
         match &self.0 {
             Source::Trusted(_) => c"main",
-            Source::Admitted(module, index) => module
-                .entries
-                .get(*index)
-                .map_or(c"main", |entry| &entry.name),
+            Source::Admitted(entry) => &entry.name,
         }
     }
 }
@@ -242,8 +235,16 @@ fn options() -> naga::back::spv::Options<'static> {
     }
 }
 
-fn emit(module: &naga::Module, info: &naga::valid::ModuleInfo) -> Result<Vec<u32>, Rejection> {
-    naga::back::spv::write_vec(module, info, &options(), None)
+fn emit(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    entry: &naga::EntryPoint,
+) -> Result<Vec<u32>, Rejection> {
+    let only = naga::back::spv::PipelineOptions {
+        shader_stage: entry.stage,
+        entry_point: entry.name.clone(),
+    };
+    naga::back::spv::write_vec(module, info, &options(), Some(&only))
         .or_else(|err| refuse("translation", err.to_string()))
 }
 
