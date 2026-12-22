@@ -241,6 +241,13 @@ impl Scene {
     fn render(&self, d: &mut Device, record: impl FnOnce(&mut RenderPass<'_>)) -> Result<[u8; 4]> {
         let mut e = CommandEncoder::new(None);
         self.encode(&mut e, record);
+        self.copy_out(&mut e);
+        d.submit([e.finish()])?;
+        let pixels = d.read_buffer(self.out, 256 * 8 + 8 * 4, 4)?;
+        Ok([pixels[0], pixels[1], pixels[2], pixels[3]])
+    }
+
+    fn copy_out(&self, e: &mut CommandEncoder) {
         e.copy_texture_to_buffer(
             TexelCopyTextureInfo {
                 texture: self.target,
@@ -261,9 +268,6 @@ impl Scene {
                 depth_or_array_layers: 1,
             },
         );
-        d.submit([e.finish()])?;
-        let pixels = d.read_buffer(self.out, 256 * 8 + 8 * 4, 4)?;
-        Ok([pixels[0], pixels[1], pixels[2], pixels[3]])
     }
 
     fn encode(&self, e: &mut CommandEncoder, record: impl FnOnce(&mut RenderPass<'_>)) {
@@ -362,6 +366,151 @@ fn indirect_draws(d: &mut Device) -> Result {
     Ok(())
 }
 
+/// The particle kernel moves a particle and the particle pair draws it from the same buffer
+/// in one submission; only the image is read back.
+fn compute_then_draw(d: &mut Device) -> Result {
+    let storage = |read_only| BindingType::Buffer {
+        ty: BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let uniform = BindingType::Buffer {
+        ty: BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let entry = |binding, visibility, ty| BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+    };
+    // One step of +1.0 clip units in x puts the triangle's centroid on the centre of
+    // pixel (12, 7).
+    let start = [-28672i32, 5461, 65536, 0];
+    let particles = buffer(
+        d,
+        BufferUsages::STORAGE,
+        &start.map(i32::to_le_bytes).concat(),
+    )?;
+    let params = buffer(d, BufferUsages::UNIFORM, &le(&[1, 0, 0, 0]))?;
+    let whole = |buffer| {
+        BindingResource::Buffer(BufferBinding {
+            buffer,
+            offset: 0,
+            size: None,
+        })
+    };
+
+    let kernel_group_layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            entry(0, ShaderStages::COMPUTE, storage(false)),
+            entry(1, ShaderStages::COMPUTE, uniform),
+        ],
+    })?;
+    let kernel_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[kernel_group_layout],
+    })?;
+    let kernel_module = module(
+        d,
+        include_bytes!("../../pragma_rhi_vk/shaders/particle.spv"),
+    )?;
+    let kernel = d.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: None,
+        layout: kernel_layout,
+        module: kernel_module,
+        entry_point: None,
+    })?;
+    let kernel_group = d.create_bind_group(
+        kernel_group_layout,
+        &BindGroupDescriptor {
+            label: None,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: whole(particles),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: whole(params),
+                },
+            ],
+        },
+    )?;
+
+    let draw_group_layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[entry(0, ShaderStages::VERTEX, storage(true))],
+    })?;
+    let draw_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[draw_group_layout],
+    })?;
+    let vertex = module(
+        d,
+        include_bytes!("../../pragma_rhi_vk/shaders/particleVS.spv"),
+    )?;
+    let fragment = module(
+        d,
+        include_bytes!("../../pragma_rhi_vk/shaders/particlePS.spv"),
+    )?;
+    let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
+        label: None,
+        layout: draw_layout,
+        vertex: VertexState {
+            module: vertex,
+            entry_point: None,
+            buffers: &[],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(FragmentState {
+            module: fragment,
+            entry_point: None,
+            targets: &[Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))],
+        }),
+    })?;
+    let draw_group = d.create_bind_group(
+        draw_group_layout,
+        &BindGroupDescriptor {
+            label: None,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: whole(particles),
+            }],
+        },
+    )?;
+
+    let s = Scene::new(d)?;
+    let mut e = CommandEncoder::new(None);
+    {
+        let mut pass = e.begin_compute_pass(&ComputePassDescriptor { label: None });
+        pass.set_pipeline(kernel);
+        pass.set_bind_group(0, kernel_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment::clear(
+                s.view,
+                Color::new(0.0, 0.0, 1.0, 1.0),
+            ))],
+            ..RenderPassDescriptor::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, draw_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    s.copy_out(&mut e);
+    d.submit([e.finish()])?;
+    let mut pixel = |x: u64| d.read_buffer(s.out, 256 * 7 + x * 4, 4);
+    assert_eq!(pixel(12)?, [0, 255, 0, 255]);
+    assert_eq!(pixel(4)?, BLUE);
+    Ok(())
+}
+
 /// Every provider refuses the same broken indirect draws and non-finite constants.
 #[test]
 fn null_rejects_broken_render_commands() -> Result {
@@ -428,3 +577,8 @@ providers!(
     constants_and_references
 );
 providers!(native_indirect_draws, wgpu_indirect_draws, indirect_draws);
+providers!(
+    native_compute_then_draw,
+    wgpu_compute_then_draw,
+    compute_then_draw
+);
