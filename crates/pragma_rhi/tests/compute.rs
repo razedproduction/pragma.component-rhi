@@ -472,6 +472,30 @@ fn native_matches_the_cpu_oracle() -> Result {
     Ok(())
 }
 
+/// Compute-only startup: a device that only ever runs kernels holds no texture, view,
+/// sampler, render pipeline or surface, and needs none to give a result.
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_compute_only_startup() -> Result {
+    let mut d = device(Provider::Native)?;
+    let kit = Kit::new(&mut d)?;
+    let data = pseudo(4096, 13);
+    assert_eq!(
+        gpu_scan(&mut d, &kit, &data)?,
+        cpu_scan(&data),
+        "a kernel ran on the fresh device"
+    );
+    for kind in [
+        ResourceKind::Texture,
+        ResourceKind::TextureView,
+        ResourceKind::Sampler,
+        ResourceKind::RenderPipeline,
+    ] {
+        assert_eq!(d.live(kind), 0, "{kind:?}");
+    }
+    Ok(())
+}
+
 /// Resources and submissions destroyed while the GPU may still run them: the descriptor
 /// pool, the groups and the buffers retire after their last submission.
 #[test]
