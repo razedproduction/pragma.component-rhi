@@ -1,0 +1,1 @@
+particledraw.slang -entry particleVS -target spirv -profile spirv_1_5 -o particleVS.spv -reflection-json particleVS.json -depfile deps

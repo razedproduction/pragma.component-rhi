@@ -478,8 +478,25 @@ Review of the two added kernels (disassembly and `spirv-val`, reproduced by
 `tools/package_slang.py`): `texsample` returns unless `id.xy` is inside the view's mip 0 and
 writes `texels[y * width + x]` only below the buffer's length; `texstore` returns unless
 `id.xy` is inside the image, reads `texels[i]` only below the buffer's length and writes that
-one texel. `texsample` binds a 2D view because naga, which validates every trusted module for
-the facade, cannot parse the size query of an arrayed image.
+one texel. `texsample` binds a 2D view.
+
+## V5b graphics stages
+
+**Decision #59.** The registry also admits `colorPS`, `quadVS`, `quadPS`, `gradient`,
+`colorUniformVS`, `particleVS`, `particlePS` and the kernel `drawclamp`, and `colorVS` for the
+closed profile. Each entry's interface (stage, bindings, sampling pairs, vertex and fragment
+locations, push constant bytes) is checked against its SPIR-V and Slang reflection by a test,
+and is what pipeline creation trusts; naga is not consulted for a registered module on native.
+No storage buffer of a vertex stage is writable, and no graphics stage writes storage.
+
+Review of the new stages (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`):
+
+- `colorUniformVS`: `colorVS` with the same 80-byte block at set 0, binding 0, as a uniform.
+- `particleVS`: reads `particles[v / 3]` only when it is below the buffer's length
+  (`GetDimensions`); `SV_VulkanVertexID` is the raw `VertexIndex`, so no capability beyond
+  `Shader` is declared.
+- `particlePS`: passes the vertex colour through.
+- `drawclamp` (64 threads): thread `i` touches words `16i..16i+11` only, when `i < length/16`.
 
 ## Pass timing and memory reports
 

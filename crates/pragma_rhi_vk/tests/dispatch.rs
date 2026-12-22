@@ -365,3 +365,19 @@ fn the_indirect_scratch_survives_release_attempts() -> T {
     assert_eq!(x, 1, "one step ran after the release attempts");
     Ok(())
 }
+
+/// A graphics stage is a trusted module too, and never a compute kernel.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn graphics_stages_are_not_compute_kernels() -> T {
+    let mut d = adapter()?.open()?;
+    let layout = d.create_pipeline_layout(&[])?;
+    for name in ["colorPS", "quadVS", "particleVS"] {
+        let module = TrustedModule::named(name).ok_or(Error::Invalid)?;
+        assert!(matches!(
+            d.create_compute_pipeline(layout, module),
+            Err(Error::Interface(_))
+        ));
+    }
+    Ok(())
+}

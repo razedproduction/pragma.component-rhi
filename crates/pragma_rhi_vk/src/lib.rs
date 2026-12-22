@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod registry;
 mod slang;
 mod transfer;
-pub use registry::{Access, Interface, Slot, TrustedModule};
+pub use registry::{Access, Interface, ModuleStage, Sampling, Scalar, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
 pub use transfer::cache::{

@@ -10,7 +10,7 @@ use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
 use super::{Device, Error, NEXT, next_id};
-use crate::registry::{Access, TrustedModule};
+use crate::registry::{Access, ModuleStage, TrustedModule};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -741,6 +741,11 @@ impl Device {
     ) -> Result<u64, Error> {
         self.run(|d| {
             let interface = module.interface();
+            // A graphics stage given to the driver as a compute kernel is undefined
+            // behaviour.
+            if interface.stage != ModuleStage::Compute {
+                return Err(Error::Interface("not a compute module"));
+            }
             let limits = d.adapter.props.limits;
             let [x, y, z] = interface.workgroup;
             let invocations = x.checked_mul(y).and_then(|n| n.checked_mul(z));
