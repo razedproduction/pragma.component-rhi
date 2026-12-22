@@ -58,7 +58,6 @@ fn refuse<T>(rule: &'static str, message: impl Into<String>) -> Result<T, Reject
 struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
-    cube_array: bool,
     name: CString,
     stage: ModuleStage,
     workgroup: [u32; 3],
@@ -113,7 +112,6 @@ impl AdmittedModule {
             let emitted = finish::finish(&emit(&guarded, &info, source)?)?;
             entry.words = emitted.words;
             entry.draw_parameters = emitted.draw_parameters;
-            entry.cube_array = emitted.cube_array;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
     }
@@ -171,7 +169,6 @@ impl StageModule {
                 push_bytes: 0,
                 shared: entry.shared,
                 draw_parameters: entry.draw_parameters,
-                cube_array: entry.cube_array,
                 admitted: true,
             },
         }
@@ -197,7 +194,7 @@ impl StageModule {
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
+        naga::valid::Capabilities::empty(),
     )
     .validate(module)
     .or_else(|err| {

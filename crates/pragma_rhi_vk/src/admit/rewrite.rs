@@ -12,6 +12,14 @@
 //!   clamps with `FClamp`, whose result for a NaN is undefined, so a NaN becomes zero first.
 //!   The test for it reads the bits, because `x != x` may be folded away.
 //!
+//! It also corrects what naga's validator lets through and its writer turns into invalid SPIR-V
+//! (found by `mutants.rs` of the facade):
+//!
+//! - a barrier over no memory becomes one over workgroup memory, which is stronger;
+//! - a vector composed of a named constant vector is composed of its components;
+//! - an array whose elements overlap, a constant vector that would need the same decomposition,
+//!   and a loop whose continuing block reads a value that a `continue` skipped are refused.
+//!
 //! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
 //! drop the layout decorations Vulkan refuses there.
 
@@ -32,9 +40,22 @@ pub(super) fn subset(module: &Module) -> Result<(), Rejection> {
     }
     for (_, ty) in module.types.iter() {
         check_type(&ty.inner)?;
+        check_layout(module, &ty.inner)?;
     }
     for (_, expr) in module.global_expressions.iter() {
         match expr {
+            Expression::Compose { ty, components }
+                if module
+                    .types
+                    .get_handle(*ty)
+                    .is_ok_and(|ty| matches!(ty.inner, TypeInner::Vector { .. }))
+                    && components.iter().any(|c| is_constant_vector(module, *c)) =>
+            {
+                return refuse(
+                    "constant-expression",
+                    "a constant vector made of another named constant vector",
+                );
+            }
             Expression::Literal(literal) => check_literal(*literal)?,
             Expression::Constant(_)
             | Expression::ZeroValue(_)
@@ -207,6 +228,18 @@ fn check_type(ty: &TypeInner) -> Result<(), Rejection> {
         | TypeInner::Pointer { .. }
         | TypeInner::Struct { .. }
         | TypeInner::Sampler { .. } => Ok(()),
+        TypeInner::Image {
+            dim: naga::ImageDimension::D1,
+            ..
+        }
+        | TypeInner::Image {
+            dim: naga::ImageDimension::Cube | naga::ImageDimension::D3,
+            arrayed: true,
+            ..
+        } => refuse(
+            "texture-dimension",
+            "a one-dimensional texture, or an array of cube or 3D textures",
+        ),
         TypeInner::Image { class, .. } => match class {
             naga::ImageClass::Sampled { multi: true, .. }
             | naga::ImageClass::Depth { multi: true } => {
@@ -218,6 +251,50 @@ fn check_type(ty: &TypeInner) -> Result<(), Rejection> {
         TypeInner::BindingArray { .. } => refuse("descriptor-array", "an array of descriptors"),
         other => refuse("type", format!("{other:?}")),
     }
+}
+
+/// Whether a global expression is a vector that naga's writer cannot take apart.
+fn is_constant_vector(module: &Module, expr: Handle<Expression>) -> bool {
+    let ty = match module.global_expressions.try_get(expr) {
+        Ok(Expression::ZeroValue(ty)) => *ty,
+        Ok(Expression::Constant(constant)) => match module.constants.try_get(*constant) {
+            Ok(constant) => constant.ty,
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    module
+        .types
+        .get_handle(ty)
+        .is_ok_and(|ty| matches!(ty.inner, TypeInner::Vector { .. }))
+}
+
+/// Elements and members may not overlap or leave their array or structure. naga checks neither
+/// an array's stride against its element nor the sum of an offset and a size for overflow. A
+/// type out of range is left to its validator.
+fn check_layout(module: &Module, ty: &TypeInner) -> Result<(), Rejection> {
+    let size = |ty: Handle<Type>| {
+        module
+            .types
+            .get_handle(ty)
+            .map_or(Some(0), |ty| ty.inner.try_size(module.to_ctx()))
+    };
+    let fits = match ty {
+        TypeInner::Array { base, stride, .. } => size(*base).is_some_and(|size| size <= *stride),
+        TypeInner::Struct { members, span } => members.iter().all(|member| {
+            size(member.ty)
+                .and_then(|size| member.offset.checked_add(size))
+                .is_some_and(|end| end <= *span)
+        }),
+        _ => true,
+    };
+    if !fits {
+        return refuse(
+            "type-layout",
+            "an array's elements overlap, or a member leaves its structure",
+        );
+    }
+    Ok(())
 }
 
 fn check_literal(literal: Literal) -> Result<(), Rejection> {
@@ -240,6 +317,11 @@ struct Rewriter<'a> {
     info: &'a naga::valid::FunctionInfo,
     new: Arena<Expression>,
     places: Vec<Place>,
+    /// The operands of each old expression, and those read since the last one was finished.
+    operands: Vec<Vec<Handle<Expression>>>,
+    read: Vec<Handle<Expression>>,
+    /// Old expressions a `continue` may have skipped, by index; empty until there is one.
+    skipped: Vec<bool>,
     shift_mask: Handle<Expression>,
     magnitude: Handle<Expression>,
     infinity: Handle<Expression>,
@@ -272,6 +354,9 @@ impl<'a> Rewriter<'a> {
             info,
             new,
             places: Vec::with_capacity(old.expressions.len()),
+            operands: Vec::with_capacity(old.expressions.len()),
+            read: Vec::new(),
+            skipped: Vec::new(),
             shift_mask,
             magnitude,
             infinity,
@@ -290,6 +375,7 @@ impl<'a> Rewriter<'a> {
                 .first_and_last()
                 .map_or(at, |(first, _)| first);
             self.places.push(Place { first, at });
+            self.operands.push(core::mem::take(&mut self.read));
         }
         let mut locals = self.old.local_variables.clone();
         for (_, var) in locals.iter_mut() {
@@ -319,15 +405,57 @@ impl<'a> Rewriter<'a> {
             .map_or_else(|| refuse("validation", INTERNAL), Ok)
     }
 
-    fn at(&self, old: Expr) -> Result<Expr, Rejection> {
+    /// The replacement of an operand of what is being rewritten.
+    fn at(&mut self, old: Expr) -> Result<Expr, Rejection> {
+        self.check_skipped(old)?;
+        self.read.push(old);
         Ok(self.place(old)?.at)
     }
 
-    fn option(&self, old: Option<Expr>) -> Result<Option<Expr>, Rejection> {
+    fn check_skipped(&self, old: Expr) -> Result<(), Rejection> {
+        if self.skipped.get(old.index()).copied().unwrap_or(false) {
+            return refuse(
+                "loop-scope",
+                "the end of a loop's body reads a value that a `continue` before it skipped",
+            );
+        }
+        Ok(())
+    }
+
+    /// Marks the expressions of a loop's body that some path to its continuing block skips.
+    /// naga's validator lets that block read all of them. Those of nested blocks it does not.
+    fn mark_skipped(&mut self, body: &Block) {
+        let mut statements = body.iter();
+        if !statements.any(continues) {
+            return;
+        }
+        self.skipped.resize(self.old.expressions.len(), false);
+        for statement in statements {
+            let mut mark = |old: Expr| {
+                if let Some(skipped) = self.skipped.get_mut(old.index()) {
+                    *skipped = true;
+                }
+            };
+            match statement {
+                Statement::Emit(range) => range.clone().for_each(mark),
+                Statement::Call {
+                    result: Some(result),
+                    ..
+                }
+                | Statement::Atomic {
+                    result: Some(result),
+                    ..
+                } => mark(*result),
+                _ => {}
+            }
+        }
+    }
+
+    fn option(&mut self, old: Option<Expr>) -> Result<Option<Expr>, Rejection> {
         old.map(|e| self.at(e)).transpose()
     }
 
-    fn list(&self, old: &[Expr]) -> Result<Vec<Expr>, Rejection> {
+    fn list(&mut self, old: &[Expr]) -> Result<Vec<Expr>, Rejection> {
         old.iter().map(|e| self.at(*e)).collect()
     }
 
@@ -427,10 +555,34 @@ impl<'a> Rewriter<'a> {
             | E::LocalVariable(_)
             | E::CallResult(_)
             | E::AtomicResult { .. } => expr.clone(),
-            E::Compose { ty, ref components } => E::Compose {
-                ty,
-                components: self.list(components)?,
-            },
+            E::Compose { ty, ref components } => {
+                let vector = self
+                    .module
+                    .types
+                    .get_handle(ty)
+                    .is_ok_and(|ty| matches!(ty.inner, TypeInner::Vector { .. }));
+                let mut parts = Vec::with_capacity(components.len());
+                for component in components {
+                    let base = self.at(*component)?;
+                    let whole = matches!(
+                        self.old.expressions.try_get(*component),
+                        Ok(E::Constant(_) | E::ZeroValue(_))
+                    );
+                    match vector_size(self.type_of(*component)) {
+                        // naga would write a constant whose components are not scalars.
+                        Some(size) if vector && whole => {
+                            for index in 0..size as u32 {
+                                parts.push(self.add(E::AccessIndex { base, index }));
+                            }
+                        }
+                        _ => parts.push(base),
+                    }
+                }
+                E::Compose {
+                    ty,
+                    components: parts,
+                }
+            }
             E::Access { base, index } => E::Access {
                 base: self.at(base)?,
                 index: self.at(index)?,
@@ -597,7 +749,7 @@ impl<'a> Rewriter<'a> {
         })
     }
 
-    fn block(&self, block: &Block, whole: &mut bool) -> Result<Block, Rejection> {
+    fn block(&mut self, block: &Block, whole: &mut bool) -> Result<Block, Rejection> {
         let mut out = Block::with_capacity(block.len());
         for statement in block.iter() {
             out.push(self.statement(statement, whole)?, Span::UNDEFINED);
@@ -605,15 +757,30 @@ impl<'a> Rewriter<'a> {
         Ok(out)
     }
 
-    fn statement(&self, statement: &Statement, whole: &mut bool) -> Result<Statement, Rejection> {
+    fn statement(
+        &mut self,
+        statement: &Statement,
+        whole: &mut bool,
+    ) -> Result<Statement, Rejection> {
         use Statement as S;
+        // What a statement reads is checked as it is read; only an expression keeps the list.
+        self.read.clear();
         Ok(match *statement {
             S::Emit(ref range) => match range.first_and_last() {
-                // What was inserted for an expression sits right before it.
-                Some((first, last)) => S::Emit(Range::new_from_bounds(
-                    self.place(first)?.first,
-                    self.at(last)?,
-                )),
+                Some((first, last)) => {
+                    if !self.skipped.is_empty() {
+                        for old in range.clone() {
+                            for operand in self.operands.get(old.index()).into_iter().flatten() {
+                                self.check_skipped(*operand)?;
+                            }
+                        }
+                    }
+                    // What was inserted for an expression sits right before it.
+                    S::Emit(Range::new_from_bounds(
+                        self.place(first)?.first,
+                        self.place(last)?.at,
+                    ))
+                }
                 None => S::Block(Block::new()),
             },
             S::Block(ref block) => S::Block(self.block(block, whole)?),
@@ -646,11 +813,15 @@ impl<'a> Rewriter<'a> {
                 ref body,
                 ref continuing,
                 break_if,
-            } => S::Loop {
-                body: self.block(body, whole)?,
-                continuing: self.block(continuing, whole)?,
-                break_if: self.option(break_if)?,
-            },
+            } => {
+                let new = self.block(body, whole)?;
+                self.mark_skipped(body);
+                S::Loop {
+                    body: new,
+                    continuing: self.block(continuing, whole)?,
+                    break_if: self.option(break_if)?,
+                }
+            }
             S::Break => S::Break,
             S::Continue => S::Continue,
             S::Return { value } => S::Return {
@@ -736,7 +907,32 @@ fn check_barrier(barrier: naga::Barrier) -> Result<naga::Barrier, Rejection> {
     if barrier.contains(naga::Barrier::SUB_GROUP) {
         return refuse("subgroup", "a subgroup barrier");
     }
-    Ok(barrier)
+    // naga writes acquire-release semantics always, which SPIR-V refuses over no memory.
+    Ok(if barrier.is_empty() {
+        naga::Barrier::WORK_GROUP
+    } else {
+        barrier
+    })
+}
+
+/// Whether a statement may continue the loop it is directly in.
+fn continues(statement: &Statement) -> bool {
+    let mut pending = vec![statement];
+    while let Some(statement) = pending.pop() {
+        match statement {
+            Statement::Continue => return true,
+            Statement::Block(block) => pending.extend(block.iter()),
+            Statement::If { accept, reject, .. } => {
+                pending.extend(accept.iter().chain(reject.iter()));
+            }
+            Statement::Switch { cases, .. } => {
+                pending.extend(cases.iter().flat_map(|case| case.body.iter()));
+            }
+            // A `continue` in a nested loop is that loop's.
+            _ => {}
+        }
+    }
+    false
 }
 
 const fn vector_size(ty: &TypeInner) -> Option<VectorSize> {

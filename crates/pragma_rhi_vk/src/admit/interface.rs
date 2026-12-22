@@ -41,6 +41,12 @@ pub(super) fn reflect(
             // zero and there would be no element to clamp an index to.
             let size = inner.try_size(module.to_ctx()).unwrap_or(u32::MAX);
             if var.space == AddressSpace::WorkGroup {
+                if stage != ModuleStage::Compute {
+                    return refuse(
+                        "graphics-workgroup",
+                        "a vertex or fragment stage with workgroup memory",
+                    );
+                }
                 shared = shared.saturating_add(size.checked_next_multiple_of(16).unwrap_or(size));
                 continue;
             }
@@ -104,7 +110,6 @@ pub(super) fn reflect(
             // Filled when the entry point is written.
             words: Vec::new(),
             draw_parameters: false,
-            cube_array: false,
             name,
             stage,
             workgroup: if stage == ModuleStage::Compute {
@@ -155,13 +160,11 @@ fn access(space: AddressSpace, ty: &TypeInner) -> Result<Access, Rejection> {
             },
         ) => {
             let view = match (dim, arrayed) {
-                (D::D1, false) => ViewKind::D1,
                 (D::D2, false) => ViewKind::D2,
                 (D::D2, true) => ViewKind::D2Array,
                 (D::D3, false) => ViewKind::D3,
                 (D::Cube, false) => ViewKind::Cube,
-                (D::Cube, true) => ViewKind::CubeArray,
-                _ => return refuse("texture-dimension", "an arrayed 1D or 3D texture"),
+                _ => return refuse("texture-dimension", format!("{dim:?}, arrayed: {arrayed}")),
             };
             let sample = match class {
                 ImageClass::Storage { format, .. } => {

@@ -948,9 +948,7 @@ impl Device {
         if interface.admitted && !self.adapter.robust {
             return Err(Error::Unavailable);
         }
-        if (interface.draw_parameters && !self.adapter.draw_parameters)
-            || (interface.cube_array && !self.adapter.cube_array)
-        {
+        if interface.draw_parameters && !self.adapter.draw_parameters {
             return Err(Error::Unavailable);
         }
         let pipeline_layout = self

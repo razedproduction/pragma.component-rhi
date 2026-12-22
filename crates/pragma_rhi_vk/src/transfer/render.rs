@@ -2458,6 +2458,68 @@ mod tests {
         )
     }
 
+    /// The binding must hold one element of a runtime array, so that there is one to clamp to;
+    /// workgroup memory starts at zero; and without robust access nothing is admitted.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn admitted_modules_need_robust_access_and_one_element() -> Result<(), Error> {
+        use crate::{AdmittedModule, BufferKind, BufferUse, GroupEntry, LayoutBinding, Stages};
+        let source = "struct P { head: vec4u, tail: array<vec4u> }
+             @group(0) @binding(0) var<storage, read_write> p: P;
+             var<workgroup> w: array<u32, 64>;
+             @compute @workgroup_size(1) fn main() {
+                 p.head = vec4u(arrayLength(&p.tail), w[p.head.x], 7u, 8u);
+                 p.tail[p.head.x + 100u] = vec4u(9u);
+             }";
+        let module = naga::front::wgsl::parse_str(source).map_err(|_| Error::Invalid)?;
+        let module = AdmittedModule::new(&module).map_err(|_| Error::Invalid)?;
+        let stage = module
+            .entry(ModuleStage::Compute, "main")
+            .ok_or(Error::Invalid)?;
+        let mut d = device()?;
+        let set = d.create_set_layout(&[LayoutBinding::new(
+            0,
+            BufferKind::Storage,
+            false,
+            Stages::new(true, false, false),
+        )])?;
+        let layout = d.create_pipeline_layout(&[set])?;
+        assert!(d.adapter.robust);
+        d.adapter.robust = false;
+        let refused = d.create_compute_pipeline(layout, stage.clone());
+        assert!(matches!(refused, Err(Error::Unavailable)));
+        d.adapter.robust = true;
+        let kernel = d.create_compute_pipeline(layout, stage)?;
+        // Only the fixed part, four bytes short of an element, one element, and one and a
+        // half: the array's length is what fits, and never zero.
+        let mut next = 1;
+        for (size, length) in [(16, None), (28, None), (32, Some(1)), (40, Some(1))] {
+            let storage = d.allocate_buffer(64, BufferUse::new(true, false, false))?;
+            d.write(storage, 0, &[0xcd; 64])?;
+            let group = d.create_bind_group(set, &[GroupEntry::new(0, storage, 0, size)])?;
+            d.record(Command::Pipeline(kernel))?;
+            d.record_group(0, group, &[])?;
+            d.record(Command::Dispatch([1, 1, 1]))?;
+            let done = d.submit_recorded(next);
+            next += u64::from(done.is_ok());
+            assert_eq!(done.is_ok(), length.is_some(), "{size}: {done:?}");
+            let Some(length) = length else { continue };
+            let bytes = d.read(storage, 0, 64)?;
+            let found: Vec<_> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            let old = 0xcdcd_cdcd;
+            assert_eq!(
+                found,
+                [[length, 0, 7, 8], [9; 4], [old; 4], [old; 4]].concat()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Vulkan hardware"]
     fn compute_work_creates_no_graphics_objects() -> Result<(), Error> {
