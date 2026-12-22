@@ -14,7 +14,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 
 | ID | Affects | Rework | Verify | Status |
 |---|---|---|---|---|
-| L-01 renderer shaders | renderer | Replace WGSL with Slang, SPIR-V only; drop the 511-line WGSL preprocessor and port about 37 entry points. Native admits only reviewed modules until V5b (L-10). | renderer pipelines built on the native provider; `views_pick` | open |
+| L-01 renderer shaders | renderer | Replace WGSL with Slang, SPIR-V only; drop the 511-line WGSL preprocessor and port about 37 entry points. Native admits general SPIR-V within a subset (L-10, L-29). | renderer pipelines built on the native provider; `views_pick` | open |
 | L-02 backend requests | renderer, ui, engine examples | Replace `VULKAN\|DX12` backend requests and WARP CI jobs with Vulkan-only; DX12 is removed at V6. | examples run on Vulkan; CI without WARP | open |
 | L-03 pass timing | renderer M8 | Per-pass timestamps through `PassTimes` (#47, #48). | renderer M8 timing tests | open |
 | L-04 timing source | profiler P3 | Read GPU timing through `PassTimes`. | profiler P3 | open |
@@ -27,6 +27,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 
 ### L-09 Native `create_shader_module` accepts reviewed modules only
 
+- **Superseded by #64.** Native now also admits other SPIR-V inside the subset (L-10); what
+  remains of this entry is that native takes no WGSL.
 - **Change.** On the native provider `create_shader_module` takes `ShaderSource::SpirV`
   words that equal a reviewed registry binary byte for byte (`TrustedModule`) and returns the
   new `RhiError::UntrustedShader` for anything else, including WGSL. Null and wgpu are
@@ -34,19 +36,34 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Every consumer that selects the native provider with WGSL or its own SPIR-V
   (renderer, ui, engine examples). Today they run wgpu or Null, so nothing breaks until they
   request `Provider::Native`.
-- **Rework.** Keep wgpu for WGSL until L-01 and V5b. Compute consumers use the registry
-  modules (`TrustedModule::named`, `words()`, `interface()`) or wait for V5b.
-- **Verify.** `native_admits_only_registered_modules` in `tests/compute.rs` (hardware).
+- **Rework.** Keep wgpu for WGSL until L-01. Compile Slang to SPIR-V for native. The registry
+  modules (`TrustedModule::named`, `words()`, `interface()`) stay and are used unchanged.
+- **Verify.** `native_names_the_rule` in `tests/admission.rs`.
 - **Status.** open.
 
-### L-10 General shader admission is V5b
+### L-10 General shader admission
 
-- **Change.** The registry is a reviewed table (`integer`, `reduce`, `scanblock`, `scanadd`,
-  `particle`); there is no general Slang admission.
+- **Change.** Native admits application SPIR-V within a subset and refuses the rest with
+  `RhiError::ShaderRejected { rule, message }`. The driver gets SPIR-V this library writes, with
+  bounds checks, not the caller's words. DECISIONS #64; subset and rules in
+  `docs/architecture.md`, "Shader admission".
 - **Affects.** Renderer and any consumer with its own kernels.
-- **Rework.** Add a kernel to the registry through a review (source, args, reflection, SPIR-V
-  review in `docs/architecture.md`) in this repository, or wait for V5b.
-- **Verify.** `tools/package_slang.py` reproduces every registry binary.
+- **Rework.** No registry review is needed any more. Compile with
+  `-target spirv -profile spirv_1_5 -fvk-use-entrypoint-name`; several entry points may share a
+  module. Then:
+  - use uniform buffers for push constants, and Slang defines for specialization constants;
+  - in a loop, write the rest of the body in an `if` where the source has `continue`
+    (`loop-exit`); on wgpu such a loop does not end and is not refused;
+  - declare storage textures with an explicit format (`[[vk::image_format]]`), and write-only
+    ones as `WTexture2D` with `.Store()`: `RWTexture2D` is read-write to the layout;
+  - declare matrices in buffers `column_major` for what the renderer uploads today, and a
+    non-square one so that its stride fits (`row_major float2x3`);
+  - use separate textures, or separate entry points, to compare and to read depth;
+  - port `instance_index` to `SV_VulkanInstanceID` and `vertex_index` to `SV_VulkanVertexID`
+    (L-27), which wgpu reads too;
+  - write buffers and storage textures from compute only.
+- **Verify.** `tests/admission.rs`: `native_names_the_rule`, `native_draws_renderer_shaders`,
+  `native_matches_wgpu`; the consumer's own shaders created on the native provider.
 - **Status.** open.
 
 ### L-11 Native provider scope: buffers and compute only
@@ -88,9 +105,11 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 
 ### L-13 New `RhiError::UntrustedShader` (additive, `#[non_exhaustive]`)
 
-- **Change.** A new error variant.
+- **Change.** A new error variant. Since #64 it means WGSL given to the native provider and
+  nothing else; a SPIR-V module is refused with `RhiError::ShaderRejected`, also new, whose
+  `rule` is a stable short name and whose `message` is not.
 - **Affects.** Consumers that match `RhiError` exhaustively with a wildcard-free `match`.
-- **Rework.** Add a catch-all arm or handle the variant.
+- **Rework.** Add a catch-all arm or handle the variants. Match on `rule`, never on `message`.
 - **Verify.** Workspace build of the consumer against 2.0.
 - **Status.** open.
 
@@ -263,7 +282,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 ### L-26 What native rendering requires
 
 - **Change.** The native provider compiles render pipelines and runs render passes
-  (DECISIONS.md #60, #61). It takes registry stages only and returns an error for: point
+  (DECISIONS.md #60, #61). It takes registry and admitted stages (L-10)
+  and returns an error for: point
   topology; an attachment also sampled in its own pass, a read-only depth attachment
   included; an empty vertex or index range; and more distinct attachment sets in one
   submission than the 256 the caches hold. A device without robust buffer access creates no
@@ -271,7 +291,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   index buffers. Indirect draws with a first instance other than 0 draw nothing on every
   provider, and a submission holds at most 256 indirect draws.
 - **Affects.** renderer, ui: every render pipeline and pass once they move to native.
-- **Rework.** Port the stages to Slang and have them reviewed into the registry; use
+- **Rework.** Port the stages to Slang (L-10); use
   triangle or line topologies; sample depth from a copy or a previous pass's target;
   start indirect draws at instance 0 and pass any base through a buffer; use 16-bit indices
   where the device lacks `fullDrawIndexUint32`.
@@ -309,4 +329,36 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Set `PrimitiveState::strip_index_format` to the format of the index buffer.
 - **Verify.** `null_requires_the_strip_index_format`, `native_strip_formats` and
   `wgpu_strip_formats` in `crates/pragma_rhi/tests/render.rs`.
+- **Status.** open.
+
+## V5 shader admission entries
+
+### L-29 Limits and error kinds of SPIR-V modules on every provider
+
+- **Change.** Before naga reads a SPIR-V module, null and wgpu too refuse one over 1 MiB, with an
+  id bound over 65,536, control flow nested over 128 or types over 32 deep, over 4,096 functions
+  or 64 entry points, or an array over 2^24 elements. Such a module was accepted if naga read it.
+  The error is `RhiError::ShaderRejected`. A recursive function was `RhiError::Shader` and is now
+  `ShaderRejected` with the rule `recursion`. A module that panicked naga is `translator-panic`.
+  On wgpu a stage that reads `SV_InstanceID` or `SV_VertexID` is `ShaderRejected` with the rule
+  `draw-parameters`; it was `RhiError::Shader`. DECISIONS #64.
+- **Affects.** Generated or merged SPIR-V modules of unusual size; code that matches
+  `RhiError::Shader` for a bad SPIR-V module.
+- **Rework.** Split a large module by entry point. Handle both error kinds.
+- **Verify.** The tests of `crates/pragma_rhi/src/screen.rs`;
+  `null_refuses_structure_and_keeps_the_rest` and `null_refuses_cut_modules` in
+  `tests/admission.rs`.
+- **Status.** open.
+
+### L-30 Leaf pipelines take `StageModule`
+
+- **Change.** In `pragma_rhi_vk`, `RenderPipelineSpec::vertex` and `fragment` are `StageModule`
+  instead of `TrustedModule`, so the struct is no longer `Copy` and `new` is no longer `const`.
+  `create_compute_pipeline` and `RenderPipelineSpec::new` take `impl Into<StageModule>`, which a
+  `TrustedModule` is. The non-exhaustive `Access` gained variants with fields, so it no longer
+  casts to an integer. DECISIONS #64. The facade's API only grows (semver-checks passes).
+- **Affects.** Direct users of the leaf; none among the consumers listed above.
+- **Rework.** Write `module.into()` where a field is set directly; clone the spec where it was
+  copied.
+- **Verify.** Workspace build of the user against 2.0.
 - **Status.** open.

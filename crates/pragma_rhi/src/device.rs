@@ -658,11 +658,17 @@ impl Device {
     /// # What admission does not promise
     ///
     /// - An admitted shader still returns undefined *values* where the API does: a derivative in
-    ///   non-uniform control flow, a square root of a negative number, an index out of range
+    ///   non-uniform control flow, a function outside its domain such as the square root of a
+    ///   negative number, the size of a mip level that does not exist, an index out of range
     ///   (which reads some element of the same array).
     /// - Data races between invocations give undefined values, as on every provider.
     /// - A loop that never ends is not refused. The driver may reset the device
     ///   ([`RhiError::DeviceLost`]), or the wait for the submission may not return.
+    /// - On the wgpu provider, naga misreads a loop that is left from inside a `switch`, which
+    ///   Slang writes for a `continue`: the loop does not end. The native provider refuses it
+    ///   by the rule `loop-exit`.
+    ///
+    /// DECISIONS.md #64 has the reasons.
     ///
     /// # Panics inside naga
     ///
