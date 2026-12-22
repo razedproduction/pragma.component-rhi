@@ -218,3 +218,25 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Match on the new enums; build entries with the constructors.
 - **Verify.** `crates/pragma_rhi_vk/tests/dispatch.rs`.
 - **Status.** open.
+
+### L-23 A view needs a usage that can use it
+
+- **Change.** `create_texture_view` is `RhiError::InvalidDescriptor` on every provider when
+  the texture has neither `TEXTURE_BINDING`, `STORAGE_BINDING` nor `RENDER_ATTACHMENT`
+  (DECISIONS #58). WebGPU allows such a view although nothing can use it.
+- **Affects.** Code that creates a default view of every texture, copy-only ones included.
+- **Rework.** Create views only of textures that are bound or rendered to.
+- **Verify.** `*_view_usage`.
+- **Status.** open.
+
+### L-24 Unfilterable textures and filtering samplers cannot be paired
+
+- **Change.** Pipeline creation is `RhiError::ShaderInterface` on every provider when the
+  shader samples a texture declared non-filterable float (or `Sint`, `Uint`) with a sampler
+  declared `Filtering`; Null accepted this, the reference provider already refused it
+  (DECISIONS #58). Native also refuses to bind a view as filterable float when the device
+  cannot filter its format. In the leaf, `BindingKind::Sampler` gains `filtering`.
+- **Affects.** Layouts that use a `Filtering` sampler for depth or 32-bit float textures.
+- **Rework.** Declare the sampler `NonFiltering` and create it with nearest filters.
+- **Verify.** `*_filtering`, `hazards_and_filtering_are_checked`.
+- **Status.** open.

@@ -1729,6 +1729,38 @@ fn check_bindings(
             return Err(mismatch(stage, format!("{at}: {problem}")));
         }
     }
+    let layout_of = |(group, number): (u32, u32)| {
+        usize::try_from(group)
+            .ok()
+            .and_then(|group| groups.get(group))
+            .and_then(|entries| entries.iter().find(|entry| entry.binding == number))
+            .map(|entry| entry.ty)
+    };
+    for &(texture, sampler) in &entry.samplings {
+        let filters = matches!(
+            layout_of(sampler),
+            Some(BindingType::Sampler(SamplerBindingType::Filtering))
+        );
+        let unfilterable = matches!(
+            layout_of(texture),
+            Some(BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: false }
+                    | TextureSampleType::Sint
+                    | TextureSampleType::Uint,
+                ..
+            })
+        );
+        if filters && unfilterable {
+            let (group, number) = texture;
+            return Err(mismatch(
+                stage,
+                format!(
+                    "@group({group}) @binding({number}) is not filterable and is sampled with a \
+                     filtering sampler"
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -469,6 +469,10 @@ the V5a stream:
   part B.
 - Released textures, views and samplers are invalid at once and destroyed after the last
   submission that used them.
+- A view needs a binding or attachment usage. A filtering sampler reaches only bindings that
+  admit filtering, never paired with an unfilterable texture, and only formats the device
+  says it filters (#58).
+- A buffer stride that nothing follows is passed as tightly packed.
 
 Review of the two added kernels (disassembly and `spirv-val`, reproduced by
 `tools/package_slang.py`): `texsample` returns unless `id.xy` is inside the view's mip 0 and

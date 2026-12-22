@@ -102,6 +102,8 @@ pub enum BindingKind {
     Sampler {
         /// Whether it compares depth.
         comparison: bool,
+        /// Whether a sampler that filters may be bound.
+        filtering: bool,
     },
 }
 
@@ -754,6 +756,7 @@ impl Device {
                 .pipeline_layouts
                 .get(&layout)
                 .ok_or(Error::ForeignOwner)?;
+            let (mut unfilterable, mut filters) = (false, false);
             for slot in interface.slots {
                 let set = usize::try_from(slot.set)
                     .ok()
@@ -777,7 +780,13 @@ impl Device {
                             sample: SampleKind::Float | SampleKind::UnfilterableFloat,
                         }
                     ),
-                    Access::Sampler => binding.kind == BindingKind::Sampler { comparison: false },
+                    Access::Sampler => matches!(
+                        binding.kind,
+                        BindingKind::Sampler {
+                            comparison: false,
+                            ..
+                        }
+                    ),
                     Access::StorageImage => {
                         binding.kind
                             == BindingKind::StorageTexture {
@@ -791,6 +800,26 @@ impl Device {
                         "a binding's kind or stage differs from the module's",
                     ));
                 }
+                unfilterable |= matches!(
+                    binding.kind,
+                    BindingKind::Texture {
+                        sample: SampleKind::UnfilterableFloat,
+                        ..
+                    }
+                );
+                filters |= matches!(
+                    binding.kind,
+                    BindingKind::Sampler {
+                        filtering: true,
+                        ..
+                    }
+                );
+            }
+            // The reviewed modules sample every texture with every sampler they declare.
+            if unfilterable && filters {
+                return Err(Error::Interface(
+                    "an unfilterable texture is paired with a filtering sampler",
+                ));
             }
             let key = (layout, module.index());
             if let Some(id) = d.dispatch.pipeline_keys.get(&key) {
@@ -1037,6 +1066,9 @@ impl Device {
                 {
                     return Err(MISMATCH);
                 }
+                if sample == SampleKind::Float && !textures.filterable(bound.texture)? {
+                    return Err(Error::Texture("the device cannot filter this format"));
+                }
                 Ok(image(bound.raw, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
             }
             (BindingKind::StorageTexture { view, format }, GroupResource::View(id)) => {
@@ -1051,9 +1083,15 @@ impl Device {
                 }
                 Ok(image(bound.raw, vk::ImageLayout::GENERAL))
             }
-            (BindingKind::Sampler { comparison }, GroupResource::Sampler(id)) => {
+            (
+                BindingKind::Sampler {
+                    comparison,
+                    filtering,
+                },
+                GroupResource::Sampler(id),
+            ) => {
                 let sampler = textures.sampler(id)?;
-                if sampler.comparison != comparison {
+                if sampler.comparison != comparison || (sampler.filtering && !filtering) {
                     return Err(MISMATCH);
                 }
                 Ok(Descriptor::Image(
@@ -1513,13 +1551,14 @@ impl Device {
             let mut used = 0u64;
             // SAFETY: the stream was validated above: every id names a live buffer, group or
             // pipeline of this device, ranges and counts are within bounds and limits, and the
-            // groups match the pipeline layout with the right number of dynamic offsets. The
-            // slot's pool was drained (timeline wait above), so reset and recording are
-            // exclusive; a command buffer left recording by an earlier failed attempt is reset
-            // with its pool here. The recorder writes to the same command buffer, for ids that
-            // were validated, with the stages its dependencies cover. A global dependency orders every command after all earlier
-            // writes, and the queue is exclusive. Buffers, groups and pipelines are pinned until
-            // the timeline value `index` below completes, by their last-use indices.
+            // groups match the pipeline layout with the right number of dynamic offsets. The slot's
+            // pool was drained (timeline wait above), so reset and recording are exclusive; a
+            // command buffer left recording by an earlier failed attempt is reset with its pool
+            // here. The recorder writes to the same command buffer, for ids that were validated,
+            // with the stages its dependencies cover. A global dependency orders every command
+            // after all earlier writes, and the queue is exclusive. Buffers, groups and pipelines
+            // are pinned until the timeline value `index` below completes, by their last-use
+            // indices.
             //
             // Indirect dispatch: Vulkan requires each count to be at most maxComputeWorkGroupCount
             // (VUID-VkDispatchIndirectCommand-x-00417..00419) and robustBufferAccess does not cover

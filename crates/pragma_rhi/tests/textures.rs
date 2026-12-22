@@ -414,6 +414,17 @@ fn compressed_round_trips(d: &mut Device) -> Result {
         ran += 1;
     }
     eprintln!("compressed formats exercised: {ran}");
+    for (name, family) in [
+        ("BC", DeviceFeatures::TEXTURE_COMPRESSION_BC),
+        ("ASTC", DeviceFeatures::TEXTURE_COMPRESSION_ASTC),
+    ] {
+        let state = if d.features().contains(family) {
+            "ran"
+        } else {
+            "skipped"
+        };
+        eprintln!("{:?} {name} round trips: {state}", d.backend());
+    }
     // Larger than one zeroing tile (256 by 256 texels): zeroing covers the whole mip.
     if d.features()
         .contains(DeviceFeatures::TEXTURE_COMPRESSION_BC)
@@ -438,6 +449,22 @@ providers!(null_compressed, native_compressed, compressed_round_trips);
 struct Kernel {
     layout: BindGroupLayout,
     pipeline: ComputePipeline,
+}
+
+const fn float_2d(filterable: bool) -> BindingType {
+    BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable },
+        view_dimension: TextureViewDimension::D2,
+        multisampled: false,
+    }
+}
+
+const fn storage_2d() -> BindingType {
+    BindingType::StorageTexture {
+        access: StorageTextureAccess::WriteOnly,
+        format: TextureFormat::Rgba8Unorm,
+        view_dimension: TextureViewDimension::D2,
+    }
 }
 
 fn kernel(d: &mut Device, name: &str, types: &[BindingType]) -> Result<Kernel> {
@@ -929,15 +956,46 @@ fn rejected_inputs(d: &mut Device) -> Result {
             whole(out),
         ],
     )?;
-    // Both bound, one after the other, is fine: each dispatch sees only its own group.
+    // A layout may hold more than the module uses: this one adds a storage binding, so one
+    // dispatch sees the subresource both sampled and writable.
+    let wide = kernel(
+        d,
+        "texsample",
+        &[
+            float_2d(true),
+            BindingType::Sampler(SamplerBindingType::NonFiltering),
+            storage_type(false),
+            storage_2d(),
+        ],
+    )?;
+    let conflict = group(
+        d,
+        &wide,
+        &[
+            BindingResource::TextureView(flat),
+            BindingResource::Sampler(kit.sampler),
+            whole(out),
+            BindingResource::TextureView(flat),
+        ],
+    )?;
+    let mut e = CommandEncoder::new(None);
+    run(&mut e, &wide, conflict, (8, 8));
+    assert!(
+        d.submit([e.finish()]).is_err(),
+        "sampled and written at once"
+    );
+    d.destroy_bind_group(conflict)?;
+    // Each dispatch of its own group is fine: the layout changes between them. The store
+    // writes back what the sample read.
     let mut e = CommandEncoder::new(None);
     run(&mut e, &kit.sample, sample, (8, 8));
+    run(&mut e, &kit.store, store, (8, 8));
     d.submit([e.finish()])?;
     d.destroy_bind_group(sample)?;
     d.destroy_bind_group(store)?;
+    check(d, t, &model, all, "after rejected bindings")?;
     d.destroy_texture_view(flat)?;
     d.destroy_texture_view(array)?;
-    check(d, t, &model, all, "after rejected bindings")?;
     Ok(())
 }
 providers!(null_rejected, native_rejected, rejected_inputs);
@@ -1056,3 +1114,126 @@ providers!(
     native_destroy_pending,
     destroy_while_pending
 );
+
+/// A view needs a usage that can use it.
+fn view_needs_usage(d: &mut Device) -> Result {
+    let base = descriptor(
+        TextureFormat::Rgba8Unorm,
+        TextureDimension::D2,
+        extent(4, 4, 1),
+        1,
+    );
+    let copy_only = d.create_texture(&base)?;
+    assert!(matches!(
+        d.create_texture_view(copy_only, &TextureViewDescriptor::default()),
+        Err(RhiError::InvalidDescriptor { .. })
+    ));
+    for usage in [
+        TextureUsages::TEXTURE_BINDING,
+        TextureUsages::STORAGE_BINDING,
+        TextureUsages::RENDER_ATTACHMENT,
+    ] {
+        let t = d.create_texture(&TextureDescriptor {
+            usage,
+            ..base.clone()
+        })?;
+        let v = d.create_texture_view(t, &TextureViewDescriptor::default())?;
+        d.destroy_texture_view(v)?;
+        d.destroy_texture(t)?;
+    }
+    d.destroy_texture(copy_only)?;
+    Ok(())
+}
+providers!(null_view_usage, native_view_usage, view_needs_usage);
+
+/// A filtering sampler cannot be paired with a texture that may not be filtered.
+fn filtering_pairs(d: &mut Device) -> Result {
+    let pipeline = |d: &mut Device, filterable, sampler| {
+        kernel(
+            d,
+            "texsample",
+            &[
+                float_2d(filterable),
+                BindingType::Sampler(sampler),
+                storage_type(false),
+            ],
+        )
+        .map(|_| ())
+    };
+    let refused = pipeline(d, false, SamplerBindingType::Filtering).err();
+    assert!(matches!(
+        refused
+            .and_then(|e| e.downcast::<RhiError>().ok())
+            .as_deref(),
+        Some(RhiError::ShaderInterface { .. })
+    ));
+    pipeline(d, false, SamplerBindingType::NonFiltering)?;
+    pipeline(d, true, SamplerBindingType::Filtering)?;
+    pipeline(d, true, SamplerBindingType::NonFiltering)?;
+    Ok(())
+}
+providers!(null_filtering, native_filtering, filtering_pairs);
+
+/// A stride that no second row or image follows does not limit a copy.
+fn unused_strides(d: &mut Device) -> Result {
+    let info = descriptor(
+        TextureFormat::Rgba8Unorm,
+        TextureDimension::D2,
+        extent(4, 4, 1),
+        1,
+    );
+    let t = d.create_texture(&info)?;
+    let mut bytes = noise(16, 21);
+    bytes.extend([0; 4]);
+    let (src, dst) = (staging(d, 1024)?, staging(d, 1024)?);
+    d.write_buffer(src, 0, &bytes)?;
+    // One row with a stride near u32::MAX, then two rows of one image whose row count is it.
+    for (offset, bytes_per_row, rows_per_image, height) in [
+        (0, Some(0xFFFF_FF00), None, 1),
+        (0, Some(0xFFFF_FF00), Some(u32::MAX), 1),
+        (0, Some(256), Some(u32::MAX), 2),
+    ] {
+        let layout = TexelCopyBufferLayout {
+            offset,
+            bytes_per_row,
+            rows_per_image,
+        };
+        let size = extent(4, height, 1);
+        let mut e = CommandEncoder::new(None);
+        e.copy_buffer_to_texture(
+            TexelCopyBufferInfo {
+                buffer: src,
+                layout,
+            },
+            TexelCopyTextureInfo::new(t),
+            size,
+        );
+        e.copy_texture_to_buffer(
+            TexelCopyTextureInfo::new(t),
+            TexelCopyBufferInfo {
+                buffer: dst,
+                layout,
+            },
+            size,
+        );
+        d.submit([e.finish()])?;
+        assert_eq!(d.read_buffer(dst, 0, 16)?, d.read_buffer(src, 0, 16)?);
+    }
+    // A stride that a second row does follow must fit the buffer.
+    let mut e = CommandEncoder::new(None);
+    e.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer: src,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(0xFFFF_FF00),
+                rows_per_image: None,
+            },
+        },
+        TexelCopyTextureInfo::new(t),
+        extent(4, 2, 1),
+    );
+    assert!(d.submit([e.finish()]).is_err());
+    Ok(())
+}
+providers!(null_strides, native_strides, unused_strides);

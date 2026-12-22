@@ -495,6 +495,8 @@ struct Image {
     spec: TextureSpec,
     format: vk::Format,
     cube: bool,
+    /// Whether the device filters this format linearly.
+    filterable: bool,
     /// Layout of every subresource after the last accepted submission, layer by layer.
     layouts: Vec<vk::ImageLayout>,
     /// The same while a stream is recorded; valid when `stamp` names the stream.
@@ -536,6 +538,8 @@ impl View {
 pub(super) struct Sampler {
     pub(super) raw: vk::Sampler,
     pub(super) comparison: bool,
+    /// Whether it reads more than the nearest texel.
+    pub(super) filtering: bool,
     pub(super) last: u64,
     dead: bool,
 }
@@ -588,6 +592,13 @@ impl State {
             .get(&id)
             .filter(|i| !i.dead)
             .map(|i| &i.spec)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    pub(super) fn filterable(&self, id: u64) -> Result<bool, Error> {
+        self.images
+            .get(&id)
+            .map(|i| i.filterable)
             .ok_or(Error::ForeignOwner)
     }
 
@@ -1104,17 +1115,23 @@ fn buffer_region(
     let side = spec.format.block_side();
     let block = u64::from(spec.format.block_size());
     let [width, height, _] = spec.extent(at.mip);
-    let row_length = layout
-        .bytes_per_row
-        .checked_div(block)
-        .and_then(|n| n.checked_mul(u64::from(side)))
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(LAYOUT)?;
-    let image_height = layout
-        .rows_per_image
-        .checked_mul(u64::from(side))
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(LAYOUT)?;
+    // A stride that nothing follows is left out (zero means tightly packed): the caller's
+    // value may not fit the region, and Vulkan bounds the row length. One that is followed
+    // was already bounded by the buffer's size.
+    let images = size[2] > 1;
+    let rows = size[1].div_ceil(side) > 1;
+    let texels = |followed: bool, blocks: u64| {
+        if !followed {
+            return Ok(0);
+        }
+        blocks
+            .checked_mul(u64::from(side))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(LAYOUT)
+    };
+    let row_blocks = layout.bytes_per_row.checked_div(block).ok_or(LAYOUT)?;
+    let row_length = texels(rows || images, row_blocks)?;
+    let image_height = texels(images, layout.rows_per_image)?;
     let volume = spec.kind == ImageKind::D3;
     let layers = layer_range(spec, at, size);
     let region = vk::BufferImageCopy {
@@ -1452,6 +1469,16 @@ impl Device {
                     }
                 }
             };
+            // SAFETY: a live adapter of this instance and a core format.
+            let properties = unsafe {
+                d.adapter
+                    .runtime
+                    .instance
+                    .get_physical_device_format_properties(d.adapter.physical, raw_format)
+            };
+            let filterable = properties
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
             d.allocated = d.allocated.saturating_add(bytes);
             d.dispatch.textures.images.insert(
                 id,
@@ -1462,6 +1489,7 @@ impl Device {
                     spec,
                     format: raw_format,
                     cube,
+                    filterable,
                     layouts,
                     pending,
                     stamp: 0,
@@ -1497,6 +1525,10 @@ impl Device {
                 .get(&texture)
                 .filter(|i| !i.dead)
                 .ok_or(Error::ForeignOwner)?;
+            let usage = image.spec.usage;
+            if !(usage.sampled || usage.storage || usage.attachment) {
+                return Err(Error::Texture("a view of a texture that is only copied"));
+            }
             let [mip, mips] = spec.mips;
             let [layer, layers] = spec.layers;
             let inside = |base: u32, count: u32, total: u32| {
@@ -1643,6 +1675,8 @@ impl Device {
                 Sampler {
                     raw,
                     comparison: spec.compare.is_some(),
+                    // Anisotropy filters whatever the three modes say.
+                    filtering: mag || minify || mip || spec.anisotropy > 1,
                     last: 0,
                     dead: false,
                 },
@@ -1731,6 +1765,20 @@ mod tests {
             (64, 8)
         );
         assert_eq!(layers, 0..2);
+        // A stride nothing follows is left out, however large the caller's value is.
+        let wide = BufferLayout::new(0, 0xFFFF_FF00, u64::from(u32::MAX));
+        for (size, rows_followed) in [([4, 4, 1], false), ([8, 8, 1], true)] {
+            let layout = if rows_followed {
+                BufferLayout::new(0, 256, u64::from(u32::MAX))
+            } else {
+                wide
+            };
+            let (region, _) = buffer_region(&bc, layout, at(0, 0, 0, 0), size)?;
+            assert_eq!(
+                (region.buffer_row_length, region.buffer_image_height),
+                (if rows_followed { 64 } else { 0 }, 0)
+            );
+        }
         // Mips of different real sizes with the same blocks cannot copy into each other.
         assert!(image_region(&bc, at(2, 0, 0, 0), &bc, at(2, 0, 0, 1), [4, 4, 1]).is_ok());
         assert!(image_region(&bc, at(3, 0, 0, 0), &bc, at(2, 0, 0, 1), [4, 4, 1]).is_err());
@@ -1828,6 +1876,150 @@ mod tests {
         ));
         d.poll(Some(4))?;
         assert_eq!(d.allocation_count(), before.saturating_sub(1));
+        Ok(())
+    }
+
+    /// One dispatch may sample and write one texture, but not one subresource of it, and a
+    /// sampler that filters needs a filterable binding and format.
+    #[test]
+    #[ignore = "requires Vulkan 1.2 with timelines"]
+    fn hazards_and_filtering_are_checked() -> Result<(), Error> {
+        use crate::{
+            BindingKind, BufferKind, Command, GroupEntry, LayoutBinding, Loader, Stages,
+            TrustedModule,
+        };
+        let adapter = Loader::load()?
+            .try_adapters()?
+            .into_iter()
+            .next()
+            .ok_or(Error::Unavailable)?;
+        let mut d = adapter.open()?;
+        let usage = ImageUse::new(true, true, true, true, false);
+        let texture = d.create_texture(&TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [8, 8, 2],
+            2,
+            1,
+            usage,
+        ))?;
+        let view = |d: &mut Device, mip, layer| {
+            let spec = ViewSpec::new(ViewKind::D2, ViewAspect::All, [mip, 1], [layer, 1]);
+            d.create_texture_view(texture, &spec)
+        };
+        let base = view(&mut d, 0, 0)?;
+        let other_mip = view(&mut d, 1, 0)?;
+        let other_layer = view(&mut d, 0, 1)?;
+        let sampler = |d: &mut Device, linear| {
+            d.create_sampler(&SamplerSpec::new(
+                [Address::ClampToEdge; 3],
+                [linear; 3],
+                [0.0, 0.0],
+                None,
+                1,
+            ))
+        };
+        let (nearest, linear) = (sampler(&mut d, false)?, sampler(&mut d, true)?);
+        let out = d.allocate_buffer(1024, crate::BufferUse::new(true, false, false))?;
+        let stages = Stages::new(true, false, false);
+        let layout = |d: &mut Device, sample, filtering| {
+            let kinds = [
+                BindingKind::Texture {
+                    view: ViewKind::D2,
+                    sample,
+                },
+                BindingKind::Sampler {
+                    comparison: false,
+                    filtering,
+                },
+                BindingKind::Buffer(BufferKind::Storage),
+                // Not used by the module: it makes the dispatch able to write a subresource.
+                BindingKind::StorageTexture {
+                    view: ViewKind::D2,
+                    format: TexelFormat::Rgba8Unorm,
+                },
+            ];
+            let bindings: Vec<_> = (0u32..)
+                .zip(kinds)
+                .map(|(i, kind)| LayoutBinding::resource(i, kind, stages))
+                .collect();
+            let set = d.create_set_layout(&bindings)?;
+            Ok::<_, Error>((set, d.create_pipeline_layout(&[set])?))
+        };
+        let group = |d: &mut Device, set, sampler, written| {
+            d.create_bind_group(
+                set,
+                &[
+                    GroupEntry::view(0, base),
+                    GroupEntry::sampler(1, sampler),
+                    GroupEntry::new(2, out, 0, 1024),
+                    GroupEntry::view(3, written),
+                ],
+            )
+        };
+        let module = TrustedModule::named("texsample").ok_or(Error::Invalid)?;
+
+        let (set, pipeline_layout) = layout(&mut d, SampleKind::Float, true)?;
+        let pipeline = d.create_compute_pipeline(pipeline_layout, module)?;
+        let mut index = 0;
+        for (written, allowed) in [(base, false), (other_mip, true), (other_layer, true)] {
+            let bound = group(&mut d, set, linear, written)?;
+            let commands = [
+                Command::Pipeline(pipeline),
+                Command::Group {
+                    index: 0,
+                    group: bound,
+                    first: 0,
+                    count: 0,
+                },
+                Command::Dispatch([1, 1, 1]),
+            ];
+            let result = d.submit_commands(&commands, &[], index + 1);
+            if allowed {
+                result?;
+                index += 1;
+            } else {
+                assert!(matches!(result, Err(Error::Interface(_))), "{result:?}");
+            }
+        }
+
+        // An unfilterable texture with a sampler binding that lets a sampler filter.
+        let (_, refused) = layout(&mut d, SampleKind::UnfilterableFloat, true)?;
+        assert!(matches!(
+            d.create_compute_pipeline(refused, module),
+            Err(Error::Interface(_))
+        ));
+        // A filtering sampler at a binding that forbids filtering.
+        let (strict, strict_layout) = layout(&mut d, SampleKind::UnfilterableFloat, false)?;
+        d.create_compute_pipeline(strict_layout, module)?;
+        assert!(group(&mut d, strict, linear, other_mip).is_err());
+        group(&mut d, strict, nearest, other_mip)?;
+        // A format the device cannot filter cannot be bound as filterable.
+        d.dispatch
+            .textures
+            .images
+            .get_mut(&texture)
+            .ok_or(Error::Invalid)?
+            .filterable = false;
+        assert!(matches!(
+            group(&mut d, set, nearest, other_mip),
+            Err(Error::Texture(_))
+        ));
+        group(&mut d, strict, nearest, other_mip)?;
+        // A texture that is only copied has no view.
+        let copied = d.create_texture(&TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [4, 4, 1],
+            1,
+            1,
+            ImageUse::new(true, true, false, false, false),
+        ))?;
+        let spec = ViewSpec::new(ViewKind::D2, ViewAspect::All, [0, 1], [0, 1]);
+        assert!(matches!(
+            d.create_texture_view(copied, &spec),
+            Err(Error::Texture(_))
+        ));
         Ok(())
     }
 }

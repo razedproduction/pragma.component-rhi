@@ -143,6 +143,7 @@ pub(super) fn binding(ty: BindingType) -> Result<(vk::BindingKind, bool), RhiErr
         BindingType::Sampler(ty) => (
             vk::BindingKind::Sampler {
                 comparison: ty == SamplerBindingType::Comparison,
+                filtering: ty != SamplerBindingType::NonFiltering,
             },
             false,
         ),
