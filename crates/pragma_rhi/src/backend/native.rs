@@ -9,7 +9,7 @@ use crate::{
     TextureViewInfo,
 };
 
-const fn format(format: TextureFormat) -> vk::TexelFormat {
+pub(super) const fn format(format: TextureFormat) -> vk::TexelFormat {
     use TextureFormat as F;
     use vk::TexelFormat as N;
     match format {

@@ -232,11 +232,15 @@ impl<'d> Ctx<'d> {
             }
             ops.push(op);
         }
+        let indirect_draws = passes
+            .iter()
+            .fold(0usize, |sum, pass| sum.saturating_add(pass.indirect));
         Ok(Batch {
             label,
             ops,
             passes,
             indirect,
+            indirect_draws,
         })
     }
 
@@ -892,6 +896,7 @@ impl<'d> Ctx<'d> {
         };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
+        let mut indirect = 0usize;
         for command in &pass.commands {
             let site = site.at(command.name());
             let op = match command {
@@ -1032,12 +1037,9 @@ impl<'d> Ctx<'d> {
                     let entry = self.draw_state(site, pipeline, &groups)?;
                     let (format, range) =
                         index.ok_or_else(|| site.fail("no index buffer is set"))?;
-                    if let Some(strip) = entry.meta.strip_index_format {
-                        site.check(strip == format, || {
-                            "the index format differs from the pipeline's strip_index_format"
-                                .to_owned()
-                        })?;
-                    }
+                    site.check(strip_format_fits(&entry.meta, format), || {
+                        STRIP_FORMAT.to_owned()
+                    })?;
                     let needed = u64::from(indices.end).saturating_mul(index_size(format));
                     site.check(needed <= range.size, || {
                         format!(
@@ -1048,6 +1050,47 @@ impl<'d> Ctx<'d> {
                     Self::check_vertices(site, &entry.meta, &vertex, 0, instances.end, false)?;
                     RenderOp::DrawIndexed(indices.clone(), *base_vertex, instances.clone())
                 }
+                RenderCommand::SetStencilReference(value) => RenderOp::StencilReference(*value),
+                RenderCommand::SetBlendConstant(color) => {
+                    site.check(
+                        [color.r, color.g, color.b, color.a]
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        || "the blend constant is not finite".to_owned(),
+                    )?;
+                    RenderOp::BlendConstant(*color)
+                }
+                RenderCommand::DrawIndirect { buffer, offset }
+                | RenderCommand::DrawIndexedIndirect { buffer, offset } => {
+                    let indexed = matches!(command, RenderCommand::DrawIndexedIndirect { .. });
+                    let entry = self.draw_state(site, pipeline, &groups)?;
+                    if indexed {
+                        let (format, _) =
+                            index.ok_or_else(|| site.fail("no index buffer is set"))?;
+                        site.check(strip_format_fits(&entry.meta, format), || {
+                            STRIP_FORMAT.to_owned()
+                        })?;
+                    }
+                    Self::check_vertices(site, &entry.meta, &vertex, 0, 0, false)?;
+                    let target = self.buffer(*buffer)?;
+                    site.check(target.info.usage.contains(BufferUsages::INDIRECT), || {
+                        "the indirect buffer lacks INDIRECT usage".to_owned()
+                    })?;
+                    site.check(offset.is_multiple_of(4), || {
+                        format!("the indirect offset {offset} is not a multiple of 4")
+                    })?;
+                    let bytes = if indexed { 20 } else { 16 };
+                    site.check(within(*offset, bytes, target.info.size), || {
+                        "the indirect arguments are out of bounds".to_owned()
+                    })?;
+                    scope.buffer(site, *buffer, Use::Read)?;
+                    indirect = indirect.saturating_add(1);
+                    if indexed {
+                        RenderOp::DrawIndexedIndirect(&target.obj, *offset)
+                    } else {
+                        RenderOp::DrawIndirect(&target.obj, *offset)
+                    }
+                }
             };
             ops.push(op);
         }
@@ -1056,6 +1099,7 @@ impl<'d> Ctx<'d> {
             colors,
             depth,
             ops,
+            indirect,
         })
     }
 
@@ -1226,6 +1270,14 @@ impl<'d> Ctx<'d> {
     }
 }
 
+const STRIP_FORMAT: &str =
+    "an indexed strip draw needs the pipeline's strip_index_format to be the index format";
+
+/// WebGPU's rule for indexed draws: a strip pipeline names the index format it is drawn with.
+fn strip_format_fits(meta: &PipelineMeta, format: IndexFormat) -> bool {
+    !meta.strip || meta.strip_index_format == Some(format)
+}
+
 const fn index_size(format: IndexFormat) -> u64 {
     match format {
         IndexFormat::Uint16 => 2,
@@ -1238,6 +1290,8 @@ const fn index_size(format: IndexFormat) -> u64 {
 
 /// The most indirect dispatches one submission may hold (DECISIONS.md #53).
 pub(crate) const MAX_INDIRECT_DISPATCHES: usize = 256;
+/// The most indirect draws one submission may hold (DECISIONS.md #60).
+pub(crate) const MAX_INDIRECT_DRAWS: usize = 256;
 
 impl Device {
     /// Validates a command buffer against the live tables without submitting it.
@@ -1397,6 +1451,21 @@ impl Device {
                     command: "dispatch_workgroups_indirect",
                     reason: format!(
                         "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
+                    ),
+                },
+                true,
+            ));
+        }
+        let draws = batches.iter().fold(0usize, |sum, batch| {
+            sum.saturating_add(batch.indirect_draws)
+        });
+        if draws > MAX_INDIRECT_DRAWS {
+            return Err((
+                RhiError::InvalidCommand {
+                    label: None,
+                    command: "draw_indirect",
+                    reason: format!(
+                        "{draws} indirect draws in one submission, at most {MAX_INDIRECT_DRAWS}"
                     ),
                 },
                 true,

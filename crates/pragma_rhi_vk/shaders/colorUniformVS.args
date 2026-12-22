@@ -1,0 +1,1 @@
+colorUniformVS.slang -entry colorUniformVS -target spirv -profile spirv_1_5 -o colorUniformVS.spv -reflection-json colorUniformVS.json -depfile deps

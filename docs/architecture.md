@@ -478,14 +478,39 @@ Review of the two added kernels (disassembly and `spirv-val`, reproduced by
 `tools/package_slang.py`): `texsample` returns unless `id.xy` is inside the view's mip 0 and
 writes `texels[y * width + x]` only below the buffer's length; `texstore` returns unless
 `id.xy` is inside the image, reads `texels[i]` only below the buffer's length and writes that
-one texel. `texsample` binds a 2D view because naga, which validates every trusted module for
-the facade, cannot parse the size query of an arrayed image.
+one texel. `texsample` binds a 2D view.
+
+## V5b graphics stages
+
+**Decision #59.** The registry also admits `colorPS`, `quadVS`, `quadPS`, `gradient`,
+`colorUniformVS`, `particleVS`, `particlePS` and the kernel `drawclamp`, and `colorVS` for the
+closed profile. Each entry's interface (stage, bindings, sampling pairs, vertex and fragment
+locations, push constant bytes) is checked against its SPIR-V and Slang reflection by a test,
+and is what pipeline creation trusts; naga is not consulted for a registered module on native.
+No storage buffer of a vertex stage is writable, and no graphics stage writes storage.
+
+Review of the new stages (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`):
+
+- `colorUniformVS`: `colorVS` with the same 80-byte block at set 0, binding 0, as a uniform.
+- `particleVS`: reads `particles[v / 3]` only when it is below the buffer's length
+  (`GetDimensions`); `SV_VulkanVertexID` is the raw `VertexIndex`, so no capability beyond
+  `Shader` is declared.
+- `particlePS`: passes the vertex colour through.
+- `drawclamp` (64 threads): thread `i` touches words `16i..16i+11` only, when `i < length/16`.
+
+The facade (#60, #61) compiles render pipelines from registry stages and records passes into the
+same stream as compute and copies. `RenderPass` has stencil reference, blend constant and both
+indirect draws on every provider. `colorVS` reads push constants, which the facade does not
+offer, so it is refused; `colorUniformVS` reads the same block from a uniform. `rhi_golden
+--compare-vulkan` draws every scene through the facade and requires the closed profile's bytes.
+`quadVS` subtracts the draw's base from the instance index; the difference from WGSL is ledger
+L-27.
 
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
-requests wgpu timestamp queries; Null accepts it and native adapters do not
-advertise it. `Device::enable_pass_timing` allocates a fixed ring of report
+requests timestamp queries; Null accepts it, and native adapters advertise it
+when their queue writes timestamps (#62). `Device::enable_pass_timing` allocates a fixed ring of report
 slots and, on a measuring device, one query set with resolve and readback
 buffers per slot. Each later submission that finds a free slot records the
 open frame, every render and compute pass by command buffer and position,
@@ -502,12 +527,16 @@ blocking and swaps storage with the caller's report, so steady-state delivery
 does not allocate; submissions with timing on still allocate inside wgpu.
 A full ring counts skipped submissions instead of growing; the count goes to
 the next report that gets a slot. Pass times are `Measured` (zero is valid),
-`Unsupported` (Null, native, adapters without timestamps or devices without
+`Unsupported` (Null, adapters without timestamps or devices without
 the feature) or `Missed`: a failed readback, a count mismatch, an unwritten
 pair or an interval that is reversed or longer than half the 36-bit range
 wgpu guarantees. Intervals are taken modulo 2^36, so bits above the valid
 ones do not matter. Null never synthesizes a zero. The clock is read only
 while timing is on.
+
+The native provider (#62) writes the same pair around each pass of the caller's
+buffers into a ring of query pools and reads it without waiting once the
+submission completed. It reports no separate recording and queue CPU times.
 
 `Device::memory_report` returns wgpu's allocator totals (live
 sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and
@@ -644,7 +673,11 @@ reference-counted by wgpu and need no graveyard.
 Shaders are parsed and validated by naga inside `pragma_rhi`, before any backend (DECISIONS
 #13), so the null backend rejects exactly what wgpu would and errors point at a line and column.
 The reflection of each entry point — the resources it uses, its `@location` inputs and outputs,
-its workgroup size — is kept with the module. Pipeline creation validates in two parts: the
+its workgroup size — is kept with the module. A build with the `native` feature takes the
+reflection of a registry binary from the registry instead, on every backend (#59): naga cannot
+read every Slang binary (`quadVS`) and reads another interface for some (`gradient`), and the
+wgpu provider refuses those at `create_shader_module`. A build without `native` has no registry,
+so there Null and wgpu read every module with naga and refuse what it cannot. Pipeline creation validates in two parts: the
 descriptor's own rules against the device's limits, and the **shader interface** against the
 pipeline layout, vertex buffers and color targets (`RhiError::ShaderInterface`). Only then does
 a backend compile.

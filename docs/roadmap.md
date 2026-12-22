@@ -1153,6 +1153,59 @@ Use a standalone consumer before integrating any solver.
   1.008; the low `encode_draws` value is a slow base reading of 9.82 µs against 7.42 µs in
   the earlier run), runner noise 0.4%. ASTC still has no native run.
 
+### V5b part B local review: native rendering — 2026-12-22
+
+- Range `e2ceba8..HEAD` on `codex/rhi-v5b-render`. Not pushed; no PR.
+- Scope. Leaf: render pass and framebuffer caches, graphics pipelines from registry stages,
+  render commands with direct, indexed and indirect draws, pass timestamps. Facade: registry
+  reflection, four new pass commands, native `render_job`, passes and timestamps. No Surface.
+  No V5 roadmap checkbox is ticked here; that is the coordinator's.
+- API impact. Facade, additive: `RenderPass::set_stencil_reference`, `set_blend_constant`,
+  `draw_indirect`, `draw_indexed_indirect`; native adapters advertise `PASS_TIMESTAMPS`.
+  Behaviour breaks: ledger L-25, L-26, L-27. Leaf: the render types, `record_pass`,
+  `create_render_pipeline`, the render and `Timestamp` variants of the non-exhaustive
+  `Command`, the timestamp methods, `BufferUse::vertex` and `index`. semver-checks against
+  `codex/rhi-v5b` passes for both crates.
+- Decisions #59 to #62. Unsafe: `transfer/render.rs` 22 (#60) and `transfer/timestamps.rs` 7
+  (#62) are new, `dispatch.rs` goes from 7 to 9; total 133 in 13 files. The audit against
+  the `layers.toml` of `e2ceba8` passes.
+- Checks (Windows 10): fmt; clippy `-D warnings` for the workspace, the Linux target and the
+  facade with none, native and wgpu; facade tests with none, native, wgpu and both (117, 136,
+  119, 139 passed); workspace tests (352 passed) and with `--include-ignored
+  --test-threads=1` on the GTX 650 (423 passed); rustdoc `-D warnings`; MSRV 1.88 all
+  targets (167) and doctests (185); cargo-deny; Miri on the leaf lib (26 passed, 11 Vulkan
+  tests ignored); `package_slang.py`; `rhi_sim --null`. The compute-then-draw facade test
+  was added after that run; it was then run with clippy, the Linux target, MSRV and
+  validation.
+- Hardware. Leaf lib, `dispatch`, `driver_cache`, `recovery`, `presentation`, `render` and
+  facade `timing`, `compute`, `headless`, `textures`, `slang`, `scan`, `render` under
+  synchronization validation on GTX 650 and lavapipe (LLVM 23.1.7): all pass,
+  `check_validation.py` clean.
+- Parity. `rhi_golden --compare-vulkan` on GTX 650 and lavapipe: each of the seven scenes
+  drawn through the native facade equals the closed profile byte for byte, also under
+  synchronization validation.
+- Bench gate against `e2ceba8`, three rounds, run alone. First run: `encode_draws` 1.239
+  (9.05 against 7.34 µs), every other measurement ok. Five alternating runs of that bench
+  read 7.47 to 7.87 µs on head and 7.39 to 7.46 µs on base, and the whole gate rerun passed
+  with all nine ok (`encode_draws` 1.010), runner noise 0.1%. The cause of the slow reading
+  was not found; this bench also read 9.82 µs once on the part A base. Native rendering cost
+  was not benchmarked.
+- Gaps. `rhi_golden --adapter warp` differs on `textured` (`3bd4194f04d5e1fe`), with the
+  same hash at `e2ceba8` (#26). Hosted CI, including the new `render` and `timing` steps,
+  has not run; Linux is compile-checked only. No registry graphics stage uses a storage
+  texture, so attachment against storage use in one pass cannot be expressed; only the
+  sampled case is tested. That test is due with the first registry graphics stage that uses a
+  storage texture. Indirect draws were not measured on DX12, other adapters or wgpu
+  with indirect validation off. Native reports no record and queue CPU times. `6f168f5`
+  changed reflection without its ledger entry; `c8f3837` adds it.
+- Review fixes after `ed5ca85`: colour target lists ending in or holding only `None` built an
+  invalid pipeline (VUID-VkGraphicsPipelineCreateInfo-renderPass-07609, which the native
+  tests passed through); `Device::release` could release the draw clamp's argument buffer;
+  the leaf accepted states and attachment counts and sizes the device refuses; the null
+  provider accepted an indexed strip draw without `strip_index_format` (ledger L-28). The
+  native adapter still reports `Limits::default()`, so on a device with fewer than eight
+  colour attachments the facade accepts what the leaf then refuses.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration

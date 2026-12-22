@@ -10,6 +10,8 @@ mod convert;
 mod gpu;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "native")]
+mod native_render;
 mod null;
 mod texel;
 
@@ -217,6 +219,12 @@ pub(crate) enum RenderOp<'a> {
     SetScissorRect([u32; 4]),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
+    StencilReference(u32),
+    BlendConstant(Color),
+    /// Buffer, offset of four `u32` words.
+    DrawIndirect(&'a BufferObj, u64),
+    /// Buffer, offset of five words.
+    DrawIndexedIndirect(&'a BufferObj, u64),
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -234,6 +242,8 @@ pub(crate) struct RenderPassOp<'a> {
     pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
     pub(crate) depth: Option<DepthOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
+    /// How many of `ops` are indirect draws.
+    pub(crate) indirect: usize,
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -292,6 +302,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
     /// Indirect dispatches in its compute passes, counted while validating.
     pub(crate) indirect: usize,
+    /// Indirect draws in its render passes.
+    pub(crate) indirect_draws: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -326,6 +338,9 @@ pub(crate) enum RenderJob {
         fragment: Option<wgpu::ShaderModule>,
         key: RenderKey,
     },
+    /// The pipeline was created on the native device when the job was prepared.
+    #[cfg(feature = "native")]
+    Native(u64),
     Null,
 }
 
@@ -343,6 +358,8 @@ impl RenderJob {
             } => context
                 .compile_render(label.as_deref(), &layout, &vertex, fragment.as_ref(), &key)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(id) => Ok(Obj::Native(id)),
             Self::Null => Ok(Obj::Null(())),
         }
     }
@@ -441,14 +458,16 @@ impl DeviceBackend {
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
             #[cfg(feature = "native")]
             Self::Native(d) => d
-                .allocate_buffer(
-                    info.size,
-                    pragma_rhi_vk::BufferUse::new(
+                .allocate_buffer(info.size, {
+                    let mut usage = pragma_rhi_vk::BufferUse::new(
                         info.usage.contains(BufferUsages::STORAGE),
                         info.usage.contains(BufferUsages::UNIFORM),
                         info.usage.contains(BufferUsages::INDIRECT),
-                    ),
-                )
+                    );
+                    usage.vertex = info.usage.contains(BufferUsages::VERTEX);
+                    usage.index = info.usage.contains(BufferUsages::INDEX);
+                    usage
+                })
                 .map(Obj::Native)
                 .map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
@@ -567,11 +586,17 @@ impl DeviceBackend {
         &mut self,
         label: Option<&str>,
         source: ShaderSource<'_>,
-        module: &naga::Module,
+        module: Result<&naga::Module, &str>,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
             #[cfg(feature = "wgpu")]
-            Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
+            Self::Wgpu(device) => {
+                let module = module.map_err(|why| RhiError::Shader {
+                    message: format!("the wgpu provider cannot take this module: {why}"),
+                    location: None,
+                })?;
+                device.create_shader_module(label, module).map(Obj::Wgpu)
+            }
             #[cfg(feature = "native")]
             Self::Native(_) => match source {
                 ShaderSource::SpirV(words) => pragma_rhi_vk::TrustedModule::find(words)
@@ -720,7 +745,7 @@ impl DeviceBackend {
     }
 
     pub(crate) fn render_job(
-        &self,
+        &mut self,
         label: Option<&str>,
         layout: &PipelineLayoutObj,
         vertex: &ShaderModuleObj,
@@ -738,7 +763,14 @@ impl DeviceBackend {
                 key: key.clone(),
             }),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("render_job")),
+            Self::Native(d) => native_render::pipeline(
+                d,
+                native_id(layout)?,
+                native_render::trusted(vertex)?,
+                fragment.map(native_render::trusted).transpose()?,
+                key,
+            )
+            .map(RenderJob::Native),
             Self::Null(_) => Ok(RenderJob::Null),
         }
     }
@@ -761,10 +793,7 @@ impl DeviceBackend {
             }),
             #[cfg(feature = "native")]
             Self::Native(d) => {
-                let module = u8::try_from(native_id(module)?)
-                    .ok()
-                    .and_then(pragma_rhi_vk::TrustedModule::from_index)
-                    .ok_or_else(wrong_backend)?;
+                let module = native_render::trusted(module)?;
                 d.create_compute_pipeline(native_id(layout)?, module)
                     .map(ComputeJob::Native)
                     .map_err(native_error)
@@ -788,7 +817,7 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.execute(batches, index, probe),
             #[cfg(feature = "native")]
-            Self::Native(d) => native_execute(d, batches, index),
+            Self::Native(d) => native_execute(d, batches, index, probe),
             Self::Null(device) => device.execute(batches, index),
         }
     }
@@ -947,8 +976,8 @@ impl DeviceBackend {
     }
 }
 #[cfg_attr(
-    not(feature = "wgpu"),
-    expect(unused_variables, reason = "only the wgpu backend has timestamp slots")
+    not(any(feature = "wgpu", feature = "native")),
+    expect(unused_variables, reason = "the null backend has no timestamp slots")
 )]
 impl DeviceBackend {
     /// Whether the backend can time passes once the device has the feature (DECISIONS.md #47).
@@ -956,6 +985,11 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.timestamp_support(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => match d.timestamp_period_ns() {
+                Some(period_ns) => crate::TimestampSupport::Measured { period_ns },
+                None => crate::TimestampSupport::Unsupported,
+            },
             _ => crate::TimestampSupport::Unsupported,
         }
     }
@@ -969,15 +1003,22 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.enable_timestamps(max_passes, slots),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d
+                .enable_timestamps(slots, max_passes.saturating_mul(2))
+                .map_err(native_error),
             _ => Err(RhiError::backend("this backend has no timestamps")),
         }
     }
 
     /// Returns a timestamp slot to idle after a failed submission.
     pub(crate) fn reset_timestamps(&mut self, slot: usize) {
-        #[cfg(feature = "wgpu")]
-        if let Self::Wgpu(device) = self {
-            device.reset_timestamps(slot);
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.reset_timestamps(slot),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.forget_timestamps(u32::try_from(slot).unwrap_or(u32::MAX)),
+            Self::Null(_) => {}
         }
     }
 
@@ -991,6 +1032,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.read_timestamps(slot, passes),
+            #[cfg(feature = "native")]
+            Self::Native(d) => native_render::read_timestamps(d, slot, passes),
             _ => Err(RhiError::backend("this backend has no timestamps")),
         }
     }
@@ -1035,10 +1078,19 @@ fn native_execute(
     d: &mut pragma_rhi_vk::Device,
     batches: &[Batch<'_>],
     index: u64,
+    probe: Option<&mut crate::timing::Probe>,
 ) -> Result<(), RhiError> {
+    let mut timer = probe.as_ref().and_then(|p| {
+        let slot = u32::try_from(p.slot?).ok()?;
+        d.forget_timestamps(slot);
+        Some(native_render::PassTimer::new(slot, p.first, p.max))
+    });
     // The device owns the stream's storage, so a steady-state submission allocates nothing.
     d.record_reset();
-    let result = native_record(d, batches);
+    let result = native_record(d, batches, timer.as_mut());
+    if let (Some(probe), Some(timer)) = (probe, timer) {
+        probe.timed = timer.timed();
+    }
     match result {
         Ok(()) => d.submit_recorded(index).map_err(native_error),
         Err(e) => {
@@ -1075,10 +1127,22 @@ fn texture_point(region: &TexRegion<'_>) -> Result<pragma_rhi_vk::TexturePoint, 
 
 /// Resolves the validated batches into the device's recorded stream.
 #[cfg(feature = "native")]
-fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
+fn native_record(
+    d: &mut pragma_rhi_vk::Device,
+    batches: &[Batch<'_>],
+    mut timer: Option<&mut native_render::PassTimer>,
+) -> Result<(), RhiError> {
     use pragma_rhi_vk::Command;
     let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
-    for op in batches.iter().flat_map(|b| &b.ops) {
+    for (position, batch, op) in batches
+        .iter()
+        .enumerate()
+        .flat_map(|(position, b)| b.ops.iter().map(move |op| (position, b, op)))
+    {
+        let timed = match (&mut timer, op) {
+            (Some(timer), Op::ComputePass(_) | Op::RenderPass(_)) => timer.begin(d, position)?,
+            _ => None,
+        };
         match op {
             Op::CopyBufferToBuffer {
                 src,
@@ -1165,7 +1229,10 @@ fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result
                     .map_err(native_error)?;
                 }
             }
-            Op::RenderPass(_) => return Err(RhiError::NativeUnsupported("render commands")),
+            Op::RenderPass(at) => native_render::record(d, batch.pass(*at)?)?,
+        }
+        if let Some(end) = timed {
+            put(d, end).map_err(native_error)?;
         }
     }
     Ok(())

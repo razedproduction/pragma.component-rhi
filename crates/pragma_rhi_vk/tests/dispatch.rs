@@ -365,3 +365,70 @@ fn the_indirect_scratch_survives_release_attempts() -> T {
     assert_eq!(x, 1, "one step ran after the release attempts");
     Ok(())
 }
+
+/// A graphics stage is a trusted module too, and never a compute kernel.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn graphics_stages_are_not_compute_kernels() -> T {
+    let mut d = adapter()?.open()?;
+    let layout = d.create_pipeline_layout(&[])?;
+    for name in ["colorPS", "quadVS", "particleVS"] {
+        let module = TrustedModule::named(name).ok_or(Error::Invalid)?;
+        assert!(matches!(
+            d.create_compute_pipeline(layout, module),
+            Err(Error::Interface(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn timestamps_are_bounded_and_read_after_completion() -> T {
+    let mut d = adapter()?.open()?;
+    if d.timestamp_period_ns().is_none() {
+        return Ok(());
+    }
+    let buffer = d.allocate_buffer(64, storage())?;
+    let stamp = |slot, query| Command::Timestamp { slot, query };
+    let mut ticks = [0u64; 8];
+    // Nothing is enabled yet.
+    d.record(stamp(0, 0))?;
+    assert!(d.submit_recorded(1).is_err());
+    assert!(d.read_timestamps(0, &mut ticks).is_err());
+    assert!(d.enable_timestamps(0, 4).is_err());
+    assert!(d.enable_timestamps(1, 0).is_err());
+    d.enable_timestamps(1, 4)?;
+    for bad in [
+        [stamp(1, 0), stamp(0, 1)],
+        [stamp(0, 4), stamp(0, 1)],
+        [stamp(0, 0), stamp(0, 0)],
+    ] {
+        for command in bad {
+            d.record(command)?;
+        }
+        assert!(d.submit_recorded(1).is_err());
+    }
+    // Query 1 is left unwritten and reads as zero.
+    for command in [
+        stamp(0, 0),
+        Command::Clear(buffer, 0, 64),
+        stamp(0, 2),
+        stamp(0, 3),
+    ] {
+        d.record(command)?;
+    }
+    d.submit_recorded(1)?;
+    d.poll(Some(1))?;
+    assert_eq!(d.read_timestamps(0, &mut ticks)?, Some(4));
+    let [first, unwritten, begin, end, ..] = ticks;
+    assert!(first != 0 && unwritten == 0 && begin != 0 && end >= begin);
+    // Replacing the pools waits for the submission that wrote them.
+    for command in [stamp(0, 0), stamp(0, 1)] {
+        d.record(command)?;
+    }
+    d.submit_recorded(2)?;
+    d.enable_timestamps(2, 2)?;
+    assert_eq!(d.read_timestamps(0, &mut ticks)?, Some(0));
+    Ok(())
+}

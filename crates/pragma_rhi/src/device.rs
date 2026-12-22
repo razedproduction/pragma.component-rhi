@@ -662,9 +662,11 @@ impl Device {
         let parsed = shader::parse(desc.source)?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
-        let obj = self
-            .backend
-            .create_shader_module(desc.label, desc.source, &parsed.module)?;
+        let obj = self.backend.create_shader_module(
+            desc.label,
+            desc.source,
+            parsed.module.as_deref().map_err(String::as_str),
+        )?;
         self.shader_modules.insert(ModuleEntry {
             parsed,
             serial,

@@ -553,6 +553,10 @@ impl Adapter {
                 let families = a.compression();
                 flags.set(DeviceFeatures::TEXTURE_COMPRESSION_BC, families.bc);
                 flags.set(DeviceFeatures::TEXTURE_COMPRESSION_ASTC, families.astc);
+                flags.set(
+                    DeviceFeatures::PASS_TIMESTAMPS,
+                    a.timestamp_period_ns().is_some(),
+                );
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),

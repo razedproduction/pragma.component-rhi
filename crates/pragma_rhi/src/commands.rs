@@ -541,6 +541,16 @@ pub(crate) enum RenderCommand {
         base_vertex: i32,
         instances: Range<u32>,
     },
+    SetStencilReference(u32),
+    SetBlendConstant(Color),
+    DrawIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
+    DrawIndexedIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
 }
 
 impl RenderCommand {
@@ -554,6 +564,10 @@ impl RenderCommand {
             Self::SetScissorRect { .. } => "set_scissor_rect",
             Self::Draw { .. } => "draw",
             Self::DrawIndexed { .. } => "draw_indexed",
+            Self::SetStencilReference(_) => "set_stencil_reference",
+            Self::SetBlendConstant(_) => "set_blend_constant",
+            Self::DrawIndirect { .. } => "draw_indirect",
+            Self::DrawIndexedIndirect { .. } => "draw_indexed_indirect",
         }
     }
 }
@@ -1084,6 +1098,100 @@ impl RenderPass<'_> {
             base_vertex,
             instances,
         });
+    }
+
+    /// Sets the value the stencil test compares with and `Replace` writes, for both faces.
+    /// A pass starts with 0.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.push(RenderCommand::SetStencilReference(reference));
+    }
+
+    /// Sets the color the `Constant` blend factors read; its components are finite. A pass
+    /// starts with transparent black.
+    pub fn set_blend_constant(&mut self, color: Color) {
+        self.push(RenderCommand::SetBlendConstant(color));
+    }
+
+    /// Draws with four `u32` words read from `buffer` at `offset`: vertex count, instance
+    /// count, first vertex, first instance. The buffer needs
+    /// [`BufferUsages::INDIRECT`](crate::BufferUsages::INDIRECT).
+    ///
+    /// The words are not known when the pass is checked, so they are bounded on the device:
+    /// a draw that would read past a bound vertex buffer, or whose first instance is not 0,
+    /// draws nothing. The native provider guarantees this (DECISIONS.md #60).
+    ///
+    /// ```
+    /// use pragma_rhi::*;
+    ///
+    /// let mut device = Instance::new(&InstanceDescriptor::null())
+    ///     .adapters()
+    ///     .remove(0)
+    ///     .request_device(&DeviceDescriptor::default())?;
+    /// let module = device.create_shader_module(&ShaderModuleDescriptor {
+    ///     label: None,
+    ///     source: ShaderSource::Wgsl(
+    ///         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
+    ///          @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }",
+    ///     ),
+    /// })?;
+    /// let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
+    /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+    ///     label: None,
+    ///     layout,
+    ///     vertex: VertexState { module, entry_point: None, buffers: &[] },
+    ///     primitive: PrimitiveState::default(),
+    ///     depth_stencil: None,
+    ///     multisample: MultisampleState::default(),
+    ///     fragment: Some(FragmentState {
+    ///         module,
+    ///         entry_point: None,
+    ///         targets: &[Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))],
+    ///     }),
+    /// })?;
+    /// let target = device.create_texture(&TextureDescriptor {
+    ///     size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    ///     format: TextureFormat::Rgba8Unorm,
+    ///     usage: TextureUsages::RENDER_ATTACHMENT,
+    ///     ..TextureDescriptor::default()
+    /// })?;
+    /// let view = device.create_texture_view(target, &TextureViewDescriptor::default())?;
+    /// // Vertex count, instance count, first vertex, first instance.
+    /// let arguments = device.create_buffer(&BufferDescriptor {
+    ///     label: None,
+    ///     size: 16,
+    ///     usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+    /// })?;
+    /// device.write_buffer(arguments, 0, &[3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+    ///
+    /// let mut encoder = CommandEncoder::new(None);
+    /// {
+    ///     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+    ///         label: None,
+    ///         color_attachments: &[Some(RenderPassColorAttachment::clear(
+    ///             view,
+    ///             Color::new(0.0, 0.0, 0.0, 1.0),
+    ///         ))],
+    ///         depth_stencil_attachment: None,
+    ///     });
+    ///     pass.set_pipeline(pipeline);
+    ///     pass.set_stencil_reference(1);
+    ///     pass.set_blend_constant(Color::new(1.0, 1.0, 1.0, 1.0));
+    ///     pass.draw_indirect(arguments, 0);
+    /// }
+    /// device.submit([encoder.finish()])?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn draw_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndirect { buffer, offset });
+    }
+
+    /// Draws with five words: index count, instance count, first index, base vertex, first
+    /// instance; bounded as [`Self::draw_indirect`], with the index range checked against
+    /// the index buffer. A base vertex larger in magnitude than the bound vertices also
+    /// draws nothing; the values of the indices themselves are covered by the device's
+    /// robust buffer access.
+    pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndexedIndirect { buffer, offset });
     }
 
     /// Ends the pass (as dropping it does).

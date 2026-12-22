@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod registry;
 mod slang;
 mod transfer;
-pub use registry::{Access, Interface, Slot, TrustedModule};
+pub use registry::{Access, Interface, ModuleStage, Sampling, Scalar, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
 pub use transfer::cache::{
@@ -22,11 +22,18 @@ pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
 };
+pub use transfer::render::{
+    AspectOps, BlendComponentSpec, BlendFactor, BlendOp, ColorAttachmentSpec, ColorTargetSpec,
+    DepthAttachmentSpec, DepthStateSpec, MAX_COLOR, MAX_INDIRECT_DRAWS, PassSpec,
+    RenderPipelineSpec, StencilFaceSpec, StencilOp, Topology, VertexAttributeSpec,
+    VertexBufferSpec, VertexFormat,
+};
 pub use transfer::texture::{
     Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
     SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
     ViewSpec,
 };
+pub use transfer::timestamps::{MAX_TIMESTAMP_QUERIES, MAX_TIMESTAMP_SLOTS};
 pub use transfer::{Adapter, Device, Transfer};
 pub use transfer::{graphics, scan};
 

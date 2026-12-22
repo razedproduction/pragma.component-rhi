@@ -6,11 +6,13 @@
 //! Layouts and pipelines are structural and live as long as the device; bind groups are
 //! per-instance and retire after their last submission. Every object is named by an id that
 //! is never reused, so a foreign or destroyed id is rejected here even without the facade.
+use super::render::{self, PassRecording};
 use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
+use super::timestamps;
 use super::{Device, Error, NEXT, next_id};
-use crate::registry::{Access, TrustedModule};
+use crate::registry::{Access, ModuleStage, Slot, TrustedModule};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -175,8 +177,12 @@ pub struct BufferUse {
     pub storage: bool,
     /// Bindable as a uniform buffer.
     pub uniform: bool,
-    /// Holds indirect dispatch arguments.
+    /// Holds indirect dispatch or draw arguments.
     pub indirect: bool,
+    /// Bindable as a vertex buffer.
+    pub vertex: bool,
+    /// Bindable as an index buffer.
+    pub index: bool,
 }
 
 impl BufferUse {
@@ -186,6 +192,8 @@ impl BufferUse {
             storage,
             uniform,
             indirect,
+            vertex: false,
+            index: false,
         }
     }
 }
@@ -313,7 +321,84 @@ pub enum Command {
         /// Width, height, layers or slices.
         size: [u32; 3],
     },
+    /// Starts the pass [`Device::record_pass`] described; made by that method.
+    BeginPass(u32),
+    /// Ends the pass.
+    EndPass,
+    /// Writes query `query` of timestamp slot `slot`, outside a pass. An even query goes
+    /// ahead of the work it times, the odd one after it.
+    Timestamp {
+        /// The slot, below the count given to [`Device::enable_timestamps`].
+        slot: u32,
+        /// The query, below the count given there; written once per stream.
+        query: u32,
+    },
+    /// Binds a render pipeline. This and the following commands run inside a pass.
+    RenderPipeline(u64),
+    /// Binds a range of a buffer to a vertex slot.
+    VertexBuffer {
+        /// The slot.
+        slot: u32,
+        /// The buffer's id.
+        buffer: u64,
+        /// Start of the range, a multiple of 4.
+        offset: u64,
+        /// Length of the range.
+        size: u64,
+    },
+    /// Binds the index buffer.
+    IndexBuffer {
+        /// The buffer's id.
+        buffer: u64,
+        /// Start of the range, a multiple of the index size.
+        offset: u64,
+        /// Length of the range.
+        size: u64,
+        /// 32-bit indices instead of 16-bit.
+        wide: bool,
+    },
+    /// x, y, width, height, near, far with +Y up, as WebGPU's viewport.
+    Viewport([f32; 6]),
+    /// x, y, width, height from the top left, inside the attachments.
+    Scissor([u32; 4]),
+    /// The stencil reference of both faces.
+    StencilReference(u32),
+    /// The blend constant.
+    BlendConstant([f32; 4]),
+    /// A draw. Every vertex and instance must lie inside the bound buffers.
+    Draw {
+        /// Vertices per instance.
+        vertices: u32,
+        /// Instances.
+        instances: u32,
+        /// First vertex.
+        first_vertex: u32,
+        /// First instance.
+        first_instance: u32,
+    },
+    /// An indexed draw. Index ranges are checked; index values are covered by the device's
+    /// robust buffer access.
+    DrawIndexed {
+        /// Indices per instance.
+        indices: u32,
+        /// Instances.
+        instances: u32,
+        /// First index.
+        first_index: u32,
+        /// Added to every index.
+        base_vertex: i32,
+        /// First instance.
+        first_instance: u32,
+    },
+    /// A draw with four words read from a buffer: id and offset. Arguments that would leave
+    /// a bound buffer, or a first instance other than 0, draw nothing (DECISIONS.md #60).
+    DrawIndirect(u64, u64),
+    /// The indexed form, five words.
+    DrawIndexedIndirect(u64, u64),
 }
+
+/// The bind groups set while a stream is walked: group id and dynamic offsets per set.
+pub(super) type Bound<'a> = [Option<(u64, &'a [u32])>; MAX_SETS];
 
 impl Command {
     /// The texture copy of the command, if it is one.
@@ -512,6 +597,10 @@ pub(super) struct State {
     offsets: Vec<u32>,
     /// Textures, views, samplers and their tracked layouts.
     pub(super) textures: texture::State,
+    /// Render pipelines, passes and framebuffers.
+    pub(super) render: render::State,
+    /// Timestamp query pools.
+    pub(super) timing: timestamps::State,
 }
 
 /// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
@@ -526,12 +615,115 @@ struct Clamp {
 impl State {
     /// Whether the id is a private buffer of the translator, which `release` must not free.
     pub(super) fn is_scratch(&self, id: u64) -> bool {
-        self.clamp.is_some_and(|c| c.args == id) || self.textures.zero == Some(id)
+        self.clamp.is_some_and(|c| c.args == id)
+            || self.render.clamp.is_some_and(|c| c.args == id)
+            || self.textures.zero == Some(id)
     }
 
     /// Whether the id is the private scratch group, which `release_group` must not free.
     fn is_scratch_group(&self, id: u64) -> bool {
         self.clamp.is_some_and(|c| c.group == id)
+            || self.render.clamp.is_some_and(|c| c.group == id)
+    }
+
+    pub(super) fn raw_layout(&self, id: u64) -> Result<vk::PipelineLayout, Error> {
+        self.pipeline_layouts
+            .get(&id)
+            .map(|l| l.raw)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// The Vulkan objects of a private kernel and its group.
+    pub(super) fn clamp_binding(
+        &self,
+        pipeline: u64,
+        group: u64,
+    ) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet), Error> {
+        let pipeline = self.pipelines.get(&pipeline).ok_or(Error::ForeignOwner)?;
+        let group = self.groups.get(&group).ok_or(Error::ForeignOwner)?;
+        Ok((pipeline.raw, self.raw_layout(pipeline.layout)?, group.set))
+    }
+
+    /// Records a group command into the bound sets.
+    pub(super) fn bind<'a>(
+        &self,
+        bound: &mut Bound<'a>,
+        index: u32,
+        group: u64,
+        offsets: &'a [u32],
+        first: u32,
+        count: u32,
+    ) -> Result<(), Error> {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|i| bound.get_mut(i))
+            .ok_or(Error::Interface("a group set index beyond the layout"))?;
+        self.groups
+            .get(&group)
+            .filter(|g| !g.dead)
+            .ok_or(Error::ForeignOwner)?;
+        *slot = Some((group, slice_of(offsets, first, count)?));
+        Ok(())
+    }
+
+    /// The view bound where a module's slot reads.
+    pub(super) fn bound_view(
+        &self,
+        sets: usize,
+        bound: &Bound<'_>,
+        slot: &Slot,
+    ) -> Result<u64, Error> {
+        usize::try_from(slot.set)
+            .ok()
+            .filter(|i| *i < sets)
+            .and_then(|i| bound.get(i).copied().flatten())
+            .and_then(|(id, _)| self.groups.get(&id))
+            .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
+            .and_then(|e| match e.resource {
+                GroupResource::View(view) => Some(view),
+                _ => None,
+            })
+            .ok_or(Error::Interface("a module's texture is not bound"))
+    }
+
+    /// Binds the sets of `layout` from `bound`.
+    ///
+    /// # Safety
+    /// `cmd` is recording and `bound` was checked against `layout` for this draw or dispatch.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn bind_sets(
+        &self,
+        raw: &ash::Device,
+        cmd: vk::CommandBuffer,
+        point: vk::PipelineBindPoint,
+        layout: u64,
+        bound: &Bound<'_>,
+    ) -> Result<(), Error> {
+        let layout = self
+            .pipeline_layouts
+            .get(&layout)
+            .ok_or(Error::ForeignOwner)?;
+        for (index, set_index) in (0..layout.sets.len()).zip(0u32..) {
+            let (id, offsets) = bound
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or(Error::Interface("a bind group of the pipeline is not set"))?;
+            let group = self.groups.get(&id).ok_or(Error::ForeignOwner)?;
+            // SAFETY: per the contract: the set matches the layout at this index and has one
+            // offset per dynamic binding.
+            unsafe {
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    point,
+                    layout.raw,
+                    set_index,
+                    &[group.set],
+                    offsets,
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -555,7 +747,9 @@ impl State {
                 r.destroy_descriptor_set_layout(layout.raw, None);
             }
         }
+        self.render.destroy(r);
         self.textures.destroy(r);
+        self.timing.destroy(r);
         self.set_keys.clear();
         self.layout_keys.clear();
         self.pipeline_keys.clear();
@@ -579,6 +773,12 @@ impl Device {
         }
         if usage.indirect {
             flags |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
+        if usage.vertex {
+            flags |= vk::BufferUsageFlags::VERTEX_BUFFER;
+        }
+        if usage.index {
+            flags |= vk::BufferUsageFlags::INDEX_BUFFER;
         }
         self.allocate_flags(size, false, flags).map(|(id, _)| id)
     }
@@ -730,6 +930,88 @@ impl Device {
         })
     }
 
+    /// The layout must declare every binding of the module, of a matching kind and visible
+    /// to the module's stage.
+    pub(super) fn check_interface(
+        &self,
+        layout: u64,
+        module: TrustedModule,
+        visible: impl Fn(Stages) -> bool,
+    ) -> Result<(), Error> {
+        let interface = module.interface();
+        let pipeline_layout = self
+            .dispatch
+            .pipeline_layouts
+            .get(&layout)
+            .ok_or(Error::ForeignOwner)?;
+        let (mut unfilterable, mut filters) = (false, false);
+        for slot in interface.slots {
+            let set = usize::try_from(slot.set)
+                .ok()
+                .and_then(|i| pipeline_layout.sets.get(i))
+                .and_then(|id| self.dispatch.set_layouts.get(id))
+                .ok_or(Error::Interface("the layout lacks a set of the module"))?;
+            let binding = set
+                .bindings
+                .iter()
+                .find(|b| b.binding == slot.binding)
+                .ok_or(Error::Interface("the layout lacks a binding of the module"))?;
+            let fits = match slot.access {
+                Access::Uniform => binding.kind == BindingKind::Buffer(BufferKind::Uniform),
+                Access::ReadOnly | Access::ReadWrite => {
+                    binding.kind == BindingKind::Buffer(BufferKind::Storage)
+                }
+                Access::Sampled => matches!(
+                    binding.kind,
+                    BindingKind::Texture {
+                        view: ViewKind::D2,
+                        sample: SampleKind::Float | SampleKind::UnfilterableFloat,
+                    }
+                ),
+                Access::Sampler => matches!(
+                    binding.kind,
+                    BindingKind::Sampler {
+                        comparison: false,
+                        ..
+                    }
+                ),
+                Access::StorageImage => {
+                    binding.kind
+                        == BindingKind::StorageTexture {
+                            view: ViewKind::D2,
+                            format: TexelFormat::Rgba8Unorm,
+                        }
+                }
+            };
+            if !fits || !visible(binding.stages) {
+                return Err(Error::Interface(
+                    "a binding's kind or stage differs from the module's",
+                ));
+            }
+            unfilterable |= matches!(
+                binding.kind,
+                BindingKind::Texture {
+                    sample: SampleKind::UnfilterableFloat,
+                    ..
+                }
+            );
+            filters |= matches!(
+                binding.kind,
+                BindingKind::Sampler {
+                    filtering: true,
+                    ..
+                }
+            );
+        }
+        // The reviewed modules sample every texture with every sampler they declare.
+        if unfilterable && filters {
+            return Err(Error::Interface(
+                "an unfilterable texture is paired with a filtering sampler",
+            ));
+        }
+        Ok(())
+    }
+
     /// A compute pipeline of a registry module. The layout must declare, in the compute
     /// stage, every binding of the module's reviewed interface with the matching kind.
     /// Equal requests share one id.
@@ -741,6 +1023,11 @@ impl Device {
     ) -> Result<u64, Error> {
         self.run(|d| {
             let interface = module.interface();
+            // A graphics stage given to the driver as a compute kernel is undefined
+            // behaviour.
+            if interface.stage != ModuleStage::Compute {
+                return Err(Error::Interface("not a compute module"));
+            }
             let limits = d.adapter.props.limits;
             let [x, y, z] = interface.workgroup;
             let invocations = x.checked_mul(y).and_then(|n| n.checked_mul(z));
@@ -751,76 +1038,7 @@ impl Device {
             {
                 return Err(Error::Unavailable);
             }
-            let pipeline_layout = d
-                .dispatch
-                .pipeline_layouts
-                .get(&layout)
-                .ok_or(Error::ForeignOwner)?;
-            let (mut unfilterable, mut filters) = (false, false);
-            for slot in interface.slots {
-                let set = usize::try_from(slot.set)
-                    .ok()
-                    .and_then(|i| pipeline_layout.sets.get(i))
-                    .and_then(|id| d.dispatch.set_layouts.get(id))
-                    .ok_or(Error::Interface("the layout lacks a set of the module"))?;
-                let binding = set
-                    .bindings
-                    .iter()
-                    .find(|b| b.binding == slot.binding)
-                    .ok_or(Error::Interface("the layout lacks a binding of the module"))?;
-                let fits = match slot.access {
-                    Access::Uniform => binding.kind == BindingKind::Buffer(BufferKind::Uniform),
-                    Access::ReadOnly | Access::ReadWrite => {
-                        binding.kind == BindingKind::Buffer(BufferKind::Storage)
-                    }
-                    Access::Sampled => matches!(
-                        binding.kind,
-                        BindingKind::Texture {
-                            view: ViewKind::D2,
-                            sample: SampleKind::Float | SampleKind::UnfilterableFloat,
-                        }
-                    ),
-                    Access::Sampler => matches!(
-                        binding.kind,
-                        BindingKind::Sampler {
-                            comparison: false,
-                            ..
-                        }
-                    ),
-                    Access::StorageImage => {
-                        binding.kind
-                            == BindingKind::StorageTexture {
-                                view: ViewKind::D2,
-                                format: TexelFormat::Rgba8Unorm,
-                            }
-                    }
-                };
-                if !fits || !binding.stages.compute {
-                    return Err(Error::Interface(
-                        "a binding's kind or stage differs from the module's",
-                    ));
-                }
-                unfilterable |= matches!(
-                    binding.kind,
-                    BindingKind::Texture {
-                        sample: SampleKind::UnfilterableFloat,
-                        ..
-                    }
-                );
-                filters |= matches!(
-                    binding.kind,
-                    BindingKind::Sampler {
-                        filtering: true,
-                        ..
-                    }
-                );
-            }
-            // The reviewed modules sample every texture with every sampler they declare.
-            if unfilterable && filters {
-                return Err(Error::Interface(
-                    "an unfilterable texture is paired with a filtering sampler",
-                ));
-            }
+            d.check_interface(layout, module, |stages| stages.compute)?;
             let key = (layout, module.index());
             if let Some(id) = d.dispatch.pipeline_keys.get(&key) {
                 return Ok(*id);
@@ -838,7 +1056,7 @@ impl Device {
                 .map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
             let words = module.words();
-            let layout_raw = pipeline_layout.raw;
+            let layout_raw = d.dispatch.raw_layout(layout)?;
             // SAFETY: the words are the reviewed binary of the registry (never the caller's),
             // the layout is live in this device's table, and the entry point is `main`.
             // The temporary shader module is destroyed once the pipeline exists or failed.
@@ -1143,9 +1361,22 @@ impl Device {
             .pipelines
             .get(&pipeline.ok_or(Error::Interface("a dispatch without a pipeline"))?)
             .ok_or(Error::ForeignOwner)?;
+        self.check_bindings(pipeline.layout, bound, core::iter::once(pipeline.module))?;
+        Ok(pipeline)
+    }
+
+    /// Checks the bound groups and dynamic offsets against a pipeline layout and the modules
+    /// that read them; returns how many sets the layout has.
+    pub(super) fn check_bindings(
+        &self,
+        layout: u64,
+        bound: &Bound<'_>,
+        modules: impl Iterator<Item = TrustedModule>,
+    ) -> Result<usize, Error> {
+        let state = &self.dispatch;
         let layout = state
             .pipeline_layouts
-            .get(&pipeline.layout)
+            .get(&layout)
             .ok_or(Error::ForeignOwner)?;
         let limits = self.adapter.props.limits;
         for (index, set) in layout.sets.iter().enumerate() {
@@ -1215,7 +1446,7 @@ impl Device {
         }
         self.check_hazards(layout.sets.len(), bound)?;
         // Each binding the module reads must cover what its declared type needs.
-        for slot in pipeline.module.interface().slots {
+        for slot in modules.flat_map(|m| m.interface().slots) {
             let size = usize::try_from(slot.set)
                 .ok()
                 .and_then(|i| bound.get(i).copied().flatten())
@@ -1231,7 +1462,7 @@ impl Device {
                 ));
             }
         }
-        Ok(pipeline)
+        Ok(layout.sets.len())
     }
 
     /// The texture views one dispatch sees in the first `sets` bound groups, with the layout
@@ -1320,6 +1551,7 @@ impl Device {
     pub fn record_reset(&mut self) {
         self.dispatch.commands.clear();
         self.dispatch.offsets.clear();
+        self.dispatch.render.specs.clear();
     }
 
     /// Append a command to the device's recorded stream (bounded by [`MAX_COMMANDS`]). The
@@ -1372,16 +1604,25 @@ impl Device {
         ComputeLimits::from_vk(&self.adapter.props.limits)
     }
 
-    /// Validates the stream and returns how many indirect dispatches it holds.
-    fn validate_commands(&self, commands: &[Command], offsets: &[u32]) -> Result<usize, Error> {
+    /// Validates the stream, fills the plan of its passes and returns how many indirect
+    /// dispatches it holds.
+    fn validate_commands(
+        &self,
+        commands: &[Command],
+        offsets: &[u32],
+        plan: &mut render::Plan,
+        written: &mut timestamps::Written,
+    ) -> Result<usize, Error> {
         if commands.len() > MAX_COMMANDS || offsets.len() > MAX_OFFSETS {
             return Err(Error::Interface("the stream is too long"));
         }
         let limits = self.adapter.props.limits;
         let mut pipeline = None;
-        let mut bound: [Option<(u64, &[u32])>; MAX_SETS] = [None; MAX_SETS];
+        let mut bound = Bound::default();
         let mut indirect = 0usize;
-        for command in commands {
+        let mut at = 0usize;
+        while let Some(command) = commands.get(at) {
+            at = at.saturating_add(1);
             match *command {
                 Command::Copy(a, x, b, y, n) => {
                     if a == b {
@@ -1400,6 +1641,9 @@ impl Device {
                         self.check_image_copy(&copy)?;
                     }
                 }
+                Command::Timestamp { slot, query } => {
+                    self.dispatch.timing.check(written, slot, query)?;
+                }
                 Command::Pipeline(id) => {
                     self.dispatch
                         .pipelines
@@ -1412,17 +1656,29 @@ impl Device {
                     group,
                     first,
                     count,
-                } => {
-                    let slot = usize::try_from(index)
-                        .ok()
-                        .and_then(|i| bound.get_mut(i))
-                        .ok_or(Error::Interface("a group set index beyond the layout"))?;
-                    self.dispatch
-                        .groups
-                        .get(&group)
-                        .filter(|g| !g.dead)
-                        .ok_or(Error::ForeignOwner)?;
-                    *slot = Some((group, slice_of(offsets, first, count)?));
+                } => self
+                    .dispatch
+                    .bind(&mut bound, index, group, offsets, first, count)?,
+                Command::BeginPass(spec) => {
+                    let rest = commands.get(at..).unwrap_or_default();
+                    at = at.saturating_add(self.plan_pass(spec, rest, offsets, plan)?);
+                    // Passes and compute passes each start with nothing bound.
+                    pipeline = None;
+                    bound = Bound::default();
+                }
+                Command::EndPass
+                | Command::RenderPipeline(_)
+                | Command::VertexBuffer { .. }
+                | Command::IndexBuffer { .. }
+                | Command::Viewport(_)
+                | Command::Scissor(_)
+                | Command::StencilReference(_)
+                | Command::BlendConstant(_)
+                | Command::Draw { .. }
+                | Command::DrawIndexed { .. }
+                | Command::DrawIndirect(..)
+                | Command::DrawIndexedIndirect(..) => {
+                    return Err(Error::Interface("a render command outside a pass"));
                 }
                 Command::Dispatch(counts) => {
                     self.check_dispatch(pipeline, &bound)?;
@@ -1457,15 +1713,11 @@ impl Device {
         Ok(indirect)
     }
 
-    /// The private scratch that bounds indirect arguments: created at the first indirect
-    /// dispatch from the reviewed `clampargs` module. Nothing the caller names reaches it
-    /// except through the copy the translator itself records.
-    fn ensure_clamp(&mut self) -> Result<Clamp, Error> {
-        if let Some(clamp) = self.dispatch.clamp {
-            return Ok(clamp);
-        }
-        let module = TrustedModule::named("clampargs")
-            .ok_or(Error::Interface("the clampargs module is not registered"))?;
+    /// A private storage and indirect buffer of `bytes` with the reviewed kernel `name` and
+    /// its group over it: buffer, group, pipeline.
+    pub(super) fn make_clamp(&mut self, name: &str, bytes: u64) -> Result<(u64, u64, u64), Error> {
+        let module = TrustedModule::named(name)
+            .ok_or(Error::Interface("a clamp kernel is not registered"))?;
         let set = self.create_set_layout(&[LayoutBinding::new(
             0,
             BufferKind::Storage,
@@ -1474,15 +1726,24 @@ impl Device {
         )])?;
         let layout = self.create_pipeline_layout(&[set])?;
         let pipeline = self.create_compute_pipeline(layout, module)?;
-        let args = self.allocate_buffer(SCRATCH_BYTES, BufferUse::new(true, false, true))?;
-        let group = match self.create_bind_group(set, &[GroupEntry::new(0, args, 0, SCRATCH_BYTES)])
-        {
-            Ok(group) => group,
+        let args = self.allocate_buffer(bytes, BufferUse::new(true, false, true))?;
+        match self.create_bind_group(set, &[GroupEntry::new(0, args, 0, bytes)]) {
+            Ok(group) => Ok((args, group, pipeline)),
             Err(e) => {
                 self.release(args);
-                return Err(e);
+                Err(e)
             }
-        };
+        }
+    }
+
+    /// The private scratch that bounds indirect arguments: created at the first indirect
+    /// dispatch from the reviewed `clampargs` module. Nothing the caller names reaches it
+    /// except through the copy the translator itself records.
+    fn ensure_clamp(&mut self) -> Result<Clamp, Error> {
+        if let Some(clamp) = self.dispatch.clamp {
+            return Ok(clamp);
+        }
+        let (args, group, pipeline) = self.make_clamp("clampargs", SCRATCH_BYTES)?;
         let clamp = Clamp {
             args,
             group,
@@ -1502,7 +1763,29 @@ impl Device {
         if self.submitted.checked_add(1) != Some(index) {
             return Err(Error::Interface("submission indices must be consecutive"));
         }
-        let indirect = self.validate_commands(commands, offsets)?;
+        // The plan's storage is reused, so steady-state streams allocate nothing for it.
+        let mut plan = std::mem::take(&mut self.dispatch.render.plan);
+        plan.clear();
+        let result = self.run_stream(commands, offsets, index, &mut plan);
+        self.dispatch.render.plan = plan;
+        result
+    }
+
+    #[allow(unsafe_code)]
+    fn run_stream(
+        &mut self,
+        commands: &[Command],
+        offsets: &[u32],
+        index: u64,
+        plan: &mut render::Plan,
+    ) -> Result<(), Error> {
+        let mut written = timestamps::Written::default();
+        let indirect = self.validate_commands(commands, offsets, plan, &mut written)?;
+        let draw_clamp = if plan.draws() > 0 {
+            Some(self.ensure_draw_clamp()?)
+        } else {
+            None
+        };
         let clamp = if indirect > 0 {
             Some(self.ensure_clamp()?)
         } else {
@@ -1520,9 +1803,11 @@ impl Device {
             .get(at)
             .ok_or(Error::Interface("no command pool slot"))?
             .until;
+        let until = until.max(self.dispatch.timing.busy_until(commands));
         if until > self.completed {
             self.poll(Some(until))?;
         }
+        let added = self.ensure_targets(plan)?;
         let slot = self
             .slots
             .get(at)
@@ -1530,9 +1815,16 @@ impl Device {
         let cmd = slot.cmd;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        let stages = vk::PipelineStageFlags::COMPUTE_SHADER
-            | vk::PipelineStageFlags::TRANSFER
-            | vk::PipelineStageFlags::DRAW_INDIRECT;
+        use vk::PipelineStageFlags as P;
+        let stages = P::COMPUTE_SHADER
+            | P::TRANSFER
+            | P::DRAW_INDIRECT
+            | P::VERTEX_INPUT
+            | P::VERTEX_SHADER
+            | P::FRAGMENT_SHADER
+            | P::EARLY_FRAGMENT_TESTS
+            | P::LATE_FRAGMENT_TESTS
+            | P::COLOR_ATTACHMENT_OUTPUT;
         use vk::AccessFlags as A;
         let host = [vk::MemoryBarrier::default()
             .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
@@ -1568,13 +1860,24 @@ impl Device {
             // a count above 65535 (<= the guaranteed minimum limit) by (0, 0, 0), and only that
             // slot is dispatched, with a global dependency after the copy and after the kernel.
             // The slot is rewritten before every use, so no earlier content matters.
+            //
+            // Timestamps: each query was checked (enabled slot, in range, written once), the
+            // pools the stream writes are idle (waited above) and each written slot is reset
+            // here, ahead of the first pass, before its queries are written outside a pass.
             unsafe {
                 self.raw
                     .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
                 self.raw.begin_command_buffer(cmd, &begin)?;
+                self.dispatch.timing.reset(&self.raw, cmd, &written);
                 let recorder = Recorder::new(&self.raw, cmd, stages);
-                for command in commands {
-                    let moves = !matches!(command, Command::Pipeline(_) | Command::Group { .. });
+                let mut at = 0usize;
+                let mut pass = 0usize;
+                while let Some(command) = commands.get(at) {
+                    at = at.saturating_add(1);
+                    let moves = !matches!(
+                        command,
+                        Command::Pipeline(_) | Command::Group { .. } | Command::Timestamp { .. }
+                    );
                     if moves {
                         recorder.sync();
                     }
@@ -1591,6 +1894,9 @@ impl Device {
                         ),
                         Command::Clear(a, x, n) => {
                             self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
+                        }
+                        Command::Timestamp { slot, query } => {
+                            self.dispatch.timing.write(&self.raw, cmd, slot, query)
                         }
                         Command::Pipeline(id) => {
                             let p = self
@@ -1732,6 +2038,28 @@ impl Device {
                                 recorder.copy(textures, zero, &copy, |id| Ok(self.get(id)?.raw))?;
                             }
                         }
+                        Command::BeginPass(_) => {
+                            let rest = commands.get(at..).unwrap_or_default();
+                            let work = PassRecording {
+                                cmd,
+                                commands: rest,
+                                offsets,
+                                plan,
+                                index: pass,
+                                clamp: draw_clamp,
+                            };
+                            self.record_render_pass(&recorder, textures, zero, &work)?;
+                            pass = pass.saturating_add(1);
+                            let length = rest
+                                .iter()
+                                .position(|c| matches!(c, Command::EndPass))
+                                .ok_or(Error::Interface("a pass without its end"))?;
+                            at = at.saturating_add(length).saturating_add(1);
+                            pipeline = None;
+                            bound = Bound::default();
+                        }
+                        // Validated to lie inside a pass, which records them.
+                        _ => return Err(Error::Interface("a render command outside a pass")),
                     }
                 }
                 self.raw.cmd_pipeline_barrier(
@@ -1765,11 +2093,34 @@ impl Device {
             textures.commit(index);
         }
         self.dispatch.textures = textures;
-        recorded?;
+        if let Err(e) = recorded {
+            self.discard_targets(added);
+            return Err(e);
+        }
+        // `plan` left the render state: give it back for the bookkeeping.
+        std::mem::swap(&mut self.dispatch.render.plan, plan);
+        self.dispatch
+            .render
+            .commit(&mut self.dispatch.textures, index);
+        for source in self.dispatch.render.indirect_sources() {
+            if let Some(b) = self.buffers.get_mut(&source) {
+                b.last = index;
+            }
+        }
+        std::mem::swap(&mut self.dispatch.render.plan, plan);
+        if let Some(clamp) = draw_clamp {
+            if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
+                g.last = index;
+            }
+            if let Some(b) = self.buffers.get_mut(&clamp.args) {
+                b.last = index;
+            }
+        }
         if let Some(slot) = self.slots.get_mut(at) {
             slot.until = index;
         }
         self.submitted = index;
+        self.dispatch.timing.submitted(&written, index);
         if let Some(clamp) = clamp {
             if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
                 g.last = index;
@@ -1784,6 +2135,9 @@ impl Device {
                 Command::Copy(a, _, b, _, _) => touched = [Some(a), Some(b)],
                 Command::Clear(a, _, _) | Command::DispatchIndirect(a, _) => touched[0] = Some(a),
                 Command::ToTexture { src, .. } => touched[0] = Some(src),
+                Command::VertexBuffer { buffer, .. } | Command::IndexBuffer { buffer, .. } => {
+                    touched[0] = Some(buffer);
+                }
                 Command::FromTexture { dst, .. } => touched[0] = Some(dst),
                 Command::Group { group, .. } => {
                     if let Some(g) = self.dispatch.groups.get_mut(&group) {

@@ -1113,6 +1113,9 @@ fn encode(
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // A pass starts with transparent black on every provider; wgpu would
+            // otherwise require the constant before a draw that reads it.
+            render.set_blend_constant(wgpu::Color::TRANSPARENT);
             for op in &pass.ops {
                 match op {
                     RenderOp::SetPipeline(pipeline) => render.set_pipeline(wgpu_of(pipeline)?),
@@ -1140,6 +1143,16 @@ fn encode(
                     }
                     RenderOp::DrawIndexed(indices, base_vertex, instances) => {
                         render.draw_indexed(indices.clone(), *base_vertex, instances.clone());
+                    }
+                    RenderOp::StencilReference(value) => render.set_stencil_reference(*value),
+                    RenderOp::BlendConstant(color) => {
+                        render.set_blend_constant(convert::color(*color));
+                    }
+                    RenderOp::DrawIndirect(buffer, offset) => {
+                        render.draw_indirect(wgpu_of(buffer)?, *offset);
+                    }
+                    RenderOp::DrawIndexedIndirect(buffer, offset) => {
+                        render.draw_indexed_indirect(wgpu_of(buffer)?, *offset);
                     }
                 }
             }

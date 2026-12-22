@@ -46,7 +46,7 @@ macro_rules! formats {
             }
 
             /// The preferred Vulkan format.
-            const fn vk(self) -> vk::Format {
+            pub(super) const fn vk(self) -> vk::Format {
                 match self {
                     $(Self::$name => vk::Format::$vk,)*
                 }
@@ -106,19 +106,19 @@ pub enum SampleKind {
 }
 
 impl TexelFormat {
-    const fn has_depth(self) -> bool {
+    pub(super) const fn has_depth(self) -> bool {
         matches!(
             self,
             Self::Depth32Float | Self::Depth24Plus | Self::Depth24PlusStencil8
         )
     }
-    const fn has_stencil(self) -> bool {
+    pub(super) const fn has_stencil(self) -> bool {
         matches!(self, Self::Depth24PlusStencil8)
     }
     const fn astc(self) -> bool {
         matches!(self, Self::Astc4x4Unorm | Self::Astc4x4UnormSrgb)
     }
-    const fn compressed(self) -> bool {
+    pub(super) const fn compressed(self) -> bool {
         self.block_side() > 1
     }
     fn aspects(self) -> vk::ImageAspectFlags {
@@ -367,7 +367,7 @@ pub enum Address {
 }
 
 /// A depth comparison of a comparison sampler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[allow(missing_docs)]
 pub enum Compare {
@@ -544,6 +544,24 @@ pub(super) struct Sampler {
     dead: bool,
 }
 
+/// What a render pass needs to know about one view.
+pub(super) struct Target {
+    pub(super) texture: u64,
+    pub(super) image: vk::Image,
+    pub(super) format: TexelFormat,
+    /// The format the image was created with.
+    pub(super) raw_format: vk::Format,
+    pub(super) usage: ImageUse,
+    pub(super) samples: u32,
+    pub(super) kind: ViewKind,
+    /// Whether the view covers every aspect of the format.
+    pub(super) whole_aspect: bool,
+    pub(super) mips: Range<u32>,
+    pub(super) layers: Range<u32>,
+    /// Width and height of the view's first mip.
+    pub(super) extent: [u32; 2],
+}
+
 /// Texture state of a device.
 #[derive(Default)]
 pub(super) struct State {
@@ -600,6 +618,47 @@ impl State {
             .get(&id)
             .map(|i| i.filterable)
             .ok_or(Error::ForeignOwner)
+    }
+
+    /// A live view as an attachment.
+    pub(super) fn target(&self, view: u64) -> Result<Target, Error> {
+        let view = self.view(view)?;
+        let image = self
+            .images
+            .get(&view.texture)
+            .filter(|i| !i.dead)
+            .ok_or(Error::ForeignOwner)?;
+        let (mips, layers) = view.ranges();
+        let [width, height, _] = image.spec.extent(mips.start);
+        Ok(Target {
+            texture: view.texture,
+            image: image.raw,
+            format: image.spec.format,
+            raw_format: image.format,
+            usage: image.spec.usage,
+            samples: image.spec.samples,
+            kind: view.spec.kind,
+            whole_aspect: view.spec.aspect == ViewAspect::All,
+            mips,
+            layers,
+            extent: [width, height],
+        })
+    }
+
+    /// The tracked layouts of a texture.
+    #[cfg(test)]
+    pub(super) fn layouts(&self, id: u64) -> Option<Vec<vk::ImageLayout>> {
+        self.images.get(&id).map(|i| i.layouts.clone())
+    }
+
+    /// The stream discards a subresource: it reads as never written again.
+    pub(super) fn forget(&mut self, id: u64, mip: u32, layer: u32) -> Result<(), Error> {
+        let image = self.touch(id)?;
+        *image
+            .index(mip, layer)
+            .and_then(|i| image.pending.get_mut(i))
+            .ok_or(Error::Invalid)? = vk::ImageLayout::UNDEFINED;
+        Ok(())
     }
 
     /// Mark a view or sampler of a submitted group used at `index`.
@@ -711,20 +770,33 @@ impl<'a> Recorder<'a> {
         Self { raw, cmd, stages }
     }
 
+    /// Every write and every access the stream's stages can make.
+    fn accesses(&self) -> (vk::AccessFlags, vk::AccessFlags) {
+        use vk::AccessFlags as A;
+        let mut write = A::SHADER_WRITE | A::TRANSFER_WRITE;
+        let mut any = write | A::SHADER_READ | A::TRANSFER_READ;
+        if self
+            .stages
+            .contains(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        {
+            write |= A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            any |= write
+                | A::COLOR_ATTACHMENT_READ
+                | A::DEPTH_STENCIL_ATTACHMENT_READ
+                | A::VERTEX_ATTRIBUTE_READ
+                | A::INDEX_READ;
+        }
+        (write, any)
+    }
+
     /// A global memory dependency between the stream's commands.
     #[allow(unsafe_code)]
     pub(super) fn sync(&self) {
         use vk::AccessFlags as A;
+        let (write, any) = self.accesses();
         let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-            .dst_access_mask(
-                A::SHADER_READ
-                    | A::SHADER_WRITE
-                    | A::UNIFORM_READ
-                    | A::TRANSFER_READ
-                    | A::TRANSFER_WRITE
-                    | A::INDIRECT_COMMAND_READ,
-            )];
+            .src_access_mask(write)
+            .dst_access_mask(any | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ)];
         // SAFETY: recording outside a render pass, per the constructor.
         unsafe {
             self.raw.cmd_pipeline_barrier(
@@ -748,15 +820,13 @@ impl<'a> Recorder<'a> {
         old: vk::ImageLayout,
         new: vk::ImageLayout,
     ) {
-        use vk::AccessFlags as A;
+        let (write, any) = self.accesses();
         let barrier = [vk::ImageMemoryBarrier::default()
             .image(image.raw)
             .old_layout(old)
             .new_layout(new)
-            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-            .dst_access_mask(
-                A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
-            )
+            .src_access_mask(write)
+            .dst_access_mask(any)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .subresource_range(vk::ImageSubresourceRange {
@@ -1699,6 +1769,10 @@ impl Device {
         if self.lost {
             return;
         }
+        // Framebuffers go before the views they hold.
+        self.dispatch
+            .render
+            .retire(&self.raw, &self.dispatch.textures, self.completed);
         let freed = self.dispatch.textures.retire(&self.raw, self.completed);
         self.allocated = self.allocated.saturating_sub(freed);
     }

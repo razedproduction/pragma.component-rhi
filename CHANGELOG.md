@@ -4,6 +4,39 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added (V5b part B)
+
+- Native render passes, graphics pipelines from registry modules, `render_job` and direct,
+  indexed and indirect draws; render pass and framebuffer caches of 256 entries each
+  (DECISIONS #59, #60; reviewed kernels `colorUniformVS`, `particleVS`, `particlePS` and
+  `drawclamp`).
+- On every provider: `RenderPass::set_stencil_reference`, `set_blend_constant`,
+  `draw_indirect` and `draw_indexed_indirect`, at most 256 indirect draws per submission
+  (DECISIONS #61).
+- Native pass timestamps: adapters advertise `DeviceFeatures::PASS_TIMESTAMPS` (DECISIONS #62).
+- `rhi_golden --compare-vulkan` also compares every scene drawn through the native facade.
+
+### Changed (V5b part B, breaking toward 2.0)
+
+- Registry binaries are reflected from the registry in builds with `native`; the wgpu provider
+  refuses those naga cannot read the same way, and `colorVS` is refused for its push constants
+  (ledger L-25).
+- What native rendering refuses, and how instance and vertex indices differ between WGSL and
+  Slang: ledger L-26 and L-27.
+- An indexed strip draw needs the pipeline's `strip_index_format` on every provider, the
+  null one included (ledger L-28).
+
+### Fixed (V5b part B)
+
+- Native pipelines whose colour target list ends in `None`, or holds only `None`, match
+  their render pass.
+- The private argument buffer of indirect draws cannot be released.
+- The leaf refuses with typed errors primitive restart on lists, alpha to coverage with one
+  sample, more colour attachments than the device allows and attachments larger than its
+  framebuffers or viewports.
+- A device without `fullDrawIndexUint32` refuses indexed draws from 32-bit index buffers,
+  whose values it could not bound.
+
 ### Changed (breaking toward 2.0; see docs/migration-2.0.md)
 
 - Native provider: `create_shader_module` accepts only reviewed registry

@@ -5,8 +5,10 @@ pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
 pub mod present;
+pub mod render;
 pub mod scan;
 pub mod texture;
+pub mod timestamps;
 use ash::vk;
 use std::{
     collections::HashMap,
@@ -81,6 +83,10 @@ pub struct Adapter {
     anisotropy: bool,
     cube_array: bool,
     draw_parameters: bool,
+    /// Full 32-bit indices, per-target blending, depth bias clamping.
+    full_index: bool,
+    independent_blend: bool,
+    bias_clamp: bool,
     wave: bool,
     robust: bool,
     bits: u32,
@@ -162,6 +168,9 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
         let robust = features.features.robust_buffer_access != 0;
         let anisotropy = features.features.sampler_anisotropy != 0;
         let cube_array = features.features.image_cube_array != 0;
+        let full_index = features.features.full_draw_index_uint32 != 0;
+        let independent_blend = features.features.independent_blend != 0;
+        let bias_clamp = features.features.depth_bias_clamp != 0;
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -172,6 +181,9 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
                 anisotropy,
                 cube_array,
                 draw_parameters: draw.shader_draw_parameters != 0,
+                full_index,
+                independent_blend,
+                bias_clamp,
                 robust,
                 wave: subgroup
                     .supported_stages
@@ -212,6 +224,11 @@ impl Adapter {
             self.props.device_type.as_raw(),
         )
     }
+    /// Nanoseconds per timestamp tick, or `None` when the queue family writes no timestamps.
+    pub fn timestamp_period_ns(&self) -> Option<f32> {
+        let period = self.props.limits.timestamp_period;
+        (self.bits > 0 && period > 0.0).then_some(period)
+    }
     /// The block-compressed families this adapter can enable for textures.
     pub fn compression(&self) -> texture::Compression {
         texture::Compression::new(self.compression.0, self.compression.1)
@@ -243,8 +260,10 @@ impl Adapter {
         if draw && !self.draw_parameters {
             return Err(Error::Unavailable);
         }
-        let mut draw_features =
-            vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(draw);
+        // Registry vertex stages that read the instance index declare it, so a device
+        // enables it wherever the adapter has it.
+        let mut draw_features = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+            .shader_draw_parameters(self.draw_parameters);
         if tiles.bc1 {
             self.tile_profile(compute::Tile::Bc1)?;
         }
@@ -267,6 +286,9 @@ impl Adapter {
             .texture_compression_astc_ldr(compressed.astc)
             .sampler_anisotropy(self.anisotropy)
             .image_cube_array(self.cube_array)
+            .full_draw_index_uint32(self.full_index)
+            .independent_blend(self.independent_blend)
+            .depth_bias_clamp(self.bias_clamp)
             // Defense in depth for the reviewed kernels' own bounds guards (#53).
             .robust_buffer_access(self.robust);
         let extensions = [ash::khr::swapchain::NAME.as_ptr()];

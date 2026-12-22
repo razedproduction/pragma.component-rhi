@@ -47,6 +47,8 @@ use pragma_rhi::{
 };
 
 #[cfg(all(feature = "native", feature = "wgpu"))]
+mod facade;
+#[cfg(all(feature = "native", feature = "wgpu"))]
 mod parity;
 
 type Res<T> = Result<T, Box<dyn Error>>;

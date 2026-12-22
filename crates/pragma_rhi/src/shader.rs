@@ -306,7 +306,9 @@ pub(crate) struct EntryReflection {
 /// A parsed, validated and reflected module.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedShader {
-    pub(crate) module: Arc<naga::Module>,
+    /// The module for a backend that compiles from naga's representation, or why there is
+    /// none: a trusted binary naga cannot read, or reads differently from the registry.
+    pub(crate) module: Result<Arc<naga::Module>, String>,
     pub(crate) info: ShaderModuleInfo,
     pub(crate) entries: Arc<[EntryReflection]>,
 }
@@ -335,8 +337,121 @@ impl ParsedShader {
     }
 }
 
-/// Parses and validates a module and reflects its entry points.
+/// Parses and validates a module and reflects its entry points. A binary of the native
+/// provider's trusted registry is described by the registry, on every backend of a build
+/// with the `native` feature; everything else by naga.
 pub(crate) fn parse(source: ShaderSource<'_>) -> Result<ParsedShader, RhiError> {
+    #[cfg(feature = "native")]
+    if let ShaderSource::SpirV(words) = source
+        && let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words)
+    {
+        let entries = trusted_reflection(trusted)?;
+        let module = match naga_reflection(source) {
+            Ok((module, read)) if read == entries => Ok(Arc::new(module)),
+            Ok(_) => Err("naga reads another interface than the registry's".to_owned()),
+            Err(err) => Err(err.to_string()),
+        };
+        return Ok(parsed(module, entries));
+    }
+    let (module, entries) = naga_reflection(source)?;
+    Ok(parsed(Ok(Arc::new(module)), entries))
+}
+
+fn parsed(
+    module: Result<Arc<naga::Module>, String>,
+    entries: Vec<EntryReflection>,
+) -> ParsedShader {
+    let info = ShaderModuleInfo {
+        entry_points: entries
+            .iter()
+            .map(|entry| EntryPointInfo {
+                name: entry.name.clone(),
+                stage: entry.stage,
+                workgroup_size: entry.workgroup_size,
+            })
+            .collect(),
+    };
+    ParsedShader {
+        module,
+        info,
+        entries: entries.into(),
+    }
+}
+
+/// The registry's description of a trusted module, in the shape naga's reflection has.
+#[cfg(feature = "native")]
+fn trusted_reflection(
+    trusted: pragma_rhi_vk::TrustedModule,
+) -> Result<Vec<EntryReflection>, RhiError> {
+    use pragma_rhi_vk::{Access, ModuleStage, Scalar};
+    let interface = trusted.interface();
+    if interface.push_bytes != 0 {
+        return Err(RhiError::Shader {
+            message: "the module reads push constants, which this crate does not offer; \
+                      colorUniformVS reads the same values from a uniform buffer"
+                .to_owned(),
+            location: None,
+        });
+    }
+    let kinds = |list: &[(u32, Scalar)]| {
+        list.iter()
+            .map(|(location, scalar)| {
+                let kind = match scalar {
+                    Scalar::Uint => IoKind::Uint,
+                    Scalar::Sint => IoKind::Sint,
+                    _ => IoKind::Float,
+                };
+                (*location, kind)
+            })
+            .collect()
+    };
+    let bindings = interface
+        .slots
+        .iter()
+        .map(|slot| ShaderBinding {
+            group: slot.set,
+            binding: slot.binding,
+            ty: match slot.access {
+                Access::Uniform => ShaderBindingType::Uniform {
+                    min_size: slot.min_size,
+                },
+                Access::ReadOnly | Access::ReadWrite => ShaderBindingType::Storage {
+                    read_only: slot.access == Access::ReadOnly,
+                    min_size: slot.min_size,
+                },
+                Access::Sampled => ShaderBindingType::Texture {
+                    sample: ShaderSampleKind::Float,
+                    dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                Access::Sampler => ShaderBindingType::Sampler { comparison: false },
+                Access::StorageImage => ShaderBindingType::StorageTexture {
+                    format: Some(TextureFormat::Rgba8Unorm),
+                    access: StorageTextureAccess::WriteOnly,
+                    dimension: TextureViewDimension::D2,
+                },
+                _ => ShaderBindingType::Unsupported("this kind of binding is not supported"),
+            },
+        })
+        .collect();
+    Ok(vec![EntryReflection {
+        name: "main".to_owned(),
+        stage: match interface.stage {
+            ModuleStage::Vertex => ShaderStage::Vertex,
+            ModuleStage::Fragment => ShaderStage::Fragment,
+            _ => ShaderStage::Compute,
+        },
+        workgroup_size: Some(interface.workgroup),
+        bindings,
+        samplings: interface.samplings.to_vec(),
+        inputs: kinds(interface.inputs),
+        outputs: kinds(interface.outputs),
+    }])
+}
+
+fn naga_reflection(
+    source: ShaderSource<'_>,
+) -> Result<(naga::Module, Vec<EntryReflection>), RhiError> {
     let (module, text) = match source {
         ShaderSource::Wgsl(text) => {
             let module = naga::front::wgsl::parse_str(text).map_err(|err| RhiError::Shader {
@@ -372,21 +487,7 @@ pub(crate) fn parse(source: ShaderSource<'_>) -> Result<ParsedShader, RhiError> 
             location: text.and_then(|text| err.location(text)).map(location),
         })?;
     let entries = reflect(&module, &info)?;
-    let info = ShaderModuleInfo {
-        entry_points: entries
-            .iter()
-            .map(|entry| EntryPointInfo {
-                name: entry.name.clone(),
-                stage: entry.stage,
-                workgroup_size: entry.workgroup_size,
-            })
-            .collect(),
-    };
-    Ok(ParsedShader {
-        module: Arc::new(module),
-        info,
-        entries: entries.into(),
-    })
+    Ok((module, entries))
 }
 
 const fn location(at: naga::SourceLocation) -> SourceLocation {
@@ -738,5 +839,57 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
     fn spirv_garbage_is_an_error() {
         let err = parse(ShaderSource::SpirV(&[0xdead_beef, 1, 2, 3, 4])).unwrap_err();
         assert!(matches!(err, RhiError::Shader { location: None, .. }));
+    }
+
+    /// Every trusted module reflects from the registry, and naga, where it can read the
+    /// binary, says the same. `gradient`'s storage texture is the known exception: its
+    /// binary has no `NonReadable` decoration.
+    #[cfg(feature = "native")]
+    #[test]
+    fn registry_and_naga_reflection_agree() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../pragma_rhi_vk/shaders");
+        let mut disagree = Vec::new();
+        let mut unreadable = Vec::new();
+        for name in [
+            "integer",
+            "reduce",
+            "scanblock",
+            "scanadd",
+            "particle",
+            "clampargs",
+            "texsample",
+            "texstore",
+            "drawclamp",
+            "colorPS",
+            "quadVS",
+            "quadPS",
+            "gradient",
+            "colorUniformVS",
+            "particleVS",
+            "particlePS",
+        ] {
+            let bytes = std::fs::read(format!("{dir}/{name}.spv")).unwrap();
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            let parsed = parse(ShaderSource::SpirV(&words)).unwrap();
+            assert_eq!(parsed.entries.len(), 1, "{name}");
+            assert_eq!(parsed.info.entry_points[0].name, "main", "{name}");
+            match naga_reflection(ShaderSource::SpirV(&words)) {
+                Err(_) => unreadable.push(name),
+                Ok((_, entries)) if entries.as_slice() != &*parsed.entries => disagree.push(name),
+                Ok(_) => {}
+            }
+            assert_eq!(
+                parsed.module.is_ok(),
+                !unreadable.contains(&name) && !disagree.contains(&name),
+                "{name}"
+            );
+        }
+        assert_eq!(disagree, ["gradient"]);
+        assert_eq!(unreadable, ["quadVS"]);
     }
 }

@@ -216,7 +216,7 @@ fn exercise(provider: Provider) -> Result {
     assert_eq!(d.deferred_destructions(), 0);
     assert_eq!(d.read_buffer(dst, 0, 64)?, expected);
     if provider == Provider::Native {
-        // Render commands are not translated yet (V5b part B).
+        // A pass that only loads and stores runs.
         let target = d.create_texture(&TextureDescriptor {
             usage: TextureUsages::RENDER_ATTACHMENT,
             ..Default::default()
@@ -234,10 +234,8 @@ fn exercise(provider: Provider) -> Result {
             })],
             ..Default::default()
         });
-        assert!(matches!(
-            d.submit([render.finish()]),
-            Err(RhiError::NativeUnsupported(_))
-        ));
+        let done = d.submit([render.finish()])?;
+        d.wait(done)?;
         d.destroy_texture_view(view)?;
         d.destroy_texture(target)?;
     }
@@ -248,5 +246,44 @@ fn exercise(provider: Provider) -> Result {
     assert!(matches!(d.poll(), Err(RhiError::DeviceLost)));
     other.write_buffer(foreign, 0, &pattern)?;
     assert_eq!(other.read_buffer(foreign, 0, 32)?, pattern);
+    Ok(())
+}
+
+/// The registry describes trusted binaries, so the null provider takes stages naga cannot
+/// read; push constants are refused by name.
+#[cfg(feature = "native")]
+#[test]
+fn trusted_stages_reflect_from_the_registry() -> Result {
+    use pragma_rhi::{ShaderModuleDescriptor, ShaderSource, ShaderStage};
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        let (chunks, _) = bytes.as_chunks::<4>();
+        chunks.iter().map(|w| u32::from_le_bytes(*w)).collect()
+    }
+    let adapter = Instance::new(&InstanceDescriptor::null())
+        .adapters()
+        .into_iter()
+        .next()
+        .ok_or("no null adapter")?;
+    let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    let quad = words(include_bytes!("../../pragma_rhi_vk/shaders/quadVS.spv"));
+    let module = device.create_shader_module(&ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(&quad),
+    })?;
+    let info = device.shader_module_info(module)?;
+    let entry = info.entry_points.first().ok_or("no entry point")?;
+    assert_eq!(
+        (entry.name.as_str(), entry.stage),
+        ("main", ShaderStage::Vertex)
+    );
+    let pushing = words(include_bytes!("../../pragma_rhi_vk/shaders/colorVS.spv"));
+    let refused = device.create_shader_module(&ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(&pushing),
+    });
+    assert!(
+        matches!(&refused, Err(RhiError::Shader { message, .. }) if message.contains("push constants")),
+        "{refused:?}"
+    );
     Ok(())
 }

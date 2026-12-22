@@ -240,3 +240,73 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Declare the sampler `NonFiltering` and create it with nearest filters.
 - **Verify.** `*_filtering`, `hazards_and_filtering_are_checked`.
 - **Status.** open.
+
+## V5b part B entries (native rendering)
+
+### L-25 Registry binaries are described by the registry, not by naga
+
+- **Change.** In a build with the `native` feature, a SPIR-V binary of the trusted registry is
+  reflected from the registry on every provider (DECISIONS.md #59). wgpu returns
+  `RhiError::Shader` from `create_shader_module` for a registry binary naga rejects
+  (`quadVS`) or reads differently (`gradient`, whose storage texture naga takes as
+  read-write; the registry says write-only). `colorVS` is refused by every provider because
+  it reads push constants. A build without `native` still reflects through naga, so its null
+  provider rejects the binaries naga cannot read.
+- **Affects.** wgpu users of the `gradient` binary; code that creates `colorVS` through the
+  facade.
+- **Rework.** Declare `gradient`'s storage texture write-only and use it on the native
+  provider; replace `colorVS` with `colorUniformVS` and pass the matrix and scale in a
+  uniform buffer at set 0, binding 0.
+- **Verify.** `registry_and_naga_reflection_agree`, `trusted_stages_reflect_from_the_registry`.
+- **Status.** open.
+
+### L-26 What native rendering requires
+
+- **Change.** The native provider compiles render pipelines and runs render passes
+  (DECISIONS.md #60, #61). It takes registry stages only and returns an error for: point
+  topology; an attachment also sampled in its own pass, a read-only depth attachment
+  included; an empty vertex or index range; and more distinct attachment sets in one
+  submission than the 256 the caches hold. A device without robust buffer access creates no
+  render pipelines, and one without `fullDrawIndexUint32` refuses indexed draws from 32-bit
+  index buffers. Indirect draws with a first instance other than 0 draw nothing on every
+  provider, and a submission holds at most 256 indirect draws.
+- **Affects.** renderer, ui: every render pipeline and pass once they move to native.
+- **Rework.** Port the stages to Slang and have them reviewed into the registry; use
+  triangle or line topologies; sample depth from a copy or a previous pass's target;
+  start indirect draws at instance 0 and pass any base through a buffer; use 16-bit indices
+  where the device lacks `fullDrawIndexUint32`.
+- **Verify.** `crates/pragma_rhi/tests/render.rs`, `crates/pragma_rhi_vk/tests/render.rs`,
+  `a_device_without_full_indices_refuses_32_bit_indexed_draws`.
+- **Status.** open.
+
+### L-27 Instance and vertex indices differ between WGSL and Slang
+
+- **Change.** On Vulkan, WGSL's `instance_index` is `InstanceIndex`, which includes
+  `first_instance`, and `vertex_index` is `VertexIndex`, which includes `first_vertex` or the
+  base vertex. Slang's `SV_InstanceID` compiles to `InstanceIndex - BaseInstance` and
+  `SV_VertexID` to `VertexIndex - BaseVertex` (checked in slangc's SPIR-V); both also declare
+  the `DrawParameters` capability. `SV_VulkanInstanceID` and `SV_VulkanVertexID` are the raw
+  values.
+- **Affects.** renderer: every ported vertex stage that reads either index.
+- **Rework.** Port `instance_index` to `SV_VulkanInstanceID` and `vertex_index` to
+  `SV_VulkanVertexID`. Use `SV_InstanceID` or `SV_VertexID` only where the value must start
+  at zero whatever the draw's base. `quadVS` uses `SV_InstanceID`, so its offsets start at
+  zero for any `first_instance`.
+- **Verify.** No test compares this yet: the statement rests on the SPIR-V that slangc
+  emits. A port has to draw with a non-zero `first_instance` and `first_vertex` and compare
+  with the wgpu reference.
+- **Status.** open.
+
+### L-28 Indexed strip draws need the pipeline's `strip_index_format`
+
+- **Change.** A `draw_indexed` or `draw_indexed_indirect` of a strip pipeline whose
+  `strip_index_format` is `None`, or differs from the bound index format, is
+  `RhiError::InvalidCommand` on every provider, as WebGPU requires. The null provider
+  accepted the `None` case before; wgpu and native refused it at submission with
+  `RhiError::Backend`.
+- **Affects.** Code that draws indexed strips and leaves the format unset, in tests that run
+  on the null provider first of all.
+- **Rework.** Set `PrimitiveState::strip_index_format` to the format of the index buffer.
+- **Verify.** `null_requires_the_strip_index_format`, `native_strip_formats` and
+  `wgpu_strip_formats` in `crates/pragma_rhi/tests/render.rs`.
+- **Status.** open.
