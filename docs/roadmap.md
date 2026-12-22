@@ -1137,6 +1137,21 @@ Use a standalone consumer before integrating any solver.
   the V5a base (DECISIONS #26). Hosted CI, including the new `textures` step, has not run;
   Linux is compile-checked only. Multisampled textures can be created but not yet rendered or
   bound.
+- Review round 1 (coordinator review of `1ffd269..ec955a0`), commit `d441701` (DECISIONS
+  #58, ledger L-23, L-24). A: a view needs a binding or attachment usage (all providers and
+  the leaf). B: filtering is carried through the leaf sampler binding, unfilterable texture
+  and filtering sampler pairs are refused at pipeline creation, and the device is asked
+  whether it filters a format. C: an unused buffer stride is passed as tightly packed; the
+  local validation layer did not report the old behaviour, so a unit test on the region
+  holds it. D: `check_hazards` is tested on the leaf (fails with the call removed); the
+  facade already refuses the same dispatch. E: comment rewrapped. The textures test now
+  says per native adapter whether BC and ASTC ran.
+- Round 1 checks: the list above with 117, 133, 119, 136 (feature sets), 346 (workspace),
+  164 and 182 (MSRV), 400 with `--include-ignored` on the GTX 650; validation clean on both
+  adapters; Miri on the leaf lib 26 passed, 8 ignored, with a private sysroot; audit 102
+  (15 in texture.rs). Bench gate against `codex/rhi-v5a`, three rounds: all ok (0.737 to
+  1.008; the low `encode_draws` value is a slow base reading of 9.82 µs against 7.42 µs in
+  the earlier run), runner noise 0.4%. ASTC still has no native run.
 
 ## V6 — Vulkan-only release
 
