@@ -27,7 +27,8 @@ PAIR = re.compile(r"(\w+)=(\S+)")
 TABLES = [
     ("cpu", ["cpu1", "cpun"]),
     ("gpu", ["upload", "submit", "wait", "readback", "total", "gpu"]),
-    ("frame", ["draw", "gpu", "cpu", "render_draw", "render_gpu", "render_cpu"]),
+    ("frame", ["draw", "gpu", "cpu", "render_draw", "render_gpu", "render_cpu",
+               "run", "pack", "write"]),
 ]
 
 
@@ -42,21 +43,19 @@ def run(mode, env):
     if out.returncode != 0:
         sys.stderr.write(out.stdout + out.stderr)
         raise SystemExit(f"compute_cost failed in mode {mode}")
-    rows, about, transient = {}, [], []
+    rows, about = {}, []
     for line in out.stdout.splitlines():
         # libtest prints "test measure ... " before the first captured line.
         line = line.removeprefix("test measure ... ").strip()
         if line.startswith(("adapter ", "timestamps ")):
             about.append(line)
-        elif line.startswith("transient "):
-            transient.append(line)
         elif line.startswith("cost "):
             fields = dict(PAIR.findall(line))
             rows[(fields["work"], int(fields["words"]))] = fields
     if not rows:
         sys.stderr.write(out.stdout + out.stderr)
         raise SystemExit(f"compute_cost printed nothing in mode {mode}")
-    return rows, about, transient
+    return rows, about
 
 
 def cell(values):
@@ -79,17 +78,15 @@ def main():
         env["PATH"] = str(lvp) + os.pathsep + env["PATH"]
     modes = [mode for mode, _ in TABLES if not (args.lavapipe and mode == "cpu")]
     results = {mode: [] for mode in modes}
-    about, transient = [], []
+    about = []
     # Modes alternate between runs, so slow drift of the machine reaches all of them.
     for i in range(args.runs):
         for mode in modes:
-            rows, lines, flips = run(mode, env)
-            transient += [f"run {i + 1}: {line}" for line in flips]
+            rows, lines = run(mode, env)
             results[mode].append(rows)
             about = about or lines
             print(f"run {i + 1}/{args.runs} {mode} done", file=sys.stderr)
-    text = [*about, f"runs={args.runs}", f"transient one-bit readbacks={len(transient)}"]
-    text += [*transient, ""]
+    text = [*about, f"runs={args.runs}", ""]
     for mode, columns in TABLES:
         if mode not in results:
             continue

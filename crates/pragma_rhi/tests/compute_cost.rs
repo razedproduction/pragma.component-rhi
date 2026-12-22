@@ -10,18 +10,23 @@
 //! Every line `cost key=value ...` is the median of one process over the timed iterations.
 //! Times are milliseconds of host wall clock unless the column says `render` or `gpu`.
 //!
+//! - `run`, `pack` and `write` (frame mode) are the host parts of the `cpu` frame: the work,
+//!   laying it out as bytes (a safe copy a consumer with a plain cast would not make) and
+//!   `write_buffer`.
 //! - `cpu`: the CPU work alone on data already in host memory, on one thread
 //!   (`cpu1`) and on a `pragma_core` pool (`cpun`).
-//! - `gpu`: `upload` is `write_buffer` plus `flush_uploads` (staging on the host and the copy
-//!   submission, not waited for); `submit` encodes and submits the dispatches; `wait` blocks
-//!   until they finish (it contains the GPU time of the upload copy and of the kernels);
-//!   `readback` is `read_buffer` after that; `total` is the whole span. `gpu` is the sum of
-//!   the pass timestamps of the kernels. Buffers, pipelines and bind groups are created once,
+//! - `gpu`: `upload` is `write_buffer` plus `flush_uploads` (on native a host copy into the
+//!   mapped buffer the kernel binds, with no copy submission); `submit` encodes and submits
+//!   the dispatches; `wait` blocks until they finish; `readback` is `read_buffer` after that,
+//!   a host copy out of the mapped buffer; `total` is the whole span. `gpu` is the sum of the
+//!   pass timestamps of the kernels. Buffers, pipelines and bind groups are created once,
 //!   outside the timed span.
 //! - `frame`: one submission that draws into a 1280x720 target, waited for: `draw` alone,
 //!   `gpu` with the kernel in front of the same draw, `cpu` with the CPU doing the kernel's
-//!   work and uploading its result before the same draw. `render_*` is the draw pass alone on
-//!   the GPU clock. Drawing from the buffer a kernel wrote is `tests/render.rs`.
+//!   work and uploading its result before the same draw. Nothing is read back: the kernel's
+//!   buffer stays on the device's side and is declared without host reads, as the upload
+//!   target is. `render_*` is the draw pass alone on the GPU clock. Drawing from the buffer a
+//!   kernel wrote is `tests/render.rs`.
 #![cfg(feature = "native")]
 #![forbid(unsafe_code)]
 // Test arithmetic on small bounded sizes.
@@ -150,6 +155,8 @@ struct Cpu {
     input: Vec<u32>,
     output: Vec<u32>,
     particles: Vec<[i32; 4]>,
+    /// The particles as bytes, ready for `write_buffer`.
+    upload: Vec<u8>,
 }
 
 impl Cpu {
@@ -160,6 +167,7 @@ impl Cpu {
             pool: ThreadPool::new(PoolConfig::default().with_workers(workers))?,
             particles: particles_of(&input),
             output: vec![0; words],
+            upload: vec![0; words * 4],
             input,
         })
     }
@@ -223,6 +231,30 @@ impl Cpu {
                     },
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Lays the particles out as the bytes of the device buffer.
+    fn pack(&mut self, pooled: bool) -> Result {
+        let copy = |at: usize, chunk: &mut [[u8; 16]], particles: &[[i32; 4]]| {
+            for (out, p) in chunk.iter_mut().zip(&particles[at..]) {
+                let (words, _) = out.as_chunks_mut::<4>();
+                for (word, value) in words.iter_mut().zip(p) {
+                    *word = value.to_le_bytes();
+                }
+            }
+        };
+        let particles = &self.particles;
+        let (chunks, _) = self.upload.as_chunks_mut::<16>();
+        if pooled {
+            let size = (particles.len() / (self.pool.workers() * 4)).max(1024);
+            self.pool
+                .parallel_for_chunks(chunks, Grain::Fixed(size), |at, c| {
+                    copy(at, c, particles);
+                })?;
+        } else {
+            copy(0, chunks, particles);
         }
         Ok(())
     }
@@ -352,6 +384,11 @@ fn storage(d: &mut Device, words: usize) -> Result<Buffer> {
     )
 }
 
+/// A storage buffer the host never reads.
+fn device_side(d: &mut Device, words: usize) -> Result<Buffer> {
+    buffer(d, words.max(4) * 4, BufferUsages::STORAGE)
+}
+
 /// One dispatch of a compute job.
 struct Step {
     pipeline: ComputePipeline,
@@ -367,12 +404,16 @@ struct Job {
     output: Buffer,
     output_bytes: u64,
     steps: Vec<Step>,
+    /// The buffers of a reduction, input first, with their word counts.
+    levels: Vec<(Buffer, usize)>,
 }
 
 impl Job {
-    fn new(d: &mut Device, work: Work, words: usize) -> Result<Self> {
+    /// With `read_back`, the buffers can be read on the host; without, they are declared as a
+    /// consumer that only draws from them would declare them.
+    fn new(d: &mut Device, work: Work, words: usize, read_back: bool) -> Result<Self> {
         match work {
-            Work::Particle(steps) => Self::particle(d, words, steps),
+            Work::Particle(steps) => Self::particle(d, words, steps, read_back),
             Work::Reduce => Self::reduce(d, words),
             Work::Scan => Self::scan(d, words),
         }
@@ -387,9 +428,13 @@ impl Job {
         Ok(params)
     }
 
-    fn particle(d: &mut Device, words: usize, steps: u32) -> Result<Self> {
+    fn particle(d: &mut Device, words: usize, steps: u32, read_back: bool) -> Result<Self> {
         let kernel = kernel(d, "particle", &[Binding::ReadWrite, Binding::Uniform])?;
-        let data = storage(d, words)?;
+        let data = if read_back {
+            storage(d, words)?
+        } else {
+            device_side(d, words)?
+        };
         let count = (words / 4) as u32;
         let uniform = buffer(d, 16, BufferUsages::UNIFORM)?;
         d.write_buffer(uniform, 0, &bytes(&[count, GRAVITY as u32, 0, 0]))?;
@@ -398,6 +443,7 @@ impl Job {
             input: data,
             output: data,
             output_bytes: (words * 4) as u64,
+            levels: Vec::new(),
             steps: (0..steps)
                 .map(|i| Step {
                     pipeline: kernel.pipeline,
@@ -440,6 +486,7 @@ impl Job {
             input: buffers[0],
             output: buffers[buffers.len() - 1],
             output_bytes: 4,
+            levels: buffers.iter().copied().zip(counts).collect(),
             steps,
         })
     }
@@ -484,6 +531,7 @@ impl Job {
             input: buffers[0],
             output: buffers[0],
             output_bytes: (words * 4) as u64,
+            levels: Vec::new(),
             steps,
         })
     }
@@ -632,7 +680,7 @@ fn measure_gpu(samples: usize, largest: usize) -> Result {
             let cpu = Cpu::new(n)?;
             let oracle = cpu.oracle(work);
             let data = bytes(&cpu.input);
-            let job = Job::new(&mut gpu.device, work, n)?;
+            let job = Job::new(&mut gpu.device, work, n, true)?;
             gpu.device.wait_idle()?;
             gpu.gpu_ms(PassKind::Compute)?;
             let mut columns: [Vec<f64>; 6] = Default::default();
@@ -654,7 +702,8 @@ fn measure_gpu(samples: usize, largest: usize) -> Result {
                 let out = d.read_buffer(job.output, 0, job.output_bytes)?;
                 let readback = ms(mark);
                 let total = ms(start);
-                agree(&mut gpu.device, &job, &words(&out), &oracle, work, n)?;
+                let what = format!("{} {n} words, iteration {i}", work.name());
+                agree(&mut gpu.device, &job, &data, &words(&out), &oracle, &what)?;
                 let kernel = gpu.gpu_ms(PassKind::Compute)?;
                 if i >= WARMUPS {
                     for (column, value) in columns
@@ -677,14 +726,20 @@ fn measure_gpu(samples: usize, largest: usize) -> Result {
     Ok(())
 }
 
-/// The readback must equal the CPU result. One case is reported and let through: exactly one
-/// bit differs and reading the same buffer again gives the exact result, so the buffer the
-/// kernel wrote was right and the bit changed on the way to the host. Anything else fails.
-fn agree(d: &mut Device, job: &Job, got: &[u32], oracle: &[u32], work: Work, n: usize) -> Result {
+/// The readback must equal the CPU result. A difference fails the run, after saying where,
+/// how much, and whether reading the same buffer again gives the same words.
+fn agree(
+    d: &mut Device,
+    job: &Job,
+    data: &[u8],
+    got: &[u32],
+    oracle: &[u32],
+    what: &str,
+) -> Result {
     if got == oracle {
         return Ok(());
     }
-    assert_eq!(got.len(), oracle.len(), "{} {n}", work.name());
+    assert_eq!(got.len(), oracle.len(), "{what}: lengths");
     let bad: Vec<usize> = (0..oracle.len())
         .filter(|i| got[*i] != oracle[*i])
         .collect();
@@ -693,22 +748,52 @@ fn agree(d: &mut Device, job: &Job, got: &[u32], oracle: &[u32], work: Work, n: 
         .map(|i| (got[*i] ^ oracle[*i]).count_ones())
         .sum();
     let again = words(&d.read_buffer(job.output, 0, job.output_bytes)?);
-    assert!(
-        bits == 1 && again == oracle,
-        "{} {n}: {} words and {bits} bits differ from the CPU, first at {}; reread exact: {}",
-        work.name(),
+    let (first, last) = (bad[0], bad[bad.len() - 1]);
+    let report = format!(
+        "{what}: {} words ({bits} bits) differ from the CPU, indices {first}..={last}; \
+         first got {:#010x} want {:#010x}; reread equals the first read: {}, equals the CPU: {}",
         bad.len(),
-        bad[0],
+        got[first],
+        oracle[first],
+        again == got,
         again == oracle
     );
-    println!(
-        "transient work={} words={n} at={} got={:#010x} want={:#010x}",
-        work.name(),
-        bad[0],
-        got[bad[0]],
-        oracle[bad[0]]
-    );
-    Ok(())
+    let level = broken_level(d, job, data)?;
+    let repeated = repeat(d, job, data, oracle)?;
+    Err(format!("{report}{level}{repeated}").into())
+}
+
+/// Where a reduction went wrong: the input buffer, or the first partial sum that is not the
+/// sum of the words under it. Empty for the other kernels, which work in place.
+fn broken_level(d: &mut Device, job: &Job, data: &[u8]) -> Result<String> {
+    let mut below = words(data);
+    for (level, (buffer, count)) in job.levels.iter().enumerate() {
+        let here = words(&d.read_buffer(*buffer, 0, (*count * 4) as u64)?);
+        let want: Vec<u32> = if level == 0 {
+            below
+        } else {
+            below.chunks(256).map(sum).collect()
+        };
+        if let Some(i) = (0..*count).find(|i| here[*i] != want[*i]) {
+            return Ok(format!(
+                "; level {level} of {count} words, index {i}: {:#010x} want {:#010x}",
+                here[i], want[i]
+            ));
+        }
+        below = here;
+    }
+    Ok(String::new())
+}
+
+/// Runs the job once more from a fresh upload, to tell a lasting fault from a passing one.
+fn repeat(d: &mut Device, job: &Job, data: &[u8], oracle: &[u32]) -> Result<String> {
+    d.write_buffer(job.input, 0, data)?;
+    let mut encoder = CommandEncoder::new(None);
+    job.encode(&mut encoder);
+    let done = d.submit([encoder.finish()])?;
+    d.wait(done)?;
+    let out = words(&d.read_buffer(job.output, 0, job.output_bytes)?);
+    Ok(format!("; a repeat equals the CPU: {}", out == oracle))
 }
 
 /// The draw every frame scenario makes: `DRAWN` triangles of the reviewed particle pair.
@@ -755,7 +840,7 @@ impl Draw {
             ..Default::default()
         })?;
         let view = d.create_texture_view(target, &TextureViewDescriptor::default())?;
-        let particles = storage(d, DRAWN * 4)?;
+        let particles = device_side(d, DRAWN * 4)?;
         // Positions spread over clip space, fixed point 16.16.
         let data: Vec<u32> = pseudo(DRAWN * 4)
             .iter()
@@ -797,25 +882,34 @@ fn measure_frame(samples: usize, largest: usize) -> Result {
     for work in [Work::Particle(1), Work::Particle(64)] {
         for n in sizes(largest) {
             let mut cpu = Cpu::new(n)?;
-            let job = Job::new(&mut gpu.device, work, n)?;
+            let job = Job::new(&mut gpu.device, work, n, false)?;
             gpu.device.write_buffer(job.input, 0, &bytes(&cpu.input))?;
-            let uploaded = storage(&mut gpu.device, n)?;
+            let uploaded = device_side(&mut gpu.device, n)?;
             gpu.device.wait_idle()?;
             gpu.gpu_ms(PassKind::Render)?;
             let mut walls = Vec::new();
             let mut renders = Vec::new();
+            let mut host: [Vec<f64>; 3] = Default::default();
             for scenario in [Frame::DrawOnly, Frame::WithGpu, Frame::WithCpu] {
                 let (mut wall, mut render) = (Vec::new(), Vec::new());
                 for i in 0..WARMUPS + samples {
                     let start = Instant::now();
                     let mut encoder = CommandEncoder::new(None);
+                    let mut parts = None;
                     match scenario {
                         Frame::DrawOnly => {}
                         Frame::WithGpu => job.encode(&mut encoder),
                         Frame::WithCpu => {
-                            cpu.run(work, n >= POOL_FROM)?;
-                            let out = bytes(&words_of(&cpu.particles));
-                            gpu.device.write_buffer(uploaded, 0, &out)?;
+                            let pooled = n >= POOL_FROM;
+                            let mark = Instant::now();
+                            cpu.run(work, pooled)?;
+                            let run = ms(mark);
+                            let mark = Instant::now();
+                            cpu.pack(pooled)?;
+                            let pack = ms(mark);
+                            let mark = Instant::now();
+                            gpu.device.write_buffer(uploaded, 0, &cpu.upload)?;
+                            parts = Some([run, pack, ms(mark)]);
                         }
                     }
                     draw.encode(&mut encoder);
@@ -826,14 +920,18 @@ fn measure_frame(samples: usize, largest: usize) -> Result {
                     if i >= WARMUPS {
                         wall.push(elapsed);
                         render.extend(pass);
+                        for (column, value) in host.iter_mut().zip(parts.into_iter().flatten()) {
+                            column.push(value);
+                        }
                     }
                 }
                 walls.push(median(wall));
                 renders.push(median(render));
             }
+            let [run, pack, write] = host.map(median);
             println!(
                 "cost mode=frame work={} words={n} draw={} gpu={} cpu={} render_draw={} \
-                 render_gpu={} render_cpu={}",
+                 render_gpu={} render_cpu={} run={run} pack={pack} write={write}",
                 work.name(),
                 walls[0],
                 walls[1],
