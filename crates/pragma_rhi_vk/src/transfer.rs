@@ -1,7 +1,10 @@
 //! Single-owner transfer queue. Each buffer owns one host-visible allocation.
 use super::{Error, TileFeatures};
+pub mod cache;
 pub(crate) mod compute;
+pub mod dispatch;
 pub mod graphics;
+pub mod present;
 pub mod scan;
 use ash::vk;
 use std::{
@@ -30,6 +33,11 @@ impl From<vk::Result> for Error {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
                 Self::Memory(0)
             }
+            vk::Result::ERROR_SURFACE_LOST_KHR => Self::Surface(present::SurfaceFault::Lost),
+            vk::Result::ERROR_OUT_OF_DATE_KHR => Self::Surface(present::SurfaceFault::Outdated),
+            vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
+                Self::Surface(present::SurfaceFault::InUse)
+            }
             _ => Self::Driver(r.as_raw()),
         }
     }
@@ -47,6 +55,8 @@ pub(super) fn instance_error(r: vk::Result) -> Error {
 struct Runtime {
     instance: ash::Instance,
     _entry: Arc<ash::Entry>,
+    surface: Option<ash::khr::surface::Instance>,
+    platforms: present::Platforms,
 }
 impl Drop for Runtime {
     #[allow(unsafe_code)]
@@ -69,11 +79,13 @@ pub struct Adapter {
     compression: (bool, bool),
     draw_parameters: bool,
     wave: bool,
+    robust: bool,
     bits: u32,
     family: u32,
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
     max_alloc: u64,
+    driver_cache: Option<cache::DriverCache>,
 }
 impl std::fmt::Debug for Adapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,14 +96,29 @@ impl std::fmt::Debug for Adapter {
     }
 }
 #[allow(unsafe_code)]
-pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
+pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<Adapter>, Error> {
+    let (names, platforms) = if presenting {
+        present::instance_extensions(&entry)?
+    } else {
+        (Vec::new(), present::Platforms::default())
+    };
+    if presenting && names.is_empty() {
+        return Err(present::SurfaceFault::Unsupported.into());
+    }
+    let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-    let info = vk::InstanceCreateInfo::default().application_info(&app);
-    // SAFETY: borrowed descriptors live through creation, no callbacks or extensions.
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_extension_names(&names);
+    // SAFETY: borrowed descriptors live through creation, no callbacks. Extension names
+    // are static strings the loader just listed (surface and window system only).
     let instance = unsafe { entry.create_instance(&info, None) }.map_err(instance_error)?;
+    let surface = presenting.then(|| ash::khr::surface::Instance::new(&entry, &instance));
     let runtime = Arc::new(Runtime {
         instance,
         _entry: entry,
+        surface,
+        platforms,
     });
     let i = &runtime.instance;
     let mut out = Vec::new();
@@ -129,6 +156,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
             features.features.texture_compression_bc != 0,
             features.features.texture_compression_astc_ldr != 0,
         );
+        let robust = features.features.robust_buffer_access != 0;
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -137,6 +165,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
             out.push(Adapter {
                 compression,
                 draw_parameters: draw.shader_draw_parameters != 0,
+                robust,
                 wave: subgroup
                     .supported_stages
                     .contains(vk::ShaderStageFlags::COMPUTE)
@@ -150,6 +179,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>) -> Result<Vec<Adapter>, Error> {
                 props,
                 memory,
                 max_alloc: maintenance.max_memory_allocation_size,
+                driver_cache: None,
             });
         }
     }
@@ -181,10 +211,15 @@ impl Adapter {
     }
     /// Enable exactly the requested compressed probe formats.
     pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
-        self.open_profile(tiles, false)
+        self.open_profile(tiles, false, false)
     }
     #[allow(unsafe_code)]
-    fn open_profile(&self, tiles: TileFeatures, draw: bool) -> Result<Device, Error> {
+    fn open_profile(
+        &self,
+        tiles: TileFeatures,
+        draw: bool,
+        presenting: bool,
+    ) -> Result<Device, Error> {
         if draw && !self.draw_parameters {
             return Err(Error::Unavailable);
         }
@@ -203,8 +238,12 @@ impl Adapter {
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let enabled = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(tiles.bc1)
-            .texture_compression_astc_ldr(tiles.astc_4x4);
+            .texture_compression_astc_ldr(tiles.astc_4x4)
+            // Defense in depth for the reviewed kernels' own bounds guards (#53).
+            .robust_buffer_access(self.robust);
+        let extensions = [ash::khr::swapchain::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(if presenting { &extensions } else { &[] })
             .push_next(&mut draw_features)
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
@@ -230,15 +269,26 @@ impl Adapter {
             lost: false,
             tiles,
             graphics: None,
+            cache: cache::Live::none(),
+            epoch: next_id(&NEXT)?,
+            present: present::State::none(),
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
+            dispatch: Default::default(),
         };
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let sem = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         // SAFETY: timeline enabled, initial value zero. Device owns all partial results.
         d.semaphore = unsafe { d.raw.create_semaphore(&sem, None) }?;
+        d.cache = cache::create(&d.raw, &self.props, self.driver_cache.as_ref())?;
+        if presenting {
+            d.present.enable(ash::khr::swapchain::Device::new(
+                &self.runtime.instance,
+                &d.raw,
+            ));
+        }
         for _ in 0..SLOTS {
             let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
             // SAFETY: same family as the queue. Register pool before fallible allocation.
@@ -273,6 +323,7 @@ struct Buffer {
     bytes: u64,
     last: u64,
     dead: bool,
+    usage: vk::BufferUsageFlags,
 }
 
 /// A four-byte aligned copy or zero fill. IDs come from [Device::allocate].
@@ -312,7 +363,11 @@ pub struct Device {
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
     scan_builds: u32,
+    dispatch: dispatch::State,
     graphics: Option<graphics::Resources>,
+    cache: cache::Live,
+    epoch: u64,
+    present: present::State,
     pending_probe: Option<compute::Handles>,
 }
 impl std::fmt::Debug for Device {
@@ -331,6 +386,8 @@ fn retired(status: Result<(), vk::Result>) -> bool {
 impl Drop for Device {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        // An acquired frame's semaphore signal is pending until consumed.
+        let settled = matches!(self.settle_frame(), Ok(()) | Err(Error::Lost));
         // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
@@ -346,8 +403,14 @@ impl Drop for Device {
                 // Raw ash handles have no destructors. Keep the instance and loader
                 // live too if even the final drain cannot prove retirement.
                 std::mem::forget(self.graphics.take());
+                self.present.forget();
                 std::mem::forget(Arc::clone(&self.adapter.runtime));
                 return;
+            }
+            if settled {
+                self.present.destroy(&self.raw);
+            } else {
+                self.present.forget();
             }
             drop(self.graphics.take());
             if let Some(h) = self.pending_probe.take() {
@@ -357,11 +420,15 @@ impl Drop for Device {
             for slot in &mut self.scans {
                 slot.destroy(&self.raw);
             }
+            self.dispatch.destroy(&self.raw);
             for slot in &self.slots {
                 self.raw.destroy_command_pool(slot.pool, None)
             }
             for (_, b) in self.buffers.drain() {
                 b.destroy(&self.raw)
+            }
+            if self.cache.raw != vk::PipelineCache::null() {
+                cache::destroy(&self.raw, self.cache.raw);
             }
             self.raw.destroy_semaphore(self.semaphore, None);
             self.raw.destroy_device(None);
@@ -547,13 +614,28 @@ impl Device {
     ) -> Result<(u64, u32), Error> {
         self.allocate_profile(size, non_coherent, storage, false)
     }
-    #[allow(unsafe_code)]
     fn allocate_profile(
         &mut self,
         size: u64,
         non_coherent: bool,
         storage: bool,
         graphics: bool,
+    ) -> Result<(u64, u32), Error> {
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if storage {
+            usage |= vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
+        if graphics {
+            usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+        }
+        self.allocate_flags(size, non_coherent, usage)
+    }
+    #[allow(unsafe_code)]
+    fn allocate_flags(
+        &mut self,
+        size: u64,
+        non_coherent: bool,
+        usage: vk::BufferUsageFlags,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
             let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
@@ -562,14 +644,6 @@ impl Device {
             }
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             let id = next_id(&NEXT)?;
-            let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-            if storage {
-                usage |=
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-            }
-            if graphics {
-                usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
-            }
             let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
             let raw = unsafe { d.raw.create_buffer(&info, None) }?;
@@ -580,6 +654,7 @@ impl Device {
                 bytes: 0,
                 last: 0,
                 dead: false,
+                usage,
             };
             let init = (|| {
                 // SAFETY: newly created unbound buffer from this device.
@@ -624,6 +699,10 @@ impl Device {
     }
     /// Invalidate immediately and free after the last submission.
     pub fn release(&mut self, id: u64) {
+        // The indirect scratch belongs to the translator.
+        if self.dispatch.is_scratch(id) {
+            return;
+        }
         if let Some(b) = self.buffers.get_mut(&id) {
             b.dead = true
         }
@@ -697,6 +776,7 @@ impl Device {
             // SAFETY: private timeline, signaled only by this queue.
             d.completed = unsafe { d.raw.get_semaphore_counter_value(d.semaphore) }?;
             d.retire();
+            d.retire_groups();
             Ok(d.completed)
         })
     }
@@ -1044,6 +1124,7 @@ mod tests {
             bytes: 64,
             last: 0,
             dead: false,
+            usage: vk::BufferUsageFlags::empty(),
         };
         // Even a partial access uses whole atoms, including the final short one.
         let range = b.mapped_range();

@@ -407,6 +407,48 @@ renderer bundles and shared device integration are still pending.
   beginning- and end-of-pass writes (#47). A failed wait poisons replay. Drop uses #42, including
   retention of the graphics owner if both final drains are inconclusive.
 
+## V5a trusted modules and the native compute translator
+
+**Decision #53.** The registry (`pragma_rhi_vk/src/registry.rs`) is a fixed table of
+reviewed Slang 2026.24.2 binaries, each with reflection and a host interface (workgroup
+size and, per binding, set, binding, access and minimum range). `TrustedModule::find`
+compares whole words, so a changed word, a truncation or an extension is not a module, and
+Vulkan always reads the embedded words. The table generalises the single-binary token of
+#39 and #44; there is still no general Slang, user SPIR-V or WGSL on native (V5b).
+
+Review of the four added kernels (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`;
+reproduced byte for byte by `tools/package_slang.py`):
+
+- `reduce` (256 threads): reads `input[i]` only when `i < params.n && i < length(input)` (`GetDimensions`
+  for the runtime array), sums in workgroup memory behind barriers, writes `partials[group]`
+  from lane 0 only when `group < length(partials)`.
+- `scanblock` (256): inclusive Hillis-Steele scan in workgroup memory; loads and stores are
+  guarded by `i < params.n && i < length`; the block total (`shared[255]`, dead lanes hold 0) goes to
+  `sums[group]` from lane 255 only when `group < length(sums)`.
+- `scanadd` (256): adds `sums[group - 1]` (read only for `group >= 1`, `group - 1 < length`)
+  to each guarded element.
+- `particle` (64): returns at once when `i >= params.n` or `i >= length(particles)`; other
+  accesses touch `particles[i]` only. Integer fixed-point arithmetic is wrapping, so results
+  are deterministic and equal to the CPU oracle in the test.
+
+`clampargs` (64 threads) is the translator's own kernel: it treats the scratch buffer as
+triples and replaces every triple with a count above 65535 in any dimension by (0, 0, 0);
+thread `i` touches only words `3i..3i+2` and only when `i < length / 3`.
+
+Every storage access is therefore bounded by `i < n` and by the bound range, independent of
+the dispatch size, and `robustBufferAccess` is enabled where available as a second layer.
+
+The translator (`transfer/dispatch.rs`) validates the whole command stream against the
+device's objects before recording: ids and owners, layout equality per set, dynamic offsets
+(count, alignment, range), the module's minimum range per binding, workgroup limits, indirect
+usage and bounds. It then records one command buffer with a global memory dependency before
+each data-moving command and a host barrier at the end, and submits on the timeline.
+Layouts and pipelines are structural and device-lifetime; bind groups own one descriptor
+pool each and retire after their last submission. Known tradeoffs: no per-range barriers,
+indirect counts are copied into private scratch and clamped on the device before the
+indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
+synchronously on native.
+
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
@@ -449,6 +491,60 @@ acquire synchronization even on discard. Track presentation completion
 separately from queue retirement before reusing present semaphores or
 destroying old swapchains. Handle timeout, resize, outdated and lost surfaces
 without treating every surface error as device loss.
+
+### V4 native presentation profile
+
+Decision #49. `pragma_rhi_vk::Surface` retains the engine's window (`Arc` of
+anything with raw-window-handle 0.6 handles), so the handle outlives the
+Vulkan surface. `Loader::try_presentation_adapters` enables
+`VK_KHR_surface` and the Win32, Xlib, Xcb and Wayland extensions that the
+loader offers. `Adapter::surface_support` requires one family for graphics
+and present (`SurfaceFault::QueueFamily` otherwise) and lists formats, modes,
+image counts, the window extent and transfer usages. `open_presenting`
+enables `VK_KHR_swapchain` on that device only. The profile is closed: it
+clears the acquired image to a color, copies the first texel into a probe
+buffer when the surface allows `TRANSFER_SRC`, and presents. The facade's
+`Surface` stays wgpu and Null until V5 supplies native textures.
+
+A device holds one swapchain. `Frame` names the device epoch and a serial, so
+a frame of an earlier acquire, swapchain or device is `StaleFrame`.
+`acquire_frame` takes a timeout; `Timeout`, `Outdated` (resize, or after a
+frame was consumed by a present that reported it), `Lost` (window destroyed)
+and `ZeroExtent` (minimized) are typed and leave the device usable. Without
+present fences, completion is tracked on the host:
+
+| Object | Reused or destroyed when |
+|---|---|
+| Render-finished semaphore of image *i* | image *i* is acquired again |
+| Acquire semaphore | the submission that waited it completed on the timeline |
+| Old swapchain | no frame acquired, all its submissions complete, queue drained; otherwise parked until teardown |
+| Discarded frame | its acquire semaphore is consumed by an empty submission; the image stays with the application and the next acquire returns it |
+
+`VK_EXT_swapchain_maintenance1` would add per-present fences and a release
+operation; it is not required and not used. A surface has one owning device
+epoch. A new device, including one that replaces a lost device, configures
+the surface after the old epoch calls `release_surface` or is dropped
+(`SurfaceFault::InUse` before that); the old frames and buffers are foreign
+or stale there.
+
+### V4 driver pipeline cache
+
+Decision #50. Every native device owns one `VkPipelineCache` that serves all
+its compute and graphics pipeline creations, whether or not anything is
+persisted; per-device RHI pipeline objects and their invalidation are
+unchanged. `Adapter::with_driver_cache(&DriverCache)` makes the device start
+from, and `persist_driver_cache` write, an entry per adapter identity. The
+provenance argument is in `transfer/cache.rs`: only bytes this component
+wrote from the same adapter, atomically and whole, pass a 64 byte envelope
+(magic, schema, header version, vendor, device, driver and API version,
+`pipelineCacheUUID`, length, FNV-1a 64 checksum) and the payload's own header
+check before the driver sees them. The checksum covers damage, not a hostile
+writer of the directory, which already controls the trusted driver search
+path (#35). Writers use a unique temporary name, `sync_all` and rename over
+the entry, then evict the oldest entries beyond the total limit; stale
+temporary files from interrupted writes are removed. Rejections delete only
+the driver entry, are reported through `take_issues`, and never touch shader
+entries. Drivers that return only a header (lavapipe) persist nothing.
 
 After device loss, terminate pending waits and reject late results for the
 lost device. Release native dependencies safely, rebuild from engine-owned

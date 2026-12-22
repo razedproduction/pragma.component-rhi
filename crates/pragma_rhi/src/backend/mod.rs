@@ -26,11 +26,15 @@ pub(crate) use null::NullDevice;
 use gpu::{GpuBinding, GpuContext};
 
 use crate::binding::BindGroupLayoutEntry;
+#[cfg(feature = "native")]
+use crate::binding::{BindingType, BufferBindingType};
 use crate::pipeline::{ComputeKey, RenderKey};
 use crate::{
     Backend, BufferInfo, Color, Extent3d, IndexFormat, Operations, Origin3d, RhiError, SamplerInfo,
-    TexelCopyBufferLayout, TextureInfo, TextureViewInfo,
+    ShaderSource, TexelCopyBufferLayout, TextureInfo, TextureViewInfo,
 };
+#[cfg(feature = "native")]
+use crate::{BufferUsages, ShaderStages};
 
 /// A device of one of the backends.
 #[derive(Debug)]
@@ -220,6 +224,8 @@ pub(crate) enum ComputeOp<'a> {
     SetPipeline(&'a ComputePipelineObj),
     SetBindGroup(u32, &'a BindGroupObj, &'a [u32]),
     Dispatch([u32; 3]),
+    /// Buffer, offset of three `u32` workgroup counts.
+    DispatchIndirect(&'a BufferObj, u64),
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -234,6 +240,8 @@ pub(crate) struct RenderPassOp<'a> {
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) label: Option<&'a str>,
     pub(crate) ops: Vec<ComputeOp<'a>>,
+    /// How many of `ops` are indirect dispatches.
+    pub(crate) indirect: usize,
 }
 
 /// A validated command, resolved to backend objects.
@@ -282,6 +290,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) ops: smallvec::SmallVec<[Op<'a>; 1]>,
     /// The render passes `Op::RenderPass` indexes; one is stored inline.
     pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
+    /// Indirect dispatches in its compute passes, counted while validating.
+    pub(crate) indirect: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -348,6 +358,9 @@ pub(crate) enum ComputeJob {
         module: wgpu::ShaderModule,
         key: ComputeKey,
     },
+    /// The pipeline was created on the native device when the job was prepared.
+    #[cfg(feature = "native")]
+    Native(u64),
     Null,
 }
 
@@ -364,6 +377,8 @@ impl ComputeJob {
             } => context
                 .compile_compute(label.as_deref(), &layout, &module, &key)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(id) => Ok(Obj::Native(id)),
             Self::Null => Ok(Obj::Null(())),
         }
     }
@@ -425,7 +440,17 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(d) => d.allocate(info.size).map(Obj::Native).map_err(native_error),
+            Self::Native(d) => d
+                .allocate_buffer(
+                    info.size,
+                    pragma_rhi_vk::BufferUse::new(
+                        info.usage.contains(BufferUsages::STORAGE),
+                        info.usage.contains(BufferUsages::UNIFORM),
+                        info.usage.contains(BufferUsages::INDIRECT),
+                    ),
+                )
+                .map(Obj::Native)
+                .map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
         }
     }
@@ -454,6 +479,16 @@ impl DeviceBackend {
             #[cfg(feature = "native")]
             Self::Native(_) => Err(RhiError::NativeUnsupported("create_texture")),
             Self::Null(device) => device.allocate(bytes).map(Obj::Null),
+        }
+    }
+
+    /// Releases a bind group's backend object (native groups outlive the call until their
+    /// last submission completes; wgpu objects are reference counted).
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn destroy_bind_group(&mut self, obj: BindGroupObj) {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), Obj::Native(id)) = (self, obj) {
+            d.release_group(id);
         }
     }
 
@@ -498,16 +533,23 @@ impl DeviceBackend {
         }
     }
 
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
     pub(crate) fn create_shader_module(
         &mut self,
         label: Option<&str>,
+        source: ShaderSource<'_>,
         module: &naga::Module,
     ) -> Result<ShaderModuleObj, RhiError> {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.create_shader_module(label, module).map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_shader_module")),
+            Self::Native(_) => match source {
+                ShaderSource::SpirV(words) => pragma_rhi_vk::TrustedModule::find(words)
+                    .map(|module| Obj::Native(u64::from(module.index())))
+                    .ok_or(RhiError::UntrustedShader),
+                _ => Err(RhiError::UntrustedShader),
+            },
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -523,7 +565,43 @@ impl DeviceBackend {
                 .create_bind_group_layout(label, entries)
                 .map(Obj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group_layout")),
+            Self::Native(d) => {
+                let mut bindings = smallvec::SmallVec::<[pragma_rhi_vk::LayoutBinding; 8]>::new();
+                for entry in entries {
+                    let BindingType::Buffer {
+                        ty,
+                        has_dynamic_offset,
+                        ..
+                    } = entry.ty
+                    else {
+                        return Err(RhiError::NativeUnsupported("texture and sampler bindings"));
+                    };
+                    let kind = match ty {
+                        BufferBindingType::Uniform => pragma_rhi_vk::BufferKind::Uniform,
+                        BufferBindingType::Storage { .. } => pragma_rhi_vk::BufferKind::Storage,
+                    };
+                    bindings.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
+                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
+                            .unwrap_or(u64::MAX),
+                    })?;
+                    bindings.push(pragma_rhi_vk::LayoutBinding::new(
+                        entry.binding,
+                        kind,
+                        has_dynamic_offset,
+                        pragma_rhi_vk::Stages::new(
+                            entry.visibility.contains(ShaderStages::COMPUTE),
+                            entry.visibility.contains(ShaderStages::VERTEX),
+                            entry.visibility.contains(ShaderStages::FRAGMENT),
+                        ),
+                    ));
+                }
+                if bindings.is_empty() {
+                    return Err(RhiError::NativeUnsupported("empty bind group layout"));
+                }
+                d.create_set_layout(&bindings)
+                    .map(Obj::Native)
+                    .map_err(native_error)
+            }
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -557,7 +635,27 @@ impl DeviceBackend {
                     .map(Obj::Wgpu)
             }
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_bind_group")),
+            Self::Native(d) => {
+                let mut list = smallvec::SmallVec::<[pragma_rhi_vk::GroupEntry; 8]>::new();
+                for (binding, bound) in entries {
+                    let BoundObj::Buffer { obj, offset, size } = bound else {
+                        return Err(RhiError::NativeUnsupported("texture and sampler bindings"));
+                    };
+                    list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
+                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
+                            .unwrap_or(u64::MAX),
+                    })?;
+                    list.push(pragma_rhi_vk::GroupEntry::new(
+                        *binding,
+                        native_id(obj)?,
+                        *offset,
+                        size.get(),
+                    ));
+                }
+                d.create_bind_group(native_id(layout)?, &list)
+                    .map(Obj::Native)
+                    .map_err(native_error)
+            }
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -577,7 +675,15 @@ impl DeviceBackend {
                 device.create_pipeline_layout(label, &groups).map(Obj::Wgpu)
             }
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("create_pipeline_layout")),
+            Self::Native(d) => {
+                let ids = groups
+                    .iter()
+                    .map(|group| native_id(group))
+                    .collect::<Result<smallvec::SmallVec<[u64; 4]>, RhiError>>()?;
+                d.create_pipeline_layout(&ids)
+                    .map(Obj::Native)
+                    .map_err(native_error)
+            }
             Self::Null(_) => Ok(Obj::Null(())),
         }
     }
@@ -607,7 +713,7 @@ impl DeviceBackend {
     }
 
     pub(crate) fn compute_job(
-        &self,
+        &mut self,
         label: Option<&str>,
         layout: &PipelineLayoutObj,
         module: &ShaderModuleObj,
@@ -623,7 +729,15 @@ impl DeviceBackend {
                 key: key.clone(),
             }),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("compute_job")),
+            Self::Native(d) => {
+                let module = u8::try_from(native_id(module)?)
+                    .ok()
+                    .and_then(pragma_rhi_vk::TrustedModule::from_index)
+                    .ok_or_else(wrong_backend)?;
+                d.create_compute_pipeline(native_id(layout)?, module)
+                    .map(ComputeJob::Native)
+                    .map_err(native_error)
+            }
             Self::Null(_) => Ok(ComputeJob::Null),
         }
     }
@@ -878,7 +992,7 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     }
 }
 #[cfg(feature = "native")]
-fn native_id(obj: &BufferObj) -> Result<u64, RhiError> {
+fn native_id<W, N>(obj: &Obj<W, N>) -> Result<u64, RhiError> {
     if let Obj::Native(id) = obj {
         Ok(*id)
     } else {
@@ -891,10 +1005,25 @@ fn native_execute(
     batches: &[Batch<'_>],
     index: u64,
 ) -> Result<(), RhiError> {
-    use pragma_rhi_vk::Transfer;
-    let mut ops = smallvec::SmallVec::<[Transfer; 8]>::new();
+    // The device owns the stream's storage, so a steady-state submission allocates nothing.
+    d.record_reset();
+    let result = native_record(d, batches);
+    match result {
+        Ok(()) => d.submit_recorded(index).map_err(native_error),
+        Err(e) => {
+            d.record_reset();
+            Err(e)
+        }
+    }
+}
+
+/// Resolves the validated batches into the device's recorded stream.
+#[cfg(feature = "native")]
+fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
+    use pragma_rhi_vk::Command;
+    let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
     for op in batches.iter().flat_map(|b| &b.ops) {
-        let command = match *op {
+        match op {
             Op::CopyBufferToBuffer {
                 src,
                 src_offset,
@@ -902,31 +1031,47 @@ fn native_execute(
                 dst_offset,
                 size,
             } => {
-                if size == 0 {
-                    continue;
+                if *size != 0 {
+                    put(
+                        d,
+                        Command::Copy(
+                            native_id(src)?,
+                            *src_offset,
+                            native_id(dst)?,
+                            *dst_offset,
+                            *size,
+                        ),
+                    )
+                    .map_err(native_error)?;
                 }
-                Transfer::Copy(
-                    native_id(src)?,
-                    src_offset,
-                    native_id(dst)?,
-                    dst_offset,
-                    size,
-                )
             }
             Op::ClearBuffer { obj, offset, size } => {
-                if size == 0 {
-                    continue;
+                if *size != 0 {
+                    put(d, Command::Clear(native_id(obj)?, *offset, *size))
+                        .map_err(native_error)?;
                 }
-                Transfer::Clear(native_id(obj)?, offset, size)
             }
-            _ => return Err(RhiError::NativeUnsupported("non-buffer command")),
-        };
-        ops.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-            bytes: std::mem::size_of::<Transfer>() as u64,
-        })?;
-        ops.push(command);
+            Op::ComputePass(pass) => {
+                for op in &pass.ops {
+                    match op {
+                        ComputeOp::SetPipeline(pipeline) => {
+                            put(d, Command::Pipeline(native_id(pipeline)?))
+                        }
+                        ComputeOp::SetBindGroup(index, group, offsets) => {
+                            d.record_group(*index, native_id(group)?, offsets)
+                        }
+                        ComputeOp::Dispatch(counts) => put(d, Command::Dispatch(*counts)),
+                        ComputeOp::DispatchIndirect(buffer, offset) => {
+                            put(d, Command::DispatchIndirect(native_id(buffer)?, *offset))
+                        }
+                    }
+                    .map_err(native_error)?;
+                }
+            }
+            _ => return Err(RhiError::NativeUnsupported("texture and render commands")),
+        }
     }
-    d.submit(&ops, index).map_err(native_error)
+    Ok(())
 }
 
 #[cfg(test)]

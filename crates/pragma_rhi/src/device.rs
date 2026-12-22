@@ -662,7 +662,7 @@ impl Device {
         self.shader_modules.reserve()?;
         let obj = self
             .backend
-            .create_shader_module(desc.label, &parsed.module)?;
+            .create_shader_module(desc.label, desc.source, &parsed.module)?;
         self.shader_modules.insert(ModuleEntry {
             parsed,
             serial,
@@ -918,6 +918,7 @@ impl Device {
         }
         let layout = self.bind_group_layouts.get_mut(entry.info.layout)?;
         layout.users = layout.users.saturating_sub(1);
+        self.backend.destroy_bind_group(entry.obj);
         Ok(())
     }
 

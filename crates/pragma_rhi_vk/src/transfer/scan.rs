@@ -134,7 +134,7 @@ impl Profile {
     #[allow(unsafe_code)]
     fn init(
         &mut self,
-        r: &ash::Device,
+        (r, cache): (&ash::Device, vk::PipelineCache),
         family: u32,
         b: vk::Buffer,
         k: &crate::ScanKernel,
@@ -197,14 +197,14 @@ impl Profile {
                             .specialization_info(&spec),
                     );
                 *builds = builds.saturating_add(1);
-                let pipelines = r
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-                    .map_err(|(partial, e)| {
-                        for p in partial {
-                            r.destroy_pipeline(p, None)
-                        }
-                        Error::from(e)
-                    })?;
+                let pipelines =
+                    r.create_compute_pipelines(cache, &[info], None)
+                        .map_err(|(partial, e)| {
+                            for p in partial {
+                                r.destroy_pipeline(p, None)
+                            }
+                            Error::from(e)
+                        })?;
                 *target = *pipelines.first().ok_or(Error::Invalid)?;
                 #[cfg(test)]
                 super::fault(super::Fault::ScanPipeline)?;
@@ -456,7 +456,7 @@ impl Device {
                     continue;
                 }
                 if let Err(e) = profile.init(
-                    &d.raw,
+                    (&d.raw, d.cache.raw),
                     d.adapter.family,
                     b,
                     k,

@@ -1,0 +1,1 @@
+particle.slang -entry main -target spirv -profile spirv_1_5 -o particle.spv -reflection-json particle.json -depfile deps

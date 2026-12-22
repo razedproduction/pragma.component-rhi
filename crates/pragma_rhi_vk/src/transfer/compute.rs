@@ -278,7 +278,7 @@ impl Probe<'_> {
                         .name(c"main"),
                 );
             let pipelines = r
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_compute_pipelines(self.d.cache.raw, &[info], None)
                 .map_err(|(partial, e)| {
                     for p in partial {
                         r.destroy_pipeline(p, None)

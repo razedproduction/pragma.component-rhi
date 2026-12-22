@@ -770,12 +770,151 @@ Use a standalone consumer before integrating any solver.
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
       minimized windows, resize, timeout, discard, outdated and lost surfaces.
       Verify safe semaphore reuse and old swapchain retirement.
-- [ ] Lose a device during compilation, pending uploads, readbacks and an
+      *Open: Win32 is verified on GTX 650 and lavapipe; Xlib, Xcb and Wayland
+      creation only compiles (Linux target check and clippy). No hardware run
+      produced an acquire timeout, see the review record.*
+- [x] Lose a device during compilation, pending uploads, readbacks and an
       acquired frame. Reject old handles and late results after recreation.
-      Verify resource rebuild and surface takeover.
-- [ ] Review provenance and synchronization of persistent driver data.
+      Verify resource rebuild and surface takeover. *Loss is injected with
+      `Device::lose` and `simulate_device_loss`, not a real driver reset.*
+- [x] Review provenance and synchronization of persistent driver data.
       Demonstrate safe reuse, rejection and independent reset. An in-memory
-      fallback alone leaves persistence unverified.
+      fallback alone leaves persistence unverified. *Reuse is demonstrated on
+      GTX 650 only; lavapipe returns no cache data. Provenance rests on the
+      trust model in decision #50; the residual risk is owner-accepted on
+      2026-12-21 (no keyed MAC).*
+
+### V4 local review — 2026-12-21
+
+- Range `20924c4..HEAD` on `codex/rhi-v4` (from `codex/rhi-v3`, PR
+  razedproduction/pragma.component-rhi#1 not merged). Decisions #49
+  (presentation), #50 (driver cache), #51 (test-only Win32 window).
+- Scope. The facade's native device still returns `NativeUnsupported` for
+  textures and pipelines, so presentation is a closed leaf profile (clear
+  and present, like V3 graphics). The facade `Surface` stays wgpu and Null
+  until V5. No facade API change; `pragma_rhi_vk` is an unpublished leaf.
+  New leaf API: `Loader::try_presentation_adapters`, `Surface`,
+  `Adapter::{create_surface, surface_support, open_presenting,
+  with_driver_cache}`, `Device::{epoch, surface_extent, configure_surface,
+  acquire_frame, present_clear, discard_frame, frame_probe, release_surface,
+  has_swapchain, parked_swapchains, persist_driver_cache,
+  driver_cache_report, driver_cache_bytes}`, `DriverCache` and its types,
+  `Error::{Surface, Cache}` (the enum was already non-exhaustive). New leaf
+  dependency: `raw-window-handle` 0.6.2 from the workspace.
+- Presentation. One family must serve graphics and present, otherwise
+  `SurfaceFault::QueueFamily`. Completion without present fences follows the
+  table in `docs/architecture.md`. The first run under synchronization
+  validation found three real defects, fixed before the commit: a discarded
+  frame signaled its render-finished semaphore without a present, two
+  consecutive probe copies lacked a transfer barrier, and a
+  present-after-write hazard followed the discard path. Discard is now an
+  empty submission that only consumes the acquire semaphore and leaves the
+  image alone; the hazard did not recur.
+- Driver cache. Every device owns a `VkPipelineCache` (also without
+  persistence) used by the compute, scan and graphics pipeline creations.
+  Entries are `pipeline-cache-<vendor>-<device>-<uuid>.bin` with a 64 byte
+  envelope and an FNV-1a 64 checksum; limits default to 16 MiB per entry and
+  64 MiB total. Persisting happens only from a live device whose cache grew
+  since creation. The checksum covers damage, not a hostile writer; the
+  directory must be per user (decision #50, open question below).
+- Unsafe. Audit against the V3 layers: 51 to 80 occurrences. New:
+  `present.rs` 18 (#49), `cache.rs` 3 (#50), `tests/presentation.rs` 8
+  (#51). `transfer.rs` stays at 26, `lib.rs` at 2; no site was added to the
+  V3 files. Each block has a local `// SAFETY:` comment.
+- Hardware evidence (Windows 10). Real top-level Win32 windows through
+  `crates/pragma_rhi_vk/tests/presentation.rs`: 6 tests on GTX 650 and 6 on
+  lavapipe (software, GDI presentation), clear colors read back through the
+  probe texel for 48 frames over 3 images (semaphore reuse), resize with
+  recreation and old chain retirement, minimize (extent 0x0, `ZeroExtent`,
+  recovery after restore), a destroyed window (GTX 650 reported `Outdated`
+  on present; lavapipe reports nothing), replacement by a surface of a new
+  window on the same instance, discard returning the same image, stale and
+  foreign frames, foreign instance surfaces, headless adapters refusing
+  surfaces. `tests/recovery.rs`: loss with a pending copy, readback, scan
+  in flight and an unprepared kernel, old buffer ids and scan tickets
+  rejected by the new device, and a lost device never persisting data.
+  Facade test `native_loss_and_rebuild` (ignored, native) rebuilds buffers
+  after `simulate_device_loss`. `tests/driver_cache.rs` on GTX 650: cold
+  prepare of the four scan pipelines 6.9-7.1 ms with a 36 byte cache, 11015
+  bytes persisted, warm prepare 1.3-2.0 ms with all 11015 bytes accepted by
+  the driver and identical scan results; one flipped byte, truncation and a
+  foreign file were rejected with `Integrity`, `Length` and `Schema`, the
+  entry deleted and shader entries intact; `clear` removed only the driver
+  entry; four concurrent writer threads left one complete entry
+  and no temporary file; a vanished directory returned `Error::Cache` with
+  the in-memory cache still serving. Lavapipe returns only the 32 byte
+  header, so persistence is a no-op there and the rejection and limit tests
+  skip their driver part (host tests cover the envelope).
+- Validation. A local script (`target/v4-vv.sh`, not committed) ran (Khronos 1.4.370.0 in `target/vvl`,
+  synchronization validation) of all four leaf test executables with
+  `--include-ignored` on both ICDs: 21, 3, 3 and 6 tests per ICD passed and
+  `tools/check_validation.py` found validation active and no errors.
+- Checks: fmt; clippy all targets with `--all-features` and each of none,
+  native, wgpu and both for the facade, `-D warnings`; Linux target
+  `cargo check` and clippy of the leaf; workspace tests all features; rustdoc;
+  MSRV 1.88 tests (139 passed) and doctests; cargo-deny advisories, bans,
+  licenses and sources; cargo-semver-checks against origin/main 202 passed,
+  no update required; host Miri on the leaf lib 16 passed (the two file
+  system store tests are `cfg_attr(miri, ignore)` as isolation forbids
+  files); base audit (80 unsafe occurrences against 51 in the V3 layers,
+  every increase has a new decision for its file).
+- Null bench gate, three rounds. Against `codex/rhi-v3` (20924c4), where the
+  facade source is identical: every measurement ok, largest ratio 1.014,
+  runner noise 0.5%. Against `origin/main` (1f0ef4e) the same facade source
+  reads `submission/submit_copies/1000` at 1.31 (291 to 383 µs) and flags a
+  regression; V4 changes no facade source, so that is inherited from the V1
+  to V3 branch history (the V3 record measured 0.94 against its own base),
+  not from V4. The V3 owner should confirm before merging PR #1.
+- Review round 1 fixes (coordinator review of `20924c4..c275223`), as new
+  commits. Presentation: `release_surface` and `Device::drop` first consume
+  an acquired frame's acquire semaphore (`settle_frame`, an empty
+  submission) before the drain and destroy, so no signal is pending; if that
+  fails other than by loss the chain is leaked rather than freed.
+  `State::destroy` folds the tracker serial, so an old `Frame` is
+  `StaleFrame` after release and configure on one epoch. Chains that cannot
+  be retired are parked (at most 2, typed `SurfaceFault::Parked` when full),
+  retried before every configure and acquire. Surface ownership is one
+  atomic claim; a failed creation retires the old swapchain (Vulkan retires
+  it regardless) and leaves the device `NotConfigured`. Driver min/max
+  extents use non-panicking bounds, and an image minimum above the supported
+  count is `SurfaceFault::ImageCount`. `Timeout` maps only at the acquire
+  call site. Submissions use stack arrays. Window thread affinity is
+  documented on `Surface` and in #49. Cache: `Error::Cache` and
+  `CacheError::Io` carry typed `CacheError` and `io::ErrorKind`; transient
+  read errors give `CacheLoad::Unreadable` and never delete; the entry is
+  opened once and checked on the handle (symlinks and reparse points are
+  refused); the payload is not copied; `persist_driver_cache` queries the
+  driver size first and applies the entry limit before fetching; eviction
+  no longer formats per entry; `DriverCache::open` refuses a symlink or
+  reparse point directory (`CacheError::NotDirectory`). New tests: acquire
+  then release and acquire then drop followed by takeover (hardware, under
+  validation), old frame stale after release and configure, `pick_images`
+  error, acquire-only timeout mapping. Unsafe counts are unchanged (80).
+  Rerun: fmt, clippy `-D warnings` (workspace all features, Linux leaf),
+  workspace tests, rustdoc, Miri on the leaf lib (17 passed, 6 ignored), the
+  audit, and the leaf test executables with `--include-ignored` under
+  synchronization validation on GTX 650 and lavapipe (clean).
+- Residual provenance risk (#50). The envelope checksum is keyless FNV-1a: it
+  detects damage, not a forger. A principal that can write the cache
+  directory can feed arbitrary bytes to the driver. Mitigation is the
+  caller's duty to place the directory in an owner-only location (ACL or
+  mode 0700), which `DriverCache::open` cannot enforce and only verifies to
+  be a plain directory. Owner decision 2026-12-21: no keyed MAC or signing;
+  the keyless FNV-1a integrity check stays and this residual risk is
+  accepted by the owner.
+- Gaps and caveats. Linux surfaces are unverified at run time. Device loss
+  is injected, not a real TDR. No hardware produced an acquire timeout
+  (GTX 650 under DWM and lavapipe never starve the swapchain, also with a
+  minimized window); the `NOT_READY` and `TIMEOUT` mapping has a unit test.
+  Lavapipe does not report a destroyed window as lost. Pixels are verified
+  through the probe texel, not a screen capture. `VK_EXT_swapchain_maintenance1`
+  is not used. Tests need an interactive desktop session. No new failure
+  injection inside pipeline creation was added beyond the existing scan hooks.
+- Open questions for the coordinator. (1) Answered 2026-12-21: the
+  provenance model of decision #50 is accepted without signing. (2) The facade surface API for
+  native devices belongs to V5 once native textures exist. (3) The presenting
+  adapter list is a separate instance from `try_adapters`; surfaces are
+  foreign across them by design.
 
 ## V5 — Consumer integration
 
@@ -809,6 +948,159 @@ Use a standalone consumer before integrating any solver.
 | Read-only cache | Valid results usable in memory |
 | Missing compiler on a miss, timeout or bad output | Bounded failure with diagnostics, retry succeeds after repair |
 | Steady gameplay | No compiler launches or blocking compilation |
+
+### V5a local review: native resources, bindings and compute translator — 2026-12-22
+
+- Range `43561df..HEAD` on `codex/rhi-v5a` (from `codex/rhi-v4`, PRs #1 and #2
+  not merged). Commits `7197a7c` (leaf registry and translator, DECISIONS
+  #53) and `fc4392b` (facade, DECISIONS #54, `docs/migration-2.0.md`), plus
+  this record. Not pushed; no PR.
+- Scope. Only the first V5 checkbox is touched, and only in part: compute-only
+  startup without renderer, surface, texture or graphics object is verified;
+  shared compute and render buffers, the CPU and GPU crossover, the Physis
+  harness, renderer shader porting and the cache matrix are later V5 sessions
+  and stay unchecked.
+- API added. Leaf: `TrustedModule`, `Interface`, `Slot`, `Access`, `Command`,
+  `BufferUse`, `BufferKind`, `Stages`, `LayoutBinding`, `GroupEntry`,
+  `Error::Interface`, and on `Device` `allocate_buffer`, `create_set_layout`,
+  `create_pipeline_layout`, `create_compute_pipeline`, `create_bind_group`,
+  `release_group`, `submit_commands`. Facade: `ComputePass::dispatch_workgroups_indirect`,
+  `RhiError::UntrustedShader`, native re-exports `TrustedModule`,
+  `TrustedAccess`, `TrustedInterface`.
+- API impact and breaks (all in `docs/migration-2.0.md`, L-09 to L-15). Native
+  `create_shader_module` accepts only registry modules (WGSL rejected);
+  native supports buffers and compute only; no push constants; pipelines are
+  built synchronously on native; counts of 256 layouts and pipelines and 4096
+  groups; Null runs no kernel. cargo-semver-checks finds no source break
+  (229 passed, default and `native` features): the new error variant is
+  `#[non_exhaustive]` and the new method is additive, so the break is
+  behavioural and the 2.0 version bump is the coordinator's decision.
+- Unsafe. `transfer/dispatch.rs` is new with 7 sites (#53); `transfer.rs` stays
+  at 26 and `lib.rs` at 2 (flags and usage fields are safe code). The audit
+  against the V4 `layers.toml` reports 87 occurrences in 10 files (80 before).
+  `pragma_rhi` keeps `#![forbid(unsafe_code)]`. Each block has a `// SAFETY:`
+  comment. Host Miri on the leaf lib: 19 passed, 6 ignored (hardware).
+- Kernels. `reduce`, `scanblock`, `scanadd` and `particle` are reviewed
+  sources reproduced byte for byte by `tools/package_slang.py` (Slang
+  2026.24.2) and validated by `spirv-val --target-env vulkan1.2` (CI list
+  extended). Bounds argument per kernel in `docs/architecture.md`.
+- Hardware evidence (Windows 10). `tests/compute.rs`: native equals the CPU
+  oracle for reduce, multi-level scan and three particle steps (direct and
+  indirect) at 2^8 to 2^20 words plus 257, 1000, 65537 and 300001 words, on
+  GTX 650 and on lavapipe; destroy of groups and buffers while 64 dispatches
+  are pending retires cleanly and the handles are stale at once; unregistered
+  words and WGSL are refused on native. Binding mismatches (usage, missing
+  binding, layout vs module interface, read-only vs writable, dynamic offset
+  count, alignment and range, workgroup count, indirect usage, alignment and
+  bounds, destroyed group, a group pinning its buffers and layout) are rejected
+  with the same errors on Null and native. `tests/dispatch.rs` (leaf): the
+  particle kernel step, dedupe of layouts and pipelines, rejected streams that
+  consume no submission index, release while pending, foreign device ids.
+- Validation. `target/v5a-vv.sh` (not committed; adapted from the V4 script)
+  ran leaf lib, `dispatch`, `driver_cache`, `recovery`, `presentation` and
+  facade `compute` and `headless` with `--include-ignored` under
+  synchronization validation on GTX 650 and lavapipe: all exit 0 and
+  `tools/check_validation.py` reports validation active and no errors. The
+  first run found an outdated `headless` assertion (an empty native compute
+  pass is now valid); it now uses a pipeline-less dispatch instead.
+- Checks: fmt; clippy `-D warnings` all targets for the facade with none,
+  native, wgpu and all features and for the leaf, Linux target clippy of the
+  leaf; workspace tests (all features) and the four feature combinations of
+  the CI job (117, 122, 119 and 125 passed; no wgpu in the native tree);
+  rustdoc `-D warnings`; MSRV 1.88 tests and doctests; cargo-deny (advisories,
+  bans, licenses, sources ok; one unmatched-license warning, already present);
+  audit; Miri; semver-checks against `43561df`.
+- Null bench gate, three rounds against `43561df`: every measurement ok.
+  `recording/encode_copies/1000` read 1.135 with a limit of 1.596 (the
+  rounds disagreed widely; it runs no compute path); the rest are within
+  0.986 to 1.032; runner noise 0.3%. `size_of::<Op>()` still satisfies
+  `MAX_OP_BYTES` (the test passes).
+- Gaps. Null does not execute shaders by design: "native = Null = CPU
+  oracle" means native equals the CPU oracle, while Null accepts and rejects
+  exactly like native and moves data byte for byte (accepted by the
+  coordinator). No push constants. Barriers are one global memory dependency
+  per data-moving command, not per range, and each bind group owns a
+  descriptor pool (both accepted as recorded gaps). Native pipelines are
+  created synchronously. Linux is compile-checked only (recorded gap). Native
+  layouts and pipelines are permanent per device (L-15). The out-of-range
+  indirect count rule on wgpu relies on wgpu's own validation and was not
+  measured. No cost measurement of native dispatch yet (the V5 crossover item).
+- Review round 1 fixes (coordinator review of `43561df..ff29116`), commit
+  `b54f329` (DECISIONS #55). A: indirect dispatch is sound. The translator
+  copies the three words into a private scratch slot, the reviewed kernel
+  `clampargs` zeroes any triple with a count above 65535, and only the slot
+  is dispatched (barrier after the copy and after the kernel); at most 256
+  indirect dispatches per submission on every provider; the SAFETY comment
+  and the facade docs state the semantics; ledger L-12 is a safety entry.
+  Tests under synchronization validation: 0xFFFFFFFF and 65536 in each
+  dimension from the host and from a kernel (`reduce` writing the arguments),
+  65535 and (1, 1, 1) still run, a skipped and a valid dispatch in one
+  submission in both orders, 256 and 257 per submission. B: `ComputeLimits`
+  checks every set and pipeline layout against the device (sets, per-stage
+  and per-layout buffers, dynamic counts); typed `Error::Layout`; unit tests at
+  each limit and limit + 1, a hardware test with the device's own limits. C:
+  the registry test parses the reflection and the SPIR-V structurally per
+  binding (set, binding, access, minimum range, workgroup size, entry point)
+  and compares both with the table for all six modules. D: the command stream
+  and its offsets live in device-owned storage reused across submissions
+  (`Command` has no lifetime), no SmallVec spill. E: size casts are checked.
+  F: object limits are stated as permanent in L-15. G: typed errors instead of
+  `Error::Invalid`. H: ledger L-16 to L-19 (NativeUnsupported no longer
+  returned, leaf API growth, robustBufferAccess, delayed buffer destruction).
+  Also confirmed: `Error::from(vk::Result)` maps `ERROR_DEVICE_LOST` to
+  `Lost`, which `run` turns into a lost device, and `queue_submit` failures
+  take the same path as the transfer submission (#42); a command buffer left
+  recording by a failure between begin and end is reset with its pool at the
+  next use of the slot. An INDIRECT buffer bound writable in the dispatch that
+  reads it is rejected by the facade usage scope on Null and native (tests).
+  Unsafe counts are unchanged (7 in dispatch.rs, total 87); the clamp
+  recording sits in the existing block.
+- Round 1 checks: fmt; clippy `-D warnings` for the facade with none, native,
+  wgpu and all features, for the leaf and the leaf on the Linux target;
+  rustdoc `-D warnings`; workspace tests (all features) and the four feature
+  combinations (117, 123, 119 and 126 passed); MSRV 1.88 tests (151 passed)
+  and doctests; cargo-deny ok; audit (87, decisions #53 and #55 for
+  dispatch.rs); semver-checks against `43561df` with `native`: no update
+  required (229 passed); Miri on the leaf lib: 23 passed, 6 ignored
+  (hardware). Native tests with `--include-ignored` under synchronization
+  validation on GTX 650 and lavapipe (leaf lib, `dispatch` 4, `driver_cache`,
+  `recovery`, `presentation`, facade `compute` 10 and `headless`): all exit 0,
+  `check_validation.py` clean. `tools/package_slang.py` reproduces `clampargs`.
+  Null bench gate against `43561df`, three rounds: every measurement ok;
+  `submit_copies/1000` reads 1.044 (280.6 to 292.9 µs, the per-submission
+  count of indirect dispatches walks the ops once), runner noise 4.7%.
+- Open questions for the coordinator. (1) Per-group pool batching and
+  per-range barriers before V5b.
+- Recorded gap (coordinator decision): the behaviour of over-limit indirect
+  counts on the wgpu reference provider is documented as "dispatches
+  nothing" but is not measured or tested; wgpu relies on its own indirect
+  validation. No work is planned now.
+- Round 2 (coordinator review of `96880cc`). `codex/rhi-v4` (with the V3
+  hosted CI fixes, DECISIONS #56) is merged into this branch (`f35824c`),
+  the decision log stays in numeric order (#53 to #56). The indirect dispatch
+  count is now taken while each command buffer is validated
+  (`Batch::indirect`, limit 256 and the error unchanged, still refused before
+  anything is submitted, same on every provider). `release_group` ignores the
+  private clamp group's id as `release` ignores the scratch buffer; test
+  `the_indirect_scratch_survives_release_attempts` releases every foreign id
+  and still runs an indirect dispatch (it fails with the guard removed).
+- Round 2 checks, with the exact CI flags: fmt; clippy `-D warnings` for the
+  whole workspace, all targets and features, on Windows and with
+  `--target x86_64-unknown-linux-gnu` (stub `cc` and `ar` outside the
+  repository for criterion's `alloca`); MSRV 1.88 with
+  `RUSTFLAGS="-D warnings"`, all targets (152 passed) and doctests; rustdoc
+  `-D warnings`; cargo-deny ok; audit against `codex/rhi-v4`'s `layers.toml`
+  (87, passed); workspace tests with `--include-ignored` on the GTX 650, one
+  thread (374 passed, 0 failed); the four facade feature combinations (117,
+  123, 119, 126 passed); the native executables under synchronization
+  validation on GTX 650 and lavapipe (all exit 0, validation clean); Miri on
+  the leaf lib (24 passed, 6 ignored). Null bench gate, three rounds, base
+  `f35824c` (before the fold) against head: `submission/submit_copies/1000`
+  288.06 to 287.19 µs (0.997), all measurements ok, runner noise 0.2%
+  (`encode_draws` reads 0.614 against that base's 12.00 µs outlier; against
+  `43561df` it was 1.010 in round 1). Round 1 measured `submit_copies` at
+  280.6 µs against `43561df` and 292.9 µs with the separate walk, so the fold
+  removes the 4% round 1 reported.
 
 ## V6 — Vulkan-only release
 

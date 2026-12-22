@@ -19,6 +19,66 @@ fn null_transfer() -> Result {
 fn native_transfer() -> Result {
     exercise(Provider::Native)
 }
+/// Loss with an upload pending and a readback requested, then a new device on the same
+/// adapter: the old handles and late results are rejected and the resources rebuild.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_loss_and_rebuild() -> Result {
+    let instance = Instance::try_new(
+        &InstanceDescriptor {
+            backends: Backends::VULKAN,
+            ..Default::default()
+        },
+        Provider::Native,
+    )?;
+    let adapter = instance
+        .try_adapters()?
+        .into_iter()
+        .next()
+        .ok_or("no adapter")?;
+    let desc = BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    };
+    let mut old = adapter.request_device(&DeviceDescriptor::default())?;
+    let buffer = old.create_buffer(&desc)?;
+    old.upload_buffer(buffer, 0, &[7; 16])?;
+    assert_eq!(old.upload_stats().pending, 16);
+    old.simulate_device_loss();
+    assert!(old.is_lost());
+    assert!(matches!(
+        old.read_buffer(buffer, 0, 16),
+        Err(RhiError::DeviceLost)
+    ));
+    assert!(matches!(
+        old.write_buffer(buffer, 0, &[1; 4]),
+        Err(RhiError::DeviceLost)
+    ));
+    let mut encoder = CommandEncoder::new(None);
+    encoder.clear_buffer(buffer, 0, None);
+    assert!(matches!(
+        old.submit([encoder.finish()]),
+        Err(RhiError::DeviceLost)
+    ));
+    // Rebuild everything on a new device; the lost device's handle is foreign there.
+    let mut new = adapter.request_device(&DeviceDescriptor::default())?;
+    assert!(!new.is_lost());
+    assert!(matches!(
+        new.buffer_info(buffer),
+        Err(RhiError::ForeignHandle { .. })
+    ));
+    assert!(matches!(
+        new.read_buffer(buffer, 0, 16),
+        Err(RhiError::ForeignHandle { .. })
+    ));
+    let rebuilt = new.create_buffer(&desc)?;
+    new.write_buffer(rebuilt, 0, &[7; 16])?;
+    assert_eq!(new.read_buffer(rebuilt, 0, 16)?, [7; 16]);
+    assert!(old.is_lost());
+    Ok(())
+}
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires wgpu Vulkan"]
@@ -87,10 +147,12 @@ fn exercise(provider: Provider) -> Result {
     if provider == Provider::Native {
         let mut bad = CommandEncoder::new(None);
         bad.clear_buffer(dst, 0, None);
-        drop(bad.begin_compute_pass(&ComputePassDescriptor::default()));
+        // A dispatch with no pipeline: rejected whole, before anything is recorded.
+        bad.begin_compute_pass(&ComputePassDescriptor::default())
+            .dispatch_workgroups(1, 1, 1);
         assert!(matches!(
             d.submit([bad.finish()]),
-            Err(RhiError::NativeUnsupported(_))
+            Err(RhiError::InvalidCommand { .. })
         ));
         assert_eq!(d.upload_stats().pending, 32);
         assert_eq!(d.last_submission(), None);

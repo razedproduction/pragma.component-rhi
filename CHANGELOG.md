@@ -4,6 +4,33 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed (breaking toward 2.0; see docs/migration-2.0.md)
+
+- Native provider: `create_shader_module` accepts only reviewed registry
+  modules (`RhiError::UntrustedShader` otherwise, WGSL included). The native
+  device now creates buffers, bind group layouts, bind groups, pipeline layouts
+  and compute pipelines and runs compute passes, copies and clears; textures,
+  samplers and render commands stay `NativeUnsupported` (DECISIONS.md #53, #54).
+
+### Added (V5a)
+
+- Native compute translator in `pragma_rhi_vk` (`transfer/dispatch.rs`, one new
+  unsafe file, 7 sites) and a trusted-module registry with reviewed `reduce`,
+  `scanblock`, `scanadd` and `particle` kernels beside `integer`
+  (`TrustedModule`, `Interface`, `Slot`, `Access`; facade re-exports under
+  `native`). `ComputePass::dispatch_workgroups_indirect`,
+  `RhiError::UntrustedShader`. Compute-only facade test against a CPU oracle at
+  2^8 to 2^20 words. `docs/migration-2.0.md` is the consumer rework ledger.
+- Indirect dispatch is bounded on the device: counts above 65535 dispatch nothing
+  (reviewed `clampargs` kernel, private scratch, at most 256 indirect dispatches
+  per submission, same rule on every provider). Layouts are checked against the
+  device's descriptor limits (`Error::Layout`). The leaf records command streams
+  in device-owned, reused storage (`record`, `submit_recorded`). The registry
+  test reads the reviewed reflection and SPIR-V per binding (DECISIONS.md #55).
+  The count of indirect dispatches per submission is taken while validating
+  each command buffer (no second walk), and `release_group` leaves the private
+  indirect scratch group alone, as `release` does the scratch buffer.
+
 ### Fixed
 
 - Report `ProviderError::Unavailable(Provider::Native)` instead of an opaque
@@ -18,6 +45,23 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   (`submit_copies/1000` 384 to 284 µs), without a heap call per pass.
 
 ### Added
+
+- Present on native Vulkan windows in the leaf crate: `Surface` keeps the
+  engine's window (raw-window-handle 0.6) alive, `Adapter::surface_support`
+  reports unsupported queue-family combinations, and a device owns one
+  swapchain with acquire timeouts, discard, resize, minimize, outdated and
+  lost surfaces, replacement and takeover after device loss. Frames of an
+  earlier acquire, swapchain or device are stale. The profile clears an
+  image to a color; the facade surface stays wgpu and Null until V5.
+  Win32 is verified on hardware, Xlib, Xcb and Wayland only compile.
+
+- Reuse Vulkan pipeline data across launches with `DriverCache` and
+  `Adapter::with_driver_cache`. Every native device owns a pipeline cache;
+  `persist_driver_cache` writes complete driver output per adapter behind a
+  checked envelope with atomic replacement, size limits and eviction.
+  Damaged, truncated or incompatible entries are deleted and reported
+  without touching shader entries; `DriverCache::clear` resets only driver
+  entries. Persistence failures leave the in-memory cache working.
 
 - Opt in to per-pass timing with `Device::enable_pass_timing`. Reports from
   `Device::poll_pass_times` carry the submission, open frame, each pass's
