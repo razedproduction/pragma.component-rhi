@@ -4,6 +4,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Fixed (V5 shader admission)
+
+- `create_shader_module` no longer panics on malformed SPIR-V on the null and wgpu providers:
+  the module's size and structure are checked before naga reads it, and a panic inside naga is
+  returned as an error. New `RhiError::ShaderRejected { rule, message }` names the rule
+  (DECISIONS #64).
+
 ### Added (V5c)
 
 - Ignored CPU against native compute cost study (`tests/compute_cost.rs`,

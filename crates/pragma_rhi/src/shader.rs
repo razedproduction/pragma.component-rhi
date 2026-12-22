@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bitflags::bitflags;
 
 use crate::binding::StorageTextureAccess;
+use crate::screen;
 use crate::{RhiError, TextureFormat, TextureViewDimension};
 
 /// The source of a [`ShaderModule`](crate::ShaderModule).
@@ -30,7 +31,7 @@ use crate::{RhiError, TextureFormat, TextureViewDimension};
 ///     label: Some("spir-v"),
 ///     source: ShaderSource::SpirV(&[0x0723_0203, 0]),
 /// });
-/// assert!(matches!(result, Err(RhiError::Shader { .. })));
+/// assert!(matches!(result, Err(RhiError::ShaderRejected { rule: "header", .. })));
 /// # Ok::<(), RhiError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -452,6 +453,13 @@ fn trusted_reflection(
 fn naga_reflection(
     source: ShaderSource<'_>,
 ) -> Result<(naga::Module, Vec<EntryReflection>), RhiError> {
+    if let ShaderSource::SpirV(words) = source {
+        screen::structure(words)?;
+    }
+    screen::contained(|| translate(source))
+}
+
+fn translate(source: ShaderSource<'_>) -> Result<(naga::Module, Vec<EntryReflection>), RhiError> {
     let (module, text) = match source {
         ShaderSource::Wgsl(text) => {
             let module = naga::front::wgsl::parse_str(text).map_err(|err| RhiError::Shader {
@@ -725,7 +733,12 @@ fn collect_io(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
 
@@ -838,7 +851,54 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
     #[test]
     fn spirv_garbage_is_an_error() {
         let err = parse(ShaderSource::SpirV(&[0xdead_beef, 1, 2, 3, 4])).unwrap_err();
-        assert!(matches!(err, RhiError::Shader { location: None, .. }));
+        assert!(matches!(
+            err,
+            RhiError::ShaderRejected { rule: "header", .. }
+        ));
+    }
+
+    /// Mutated modules made naga's front end panic before the containment. A fixed seed; the
+    /// panics naga still has print through the hook.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
+    fn mutated_spirv_never_panics() {
+        let bytes = include_bytes!("../../pragma_rhi_vk/shaders/texstore.spv");
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut contained = 0;
+        for _ in 0..4000 {
+            let mut mutant = words.clone();
+            for _ in 0..=next() % 3 {
+                let at = 5 + next() as usize % (mutant.len() - 5);
+                mutant[at] = match next() % 3 {
+                    0 => mutant[at] ^ (1 << (next() % 32)),
+                    1 => next() % 200,
+                    _ => mutant[5 + next() as usize % (mutant.len() - 5)],
+                };
+            }
+            if let Err(RhiError::ShaderRejected {
+                rule: "translator-panic",
+                ..
+            }) = parse(ShaderSource::SpirV(&mutant))
+            {
+                contained += 1;
+            }
+        }
+        assert!(
+            contained > 0,
+            "naga no longer panics here: choose another seed or drop the containment"
+        );
     }
 
     /// Every trusted module reflects from the registry, and naga, where it can read the

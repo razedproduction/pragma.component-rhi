@@ -117,6 +117,17 @@ pub enum RhiError {
         /// Where in the WGSL source, when the error has a location (SPIR-V errors have none).
         location: Option<SourceLocation>,
     },
+    /// A SPIR-V module was refused before or during translation, by a named rule: its size or
+    /// structure on every provider, or the subset the native provider admits
+    /// (`docs/architecture.md`, "Shader admission").
+    #[error("shader module refused by rule `{rule}`: {message}")]
+    #[non_exhaustive]
+    ShaderRejected {
+        /// The rule that refused the module, a stable short name such as `module-size`.
+        rule: &'static str,
+        /// What broke the rule.
+        message: String,
+    },
     /// A pipeline's shader does not fit the rest of its descriptor: a missing entry point, a
     /// binding missing from the pipeline layout or of another type, a vertex input without an
     /// attribute, a fragment output that does not fit its color target, a workgroup over the

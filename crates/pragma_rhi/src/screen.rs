@@ -1,0 +1,312 @@
+//! Checks over the words of a SPIR-V module before naga reads them (DECISIONS.md #64).
+//!
+//! naga's SPIR-V front end panics on some malformed modules. This screen bounds the size and
+//! the structure of what naga sees, on every provider, before anything is allocated for it.
+//! [`contained`] turns a panic that still happens into an error. Neither is what makes the
+//! native provider sound: that is the leaf's admission, which never trusts these words.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::RhiError;
+
+/// The largest module, in words (1 MiB).
+pub(crate) const MAX_WORDS: usize = 262_144;
+/// The largest id bound.
+pub(crate) const MAX_BOUND: u32 = 65_536;
+/// The deepest nesting of structured selections and loops.
+pub(crate) const MAX_NESTING: usize = 128;
+/// The deepest nesting of types.
+pub(crate) const MAX_TYPE_DEPTH: u8 = 32;
+/// The most functions.
+pub(crate) const MAX_FUNCTIONS: usize = 4_096;
+/// The most entry points.
+pub(crate) const MAX_ENTRY_POINTS: usize = 64;
+/// The largest element count of one sized array.
+pub(crate) const MAX_ARRAY: u32 = 1 << 24;
+
+const MAGIC: u32 = 0x0723_0203;
+
+mod op {
+    pub(super) const ENTRY_POINT: u16 = 15;
+    pub(super) const TYPE_VOID: u16 = 19;
+    pub(super) const TYPE_FORWARD_POINTER: u16 = 39;
+    pub(super) const TYPE_ARRAY: u16 = 28;
+    pub(super) const TYPE_STRUCT: u16 = 30;
+    pub(super) const TYPE_POINTER: u16 = 32;
+    pub(super) const TYPE_FUNCTION: u16 = 33;
+    pub(super) const CONSTANT: u16 = 43;
+    pub(super) const FUNCTION: u16 = 54;
+    pub(super) const FUNCTION_END: u16 = 56;
+    pub(super) const LOOP_MERGE: u16 = 246;
+    pub(super) const SELECTION_MERGE: u16 = 247;
+    pub(super) const LABEL: u16 = 248;
+}
+
+/// A module refused by `rule`.
+pub(crate) fn rejected(rule: &'static str, message: impl Into<String>) -> RhiError {
+    RhiError::ShaderRejected {
+        rule,
+        message: message.into(),
+    }
+}
+
+/// The instructions of a module whose lengths [`structure`] accepted: opcode and operands.
+pub(crate) fn instructions(words: &[u32]) -> impl Iterator<Item = (u16, &[u32])> {
+    let mut rest = words.get(5..).unwrap_or(&[]);
+    core::iter::from_fn(move || {
+        let (length, opcode) = split(*rest.first()?);
+        let (instruction, tail) = rest.split_at_checked(length)?;
+        rest = tail;
+        Some((opcode, instruction.get(1..)?))
+    })
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn split(word: u32) -> (usize, u16) {
+    ((word >> 16) as usize, word as u16)
+}
+
+/// Bounds the module's size and structure. Reads each word a bounded number of times.
+pub(crate) fn structure(words: &[u32]) -> Result<(), RhiError> {
+    if words.len() > MAX_WORDS {
+        return Err(rejected(
+            "module-size",
+            format!("{} words, at most {MAX_WORDS}", words.len()),
+        ));
+    }
+    let &[magic, version, _, bound, schema, ref body @ ..] = words else {
+        return Err(rejected("header", "the module is shorter than its header"));
+    };
+    if magic != MAGIC || schema != 0 || version & 0xff00_00ff != 0 {
+        return Err(rejected("header", "not a little-endian SPIR-V header"));
+    }
+    if bound == 0 || bound > MAX_BOUND {
+        return Err(rejected(
+            "id-bound",
+            format!("the id bound is {bound}, at most {MAX_BOUND}"),
+        ));
+    }
+    let mut rest = body;
+    while let Some(first) = rest.first() {
+        let (length, opcode) = split(*first);
+        rest = match rest.split_at_checked(length) {
+            Some((_, tail)) if length > 0 => tail,
+            _ => {
+                return Err(rejected(
+                    "instruction-length",
+                    format!("instruction {opcode} does not fit the module"),
+                ));
+            }
+        };
+    }
+    // The bound is at most MAX_BOUND here, so both tables are small.
+    let size = usize::try_from(bound).map_err(|_| rejected("id-bound", "too large"))?;
+    let mut depths = vec![0u8; size];
+    let mut constants = vec![0u32; size];
+    let at = |id: u32| usize::try_from(id).ok();
+    let (mut functions, mut entry_points) = (0usize, 0usize);
+    let mut merges: Vec<u32> = Vec::new();
+    for (opcode, operands) in instructions(words) {
+        match (opcode, operands) {
+            (op::ENTRY_POINT, _) => {
+                entry_points = entry_points.saturating_add(1);
+                if entry_points > MAX_ENTRY_POINTS {
+                    return Err(rejected(
+                        "entry-points",
+                        format!("more than {MAX_ENTRY_POINTS} entry points"),
+                    ));
+                }
+            }
+            (op::CONSTANT, &[_, id, low, ..]) => {
+                if let Some(slot) = at(id).and_then(|i| constants.get_mut(i)) {
+                    *slot = low;
+                }
+            }
+            (op::TYPE_VOID..=op::TYPE_FORWARD_POINTER, &[id, ref parts @ ..]) => {
+                if opcode == op::TYPE_ARRAY
+                    && let Some(length) = parts.get(1).and_then(|id| constants.get(at(*id)?))
+                    && *length > MAX_ARRAY
+                {
+                    return Err(rejected(
+                        "array-size",
+                        format!("an array of {length} elements, at most {MAX_ARRAY}"),
+                    ));
+                }
+                // Only these operands are types; a pointer's first is its storage class.
+                let inner = match opcode {
+                    op::TYPE_STRUCT | op::TYPE_FUNCTION => parts,
+                    op::TYPE_POINTER => parts.get(1..).unwrap_or(&[]),
+                    op::TYPE_VOID..=op::TYPE_ARRAY | 29 => parts.get(..1).unwrap_or(&[]),
+                    _ => &[],
+                };
+                let depth = inner
+                    .iter()
+                    .filter_map(|id| depths.get(at(*id)?))
+                    .max()
+                    .map_or(1, |d| d.saturating_add(1));
+                if depth > MAX_TYPE_DEPTH {
+                    return Err(rejected(
+                        "type-nesting",
+                        format!("types nested deeper than {MAX_TYPE_DEPTH}"),
+                    ));
+                }
+                if let Some(slot) = at(id).and_then(|i| depths.get_mut(i)) {
+                    *slot = depth;
+                }
+            }
+            (op::FUNCTION, _) => {
+                functions = functions.saturating_add(1);
+                if functions > MAX_FUNCTIONS {
+                    return Err(rejected(
+                        "functions",
+                        format!("more than {MAX_FUNCTIONS} functions"),
+                    ));
+                }
+                merges.clear();
+            }
+            (op::FUNCTION_END, _) => merges.clear(),
+            (op::LOOP_MERGE | op::SELECTION_MERGE, &[merge, ..]) => {
+                merges.push(merge);
+                if merges.len() > MAX_NESTING {
+                    return Err(rejected(
+                        "control-flow-nesting",
+                        format!("control flow nested deeper than {MAX_NESTING}"),
+                    ));
+                }
+            }
+            (op::LABEL, &[label, ..]) => {
+                // The merge block ends its construct and everything still open inside it.
+                if let Some(open) = merges.iter().rposition(|m| *m == label) {
+                    merges.truncate(open);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs a translator call and turns its panic into an error. The panic hook still runs first,
+/// so the default hook prints the panic to stderr; a library must not replace the hook, which
+/// is global to the process. With `panic = "abort"` a panic still ends the process.
+pub(crate) fn contained<T>(work: impl FnOnce() -> Result<T, RhiError>) -> Result<T, RhiError> {
+    // Unwind safety: callers borrow only the immutable source. Everything a panicking call
+    // built is dropped with it, and only a returned value leaves the closure.
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(rejected(
+            "translator-panic",
+            "the shader translator panicked on this module",
+        ))
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod tests {
+    use super::*;
+
+    fn module(bound: u32, body: &[&[u32]]) -> Vec<u32> {
+        let mut words = vec![MAGIC, 0x0001_0500, 0, bound, 0];
+        for instruction in body {
+            words.push(((instruction.len() as u32) << 16) | instruction[0]);
+            words.extend(&instruction[1..]);
+        }
+        words
+    }
+
+    fn rule(words: &[u32]) -> &'static str {
+        match structure(words) {
+            Err(RhiError::ShaderRejected { rule, .. }) => rule,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_and_lengths() {
+        assert_eq!(structure(&module(1, &[])), Ok(()));
+        for n in 0..5 {
+            assert_eq!(rule(&module(1, &[])[..n]), "header");
+        }
+        assert_eq!(rule(&[MAGIC.swap_bytes(), 0x0001_0500, 0, 1, 0]), "header");
+        assert_eq!(rule(&[MAGIC, 0x0001_0500, 0, 1, 1]), "header");
+        assert_eq!(rule(&module(0, &[])), "id-bound");
+        assert_eq!(structure(&module(MAX_BOUND, &[])), Ok(()));
+        assert_eq!(rule(&module(MAX_BOUND + 1, &[])), "id-bound");
+        let mut zero = module(1, &[]);
+        zero.push(0);
+        assert_eq!(rule(&zero), "instruction-length");
+        let mut long = module(1, &[]);
+        long.push(2 << 16);
+        assert_eq!(rule(&long), "instruction-length");
+    }
+
+    #[test]
+    fn sizes_and_counts() {
+        let mut large = module(1, &[]);
+        large.resize(MAX_WORDS, 1 << 16);
+        assert_eq!(structure(&large), Ok(()));
+        large.push(1 << 16);
+        assert_eq!(rule(&large), "module-size");
+        let function: &[u32] = &[54, 1, 2, 0, 3];
+        assert_eq!(
+            structure(&module(9, &vec![function; MAX_FUNCTIONS])),
+            Ok(())
+        );
+        assert_eq!(
+            rule(&module(9, &vec![function; MAX_FUNCTIONS + 1])),
+            "functions"
+        );
+        let entry: &[u32] = &[15, 5, 4, 0];
+        assert_eq!(
+            structure(&module(9, &vec![entry; MAX_ENTRY_POINTS])),
+            Ok(())
+        );
+        assert_eq!(
+            rule(&module(9, &vec![entry; MAX_ENTRY_POINTS + 1])),
+            "entry-points"
+        );
+        let array = |n| module(9, &[&[43, 1, 2, n], &[28, 3, 1, 2]]);
+        assert_eq!(structure(&array(MAX_ARRAY)), Ok(()));
+        assert_eq!(rule(&array(MAX_ARRAY + 1)), "array-size");
+    }
+
+    #[test]
+    fn nesting() {
+        let types = |n: u32| {
+            let list: Vec<[u32; 3]> = (1..=n).map(|i| [30, i, i - 1]).collect();
+            module(99, &list.iter().map(|i| &i[..]).collect::<Vec<_>>())
+        };
+        assert_eq!(structure(&types(u32::from(MAX_TYPE_DEPTH) - 1)), Ok(()));
+        assert_eq!(rule(&types(u32::from(MAX_TYPE_DEPTH) + 1)), "type-nesting");
+        let nested = |n: usize| {
+            let list: Vec<[u32; 3]> = (0..n).map(|i| [247, i as u32 + 1, 0]).collect();
+            module(999, &list.iter().map(|i| &i[..]).collect::<Vec<_>>())
+        };
+        assert_eq!(structure(&nested(MAX_NESTING)), Ok(()));
+        assert_eq!(rule(&nested(MAX_NESTING + 1)), "control-flow-nesting");
+        // One construct after another is not nesting.
+        let mut flat: Vec<&[u32]> = Vec::new();
+        for _ in 0..1000 {
+            flat.extend([&[247, 7, 0][..], &[248, 7][..]]);
+        }
+        assert_eq!(structure(&module(9, &flat)), Ok(()));
+    }
+
+    #[test]
+    fn a_panic_becomes_an_error() {
+        let result: Result<(), _> = contained(|| panic!("expected by this test"));
+        assert!(matches!(
+            result,
+            Err(RhiError::ShaderRejected {
+                rule: "translator-panic",
+                ..
+            })
+        ));
+    }
+}
