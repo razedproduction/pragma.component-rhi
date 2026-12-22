@@ -9,7 +9,7 @@
 //! skips a submission instead of growing.
 //!
 //! A pass time is never an ambiguous zero: [`PassTime::Measured`] is a real measurement (zero
-//! included), [`PassTime::Unsupported`] says the device has no timestamps (Null, native and
+//! included), [`PassTime::Unsupported`] says the device has no timestamps (Null and
 //! adapters without timestamp queries) and [`PassTime::Missed`] says a measuring device could
 //! not time that pass.
 //!
@@ -70,7 +70,7 @@ pub const MAX_TIMING_SLOTS: u32 = 16;
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum TimestampSupport {
-    /// No GPU timestamps: the Null and native devices, wgpu adapters without timestamp
+    /// No GPU timestamps: the Null device, adapters without timestamp
     /// queries, or a device created without [`DeviceFeatures::PASS_TIMESTAMPS`](crate::DeviceFeatures::PASS_TIMESTAMPS).
     Unsupported,
     /// Timestamps are written at the beginning and end of every timed pass.
@@ -264,10 +264,16 @@ pub(crate) struct Probe {
     pub(crate) slot: Option<usize>,
     /// The position of the caller's first buffer among the batches (after uploads).
     #[cfg_attr(
-        not(feature = "wgpu"),
-        expect(dead_code, reason = "only the wgpu backend writes timestamps")
+        not(any(feature = "wgpu", feature = "native")),
+        expect(dead_code, reason = "the null backend writes no timestamps")
     )]
     pub(crate) first: usize,
+    /// Most passes the backend may time.
+    #[cfg_attr(
+        not(feature = "native"),
+        expect(dead_code, reason = "only the native backend needs the bound here")
+    )]
+    pub(crate) max: u32,
     /// Out: passes the backend wrote timestamps for.
     pub(crate) timed: u32,
     pub(crate) record: Option<Duration>,
@@ -359,6 +365,7 @@ impl Timing {
         Probe {
             slot: started.slot.filter(|_| self.measured),
             first,
+            max: self.max_passes,
             timed: 0,
             record: None,
             queue: None,
@@ -484,8 +491,8 @@ impl Timing {
     }
 }
 
-/// The fewest valid timestamp bits wgpu accepts on Vulkan (it disables timestamps below 36);
-/// D3D12 counters have 64. wgpu does not report the exact count, so intervals are taken modulo
+/// The fewest valid timestamp bits Vulkan allows a queue that has any (and wgpu accepts);
+/// D3D12 counters have 64. The exact count is not kept, so intervals are taken modulo
 /// 2^36: correct whatever the bits above hold, and across one counter wrap.
 const VALID_BITS: u32 = 36;
 
@@ -493,8 +500,8 @@ const VALID_BITS: u32 = 36;
 /// WebGPU resolves unwritten queries to zero, and a live counter does not read zero at both
 /// ends of a pass. A masked interval above half the valid range is a reversed or reset pair.
 #[cfg_attr(
-    not(any(feature = "wgpu", test)),
-    expect(dead_code, reason = "only the wgpu backend resolves timestamps")
+    not(any(feature = "wgpu", feature = "native", test)),
+    expect(dead_code, reason = "the null backend resolves no timestamps")
 )]
 pub(crate) fn pass_time(begin: u64, end: u64, period_ns: f32) -> PassTime {
     let mask = (1u64 << VALID_BITS).wrapping_sub(1);

@@ -817,7 +817,7 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.execute(batches, index, probe),
             #[cfg(feature = "native")]
-            Self::Native(d) => native_execute(d, batches, index),
+            Self::Native(d) => native_execute(d, batches, index, probe),
             Self::Null(device) => device.execute(batches, index),
         }
     }
@@ -976,8 +976,8 @@ impl DeviceBackend {
     }
 }
 #[cfg_attr(
-    not(feature = "wgpu"),
-    expect(unused_variables, reason = "only the wgpu backend has timestamp slots")
+    not(any(feature = "wgpu", feature = "native")),
+    expect(unused_variables, reason = "the null backend has no timestamp slots")
 )]
 impl DeviceBackend {
     /// Whether the backend can time passes once the device has the feature (DECISIONS.md #47).
@@ -985,6 +985,11 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.timestamp_support(),
+            #[cfg(feature = "native")]
+            Self::Native(d) => match d.timestamp_period_ns() {
+                Some(period_ns) => crate::TimestampSupport::Measured { period_ns },
+                None => crate::TimestampSupport::Unsupported,
+            },
             _ => crate::TimestampSupport::Unsupported,
         }
     }
@@ -998,15 +1003,22 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.enable_timestamps(max_passes, slots),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d
+                .enable_timestamps(slots, max_passes.saturating_mul(2))
+                .map_err(native_error),
             _ => Err(RhiError::backend("this backend has no timestamps")),
         }
     }
 
     /// Returns a timestamp slot to idle after a failed submission.
     pub(crate) fn reset_timestamps(&mut self, slot: usize) {
-        #[cfg(feature = "wgpu")]
-        if let Self::Wgpu(device) = self {
-            device.reset_timestamps(slot);
+        match self {
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(device) => device.reset_timestamps(slot),
+            #[cfg(feature = "native")]
+            Self::Native(d) => d.forget_timestamps(u32::try_from(slot).unwrap_or(u32::MAX)),
+            Self::Null(_) => {}
         }
     }
 
@@ -1020,6 +1032,8 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.read_timestamps(slot, passes),
+            #[cfg(feature = "native")]
+            Self::Native(d) => native_render::read_timestamps(d, slot, passes),
             _ => Err(RhiError::backend("this backend has no timestamps")),
         }
     }
@@ -1064,10 +1078,19 @@ fn native_execute(
     d: &mut pragma_rhi_vk::Device,
     batches: &[Batch<'_>],
     index: u64,
+    probe: Option<&mut crate::timing::Probe>,
 ) -> Result<(), RhiError> {
+    let mut timer = probe.as_ref().and_then(|p| {
+        let slot = u32::try_from(p.slot?).ok()?;
+        d.forget_timestamps(slot);
+        Some(native_render::PassTimer::new(slot, p.first, p.max))
+    });
     // The device owns the stream's storage, so a steady-state submission allocates nothing.
     d.record_reset();
-    let result = native_record(d, batches);
+    let result = native_record(d, batches, timer.as_mut());
+    if let (Some(probe), Some(timer)) = (probe, timer) {
+        probe.timed = timer.timed();
+    }
     match result {
         Ok(()) => d.submit_recorded(index).map_err(native_error),
         Err(e) => {
@@ -1104,13 +1127,22 @@ fn texture_point(region: &TexRegion<'_>) -> Result<pragma_rhi_vk::TexturePoint, 
 
 /// Resolves the validated batches into the device's recorded stream.
 #[cfg(feature = "native")]
-fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
+fn native_record(
+    d: &mut pragma_rhi_vk::Device,
+    batches: &[Batch<'_>],
+    mut timer: Option<&mut native_render::PassTimer>,
+) -> Result<(), RhiError> {
     use pragma_rhi_vk::Command;
     let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
-    for (batch, op) in batches
+    for (position, batch, op) in batches
         .iter()
-        .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+        .enumerate()
+        .flat_map(|(position, b)| b.ops.iter().map(move |op| (position, b, op)))
     {
+        let timed = match (&mut timer, op) {
+            (Some(timer), Op::ComputePass(_) | Op::RenderPass(_)) => timer.begin(d, position)?,
+            _ => None,
+        };
         match op {
             Op::CopyBufferToBuffer {
                 src,
@@ -1198,6 +1230,9 @@ fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result
                 }
             }
             Op::RenderPass(at) => native_render::record(d, batch.pass(*at)?)?,
+        }
+        if let Some(end) = timed {
+            put(d, end).map_err(native_error)?;
         }
     }
     Ok(())

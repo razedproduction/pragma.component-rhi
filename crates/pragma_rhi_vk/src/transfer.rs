@@ -8,6 +8,7 @@ pub mod present;
 pub mod render;
 pub mod scan;
 pub mod texture;
+pub mod timestamps;
 use ash::vk;
 use std::{
     collections::HashMap,
@@ -222,6 +223,11 @@ impl Adapter {
             self.props.device_id,
             self.props.device_type.as_raw(),
         )
+    }
+    /// Nanoseconds per timestamp tick, or `None` when the queue family writes no timestamps.
+    pub fn timestamp_period_ns(&self) -> Option<f32> {
+        let period = self.props.limits.timestamp_period;
+        (self.bits > 0 && period > 0.0).then_some(period)
     }
     /// The block-compressed families this adapter can enable for textures.
     pub fn compression(&self) -> texture::Compression {

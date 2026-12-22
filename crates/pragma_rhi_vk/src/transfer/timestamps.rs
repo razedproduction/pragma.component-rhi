@@ -1,0 +1,265 @@
+//! Timestamp queries around parts of a recorded stream (DECISIONS.md #47, #62).
+//!
+//! A ring of query pools, one per timed submission that may be outstanding. The stream
+//! writes queries with [`Command::Timestamp`](super::Command::Timestamp); the values are
+//! read after the submission that wrote them completed, without waiting.
+use super::dispatch::Command;
+use super::{Device, Error};
+use ash::vk;
+
+/// Most timestamp slots.
+pub const MAX_TIMESTAMP_SLOTS: u32 = 16;
+/// Most queries of one slot.
+pub const MAX_TIMESTAMP_QUERIES: u32 = 512;
+const WORDS: usize = (MAX_TIMESTAMP_QUERIES as usize).div_ceil(64);
+
+#[derive(Clone, Copy)]
+struct Pool {
+    raw: vk::QueryPool,
+    /// The last submission that wrote the pool.
+    until: u64,
+    /// One past the highest query that submission wrote.
+    used: u32,
+}
+
+/// The device's query pools. Empty until timestamps are enabled.
+#[derive(Default)]
+pub(super) struct State {
+    pools: Vec<Pool>,
+    queries: u32,
+}
+
+/// The queries one stream writes.
+pub(super) struct Written {
+    bits: [[u64; WORDS]; MAX_TIMESTAMP_SLOTS as usize],
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        Self {
+            bits: [[0; WORDS]; MAX_TIMESTAMP_SLOTS as usize],
+        }
+    }
+}
+
+impl Written {
+    /// Marks a query; `false` if the stream already writes it or it is out of range.
+    fn mark(&mut self, slot: u32, query: u32) -> bool {
+        let word = self
+            .bits
+            .get_mut(slot as usize)
+            .and_then(|s| s.get_mut((query / 64) as usize));
+        let bit = 1u64.wrapping_shl(query % 64);
+        match word {
+            Some(word) if *word & bit == 0 => {
+                *word |= bit;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// One past the highest marked query of a slot.
+    fn end(&self, slot: usize) -> u32 {
+        let Some(words) = self.bits.get(slot) else {
+            return 0;
+        };
+        words
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, w)| **w != 0)
+            .map_or(0, |(at, w)| {
+                (at as u32)
+                    .saturating_mul(64)
+                    .saturating_add(64u32.saturating_sub(w.leading_zeros()))
+            })
+    }
+}
+
+impl State {
+    /// Checks one timestamp command of a stream.
+    pub(super) fn check(&self, written: &mut Written, slot: u32, query: u32) -> Result<(), Error> {
+        if (slot as usize) < self.pools.len() && query < self.queries && written.mark(slot, query) {
+            Ok(())
+        } else {
+            Err(Error::Interface(
+                "a timestamp outside the enabled queries or written twice",
+            ))
+        }
+    }
+
+    /// The latest submission that wrote a pool the stream writes again.
+    pub(super) fn busy_until(&self, commands: &[Command]) -> u64 {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Timestamp { slot, .. } => self.pools.get(*slot as usize),
+                _ => None,
+            })
+            .map(|p| p.until)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Resets every query of each written slot up to the highest one the stream writes,
+    /// ahead of every pass, so a query it skips reads as unavailable.
+    ///
+    /// # Safety
+    /// `cmd` must be recording outside a render pass, `written` must come from checking the
+    /// stream and no submission that wrote these pools may be pending.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn reset(&self, r: &ash::Device, cmd: vk::CommandBuffer, written: &Written) {
+        for (slot, pool) in self.pools.iter().enumerate() {
+            let end = written.end(slot);
+            if end > 0 {
+                // SAFETY: the caller guarantees the recording state and that the pool is
+                // idle; `end` is within the pool, since `check` bounds every query.
+                unsafe { r.cmd_reset_query_pool(cmd, pool.raw, 0, end) }
+            }
+        }
+    }
+
+    /// Writes one checked query: a pair's first query before its work, its second after.
+    ///
+    /// # Safety
+    /// `cmd` must be recording and the query must have been checked and reset in it.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn write(
+        &self,
+        r: &ash::Device,
+        cmd: vk::CommandBuffer,
+        slot: u32,
+        query: u32,
+    ) {
+        if let Some(pool) = self.pools.get(slot as usize) {
+            let stage = if query & 1 == 0 {
+                vk::PipelineStageFlags::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE
+            };
+            // SAFETY: the caller guarantees the recording state; the query is inside the
+            // pool and was reset earlier in this command buffer.
+            unsafe { r.cmd_write_timestamp(cmd, stage, pool.raw, query) }
+        }
+    }
+
+    /// Records that the queue accepted a stream as submission `index`.
+    pub(super) fn submitted(&mut self, written: &Written, index: u64) {
+        for (slot, pool) in self.pools.iter_mut().enumerate() {
+            let end = written.end(slot);
+            if end > 0 {
+                pool.until = index;
+                pool.used = end;
+            }
+        }
+    }
+
+    /// Teardown after the device drained.
+    #[allow(unsafe_code)]
+    pub(super) fn destroy(&mut self, r: &ash::Device) {
+        for pool in self.pools.drain(..) {
+            // SAFETY: called only once no submission that wrote the pool is pending: after
+            // the device drained at teardown, or after waiting for `until` on replacement.
+            unsafe { r.destroy_query_pool(pool.raw, None) }
+        }
+        self.queries = 0;
+    }
+}
+
+impl Device {
+    /// Nanoseconds per timestamp tick, or `None` when this queue writes no timestamps.
+    pub fn timestamp_period_ns(&self) -> Option<f32> {
+        self.adapter.timestamp_period_ns()
+    }
+
+    /// Creates `slots` query pools of `queries` timestamps each, replacing earlier ones
+    /// after the submissions that wrote them completed.
+    #[allow(unsafe_code)]
+    pub fn enable_timestamps(&mut self, slots: u32, queries: u32) -> Result<(), Error> {
+        if self.lost {
+            return Err(Error::Lost);
+        }
+        if self.timestamp_period_ns().is_none() {
+            return Err(Error::Unavailable);
+        }
+        if slots == 0
+            || queries == 0
+            || slots > MAX_TIMESTAMP_SLOTS
+            || queries > MAX_TIMESTAMP_QUERIES
+        {
+            return Err(Error::Interface("too many or no timestamp queries"));
+        }
+        let busy = self.dispatch.timing.pools.iter().map(|p| p.until).max();
+        if let Some(busy) = busy.filter(|i| *i > self.completed) {
+            self.poll(Some(busy))?;
+        }
+        self.dispatch.timing.destroy(&self.raw);
+        self.dispatch
+            .timing
+            .pools
+            .try_reserve_exact(slots as usize)
+            .map_err(|_| Error::Memory(0))?;
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(queries);
+        for _ in 0..slots {
+            // SAFETY: a timestamp pool with a bounded, nonzero count on a live device whose
+            // queue family has valid timestamp bits. The pool is stored at once and
+            // destroyed by `State::destroy`.
+            let raw = unsafe { self.raw.create_query_pool(&info, None)? };
+            self.dispatch.timing.pools.push(Pool {
+                raw,
+                until: 0,
+                used: 0,
+            });
+        }
+        self.dispatch.timing.queries = queries;
+        Ok(())
+    }
+
+    /// Forgets what a slot holds, so a later read reports nothing.
+    pub fn forget_timestamps(&mut self, slot: u32) {
+        if let Some(pool) = self.dispatch.timing.pools.get_mut(slot as usize) {
+            pool.used = 0;
+        }
+    }
+
+    /// The raw ticks of the queries the slot's last submission wrote, from query 0, into
+    /// `out`; returns how many. `None` while that submission is still running. A query that
+    /// was not written reads as 0. Never waits.
+    #[allow(unsafe_code)]
+    pub fn read_timestamps(&mut self, slot: u32, out: &mut [u64]) -> Result<Option<usize>, Error> {
+        let pool = *self
+            .dispatch
+            .timing
+            .pools
+            .get(slot as usize)
+            .ok_or(Error::Interface("unknown timestamp slot"))?;
+        if pool.until > self.poll(None)? {
+            return Ok(None);
+        }
+        let count = (pool.used as usize).min(out.len());
+        for (query, value) in out.iter_mut().enumerate().take(count) {
+            let mut data = [[0u64; 2]];
+            // SAFETY: the pool is live, the query is below the highest one written by a
+            // completed submission, and the buffer holds one value with its availability
+            // word, as the flags ask. Without WAIT an unwritten query returns NOT_READY.
+            let result = unsafe {
+                self.raw.get_query_pool_results(
+                    pool.raw,
+                    query as u32,
+                    &mut data,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                )
+            };
+            match result {
+                Ok(()) | Err(vk::Result::NOT_READY) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let [[ticks, available]] = data;
+            *value = if available == 0 { 0 } else { ticks };
+        }
+        Ok(Some(count))
+    }
+}

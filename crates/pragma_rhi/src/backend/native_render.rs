@@ -1,5 +1,5 @@
 //! Render pipelines and passes translated to the native leaf (DECISIONS.md #60).
-use pragma_rhi_vk as vk;
+use pragma_rhi_vk::{self as vk, Command, Device};
 
 use super::{Obj, RenderOp, RenderPassOp, Subresource, native_error, native_id, wrong_backend};
 use crate::pipeline::RenderKey;
@@ -285,4 +285,72 @@ pub(super) fn record(d: &mut vk::Device, pass: &RenderPassOp<'_>) -> Result<(), 
         d.record(command).map_err(native_error)?;
     }
     d.record(vk::Command::EndPass).map_err(native_error)
+}
+
+/// Places a pair of timestamps around each pass of the caller's buffers, while queries last.
+pub(super) struct PassTimer {
+    slot: u32,
+    /// The position of the caller's first buffer; uploads before it are never timed.
+    first: usize,
+    next: u32,
+    max: u32,
+}
+
+impl PassTimer {
+    pub(super) const fn new(slot: u32, first: usize, max: u32) -> Self {
+        Self {
+            slot,
+            first,
+            next: 0,
+            max,
+        }
+    }
+
+    /// The passes timed so far.
+    pub(super) const fn timed(&self) -> u32 {
+        self.next
+    }
+
+    /// Records the first timestamp of a pass of buffer `position` and returns the command
+    /// that records the second after it.
+    pub(super) fn begin(
+        &mut self,
+        d: &mut Device,
+        position: usize,
+    ) -> Result<Option<Command>, RhiError> {
+        if position < self.first || self.next >= self.max {
+            return Ok(None);
+        }
+        let query = self.next.saturating_mul(2);
+        let slot = self.slot;
+        d.record(Command::Timestamp { slot, query })
+            .map_err(native_error)?;
+        self.next = self.next.saturating_add(1);
+        Ok(Some(Command::Timestamp {
+            slot,
+            query: query.saturating_add(1),
+        }))
+    }
+}
+
+/// The times of a finished submission's passes; `Ok(false)` while it runs.
+pub(super) fn read_timestamps(
+    d: &mut Device,
+    slot: usize,
+    passes: &mut [crate::PassTiming],
+) -> Result<bool, RhiError> {
+    let slot = u32::try_from(slot).map_err(|_| RhiError::backend("unknown timestamp slot"))?;
+    let period_ns = d
+        .timestamp_period_ns()
+        .ok_or_else(|| RhiError::backend("the device has no timestamp queries"))?;
+    let mut ticks = [0u64; pragma_rhi_vk::MAX_TIMESTAMP_QUERIES as usize];
+    let Some(count) = d.read_timestamps(slot, &mut ticks).map_err(native_error)? else {
+        return Ok(false);
+    };
+    let (pairs, _) = ticks.as_chunks::<2>();
+    for (pass, [begin, end]) in passes.iter_mut().zip(pairs).take(count / 2) {
+        pass.time = crate::timing::pass_time(*begin, *end, period_ns);
+    }
+    d.forget_timestamps(slot);
+    Ok(true)
 }

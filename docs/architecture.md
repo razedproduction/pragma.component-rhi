@@ -501,8 +501,8 @@ Review of the new stages (SPIR-V disassembly and `spirv-val --target-env vulkan1
 ## Pass timing and memory reports
 
 Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
-requests wgpu timestamp queries; Null accepts it and native adapters do not
-advertise it. `Device::enable_pass_timing` allocates a fixed ring of report
+requests timestamp queries; Null accepts it, and native adapters advertise it
+when their queue writes timestamps (#62). `Device::enable_pass_timing` allocates a fixed ring of report
 slots and, on a measuring device, one query set with resolve and readback
 buffers per slot. Each later submission that finds a free slot records the
 open frame, every render and compute pass by command buffer and position,
@@ -519,12 +519,16 @@ blocking and swaps storage with the caller's report, so steady-state delivery
 does not allocate; submissions with timing on still allocate inside wgpu.
 A full ring counts skipped submissions instead of growing; the count goes to
 the next report that gets a slot. Pass times are `Measured` (zero is valid),
-`Unsupported` (Null, native, adapters without timestamps or devices without
+`Unsupported` (Null, adapters without timestamps or devices without
 the feature) or `Missed`: a failed readback, a count mismatch, an unwritten
 pair or an interval that is reversed or longer than half the 36-bit range
 wgpu guarantees. Intervals are taken modulo 2^36, so bits above the valid
 ones do not matter. Null never synthesizes a zero. The clock is read only
 while timing is on.
+
+The native provider (#62) writes the same pair around each pass of the caller's
+buffers into a ring of query pools and reads it without waiting once the
+submission completed. It reports no separate recording and queue CPU times.
 
 `Device::memory_report` returns wgpu's allocator totals (live
 sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and

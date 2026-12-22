@@ -178,8 +178,8 @@ fn timing_is_opt_in_and_memory_reports_are_backend_specific() -> Result {
 
 #[cfg(feature = "native")]
 #[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn native_reports_no_timestamps() -> Result {
+#[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
+fn native_measures_passes() -> Result {
     let instance = Instance::try_new(
         &InstanceDescriptor {
             backends: Backends::VULKAN,
@@ -190,20 +190,66 @@ fn native_reports_no_timestamps() -> Result {
     let adapter = instance
         .try_adapters()?
         .into_iter()
-        .next()
-        .ok_or("no adapter")?;
-    assert!(!adapter.features().contains(DeviceFeatures::PASS_TIMESTAMPS));
-    let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+        .find(|a| a.features().contains(DeviceFeatures::PASS_TIMESTAMPS))
+        .ok_or("no adapter with timestamp queries")?;
+    eprintln!("{:?}", adapter.info());
+    // Without the feature the device reports, but never measures.
+    let mut plain = adapter.request_device(&DeviceDescriptor::default())?;
     assert_eq!(
-        device.enable_pass_timing(&PassTimingDescriptor::default())?,
+        plain.enable_pass_timing(&PassTimingDescriptor::default())?,
         TimestampSupport::Unsupported
     );
-    assert_eq!(device.memory_report(), None);
-    let index = device.submit([])?;
-    device.wait(index)?;
+    let view = target(&mut plain)?;
+    let index = plain.submit([passes(view, "plain")])?;
+    plain.wait(index)?;
     let mut report = PassTimes::default();
+    assert!(plain.poll_pass_times(&mut report)?);
+    assert!(
+        report
+            .passes()
+            .iter()
+            .all(|p| p.time == PassTime::Unsupported)
+    );
+
+    let mut device = adapter.request_device_with_features(
+        &DeviceDescriptor::default(),
+        DeviceFeatures::PASS_TIMESTAMPS,
+    )?;
+    let support = device.enable_pass_timing(&PassTimingDescriptor::new(3, 2))?;
+    assert!(matches!(support, TimestampSupport::Measured { period_ns } if period_ns > 0.0));
+    assert_eq!(device.memory_report(), None);
+    let view = target(&mut device)?;
+    for round in 0..4 {
+        let index = device.submit([passes(view, "a"), passes(view, "b")])?;
+        device.wait(index)?;
+        assert!(device.poll_pass_times(&mut report)?);
+        assert_eq!(report.submission(), Some(index));
+        assert_eq!(report.untimed_passes(), 1);
+        let times: Vec<_> = report.passes().iter().map(|p| p.time).collect();
+        eprintln!("round {round}: {times:?}");
+        assert_eq!(times.len(), 3);
+        assert!(times.iter().all(|t| matches!(t, PassTime::Measured(_))));
+    }
+    // Both slots pending at once, a submission without passes, and re-enabling.
+    let first = device.submit([passes(view, "a")])?;
+    let empty = device.submit([])?;
+    device.wait(empty)?;
+    for index in [first, empty] {
+        assert!(device.poll_pass_times(&mut report)?);
+        assert_eq!(report.submission(), Some(index));
+    }
+    assert!(report.passes().is_empty());
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
+    let index = device.submit([passes(view, "c")])?;
+    device.wait(index)?;
     assert!(device.poll_pass_times(&mut report)?);
-    assert_eq!(report.submission(), Some(index));
+    assert!(matches!(
+        report.passes(),
+        [PassTiming {
+            time: PassTime::Measured(_),
+            ..
+        }]
+    ));
     Ok(())
 }
 

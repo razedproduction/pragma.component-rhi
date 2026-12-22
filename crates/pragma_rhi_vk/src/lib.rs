@@ -33,6 +33,7 @@ pub use transfer::texture::{
     SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
     ViewSpec,
 };
+pub use transfer::timestamps::{MAX_TIMESTAMP_QUERIES, MAX_TIMESTAMP_SLOTS};
 pub use transfer::{Adapter, Device, Transfer};
 pub use transfer::{graphics, scan};
 

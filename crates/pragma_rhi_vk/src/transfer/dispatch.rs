@@ -10,6 +10,7 @@ use super::render::{self, PassRecording};
 use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
+use super::timestamps;
 use super::{Device, Error, NEXT, next_id};
 use crate::registry::{Access, ModuleStage, Slot, TrustedModule};
 use ash::vk;
@@ -324,6 +325,14 @@ pub enum Command {
     BeginPass(u32),
     /// Ends the pass.
     EndPass,
+    /// Writes query `query` of timestamp slot `slot`, outside a pass. An even query goes
+    /// ahead of the work it times, the odd one after it.
+    Timestamp {
+        /// The slot, below the count given to [`Device::enable_timestamps`].
+        slot: u32,
+        /// The query, below the count given there; written once per stream.
+        query: u32,
+    },
     /// Binds a render pipeline. This and the following commands run inside a pass.
     RenderPipeline(u64),
     /// Binds a range of a buffer to a vertex slot.
@@ -590,6 +599,8 @@ pub(super) struct State {
     pub(super) textures: texture::State,
     /// Render pipelines, passes and framebuffers.
     pub(super) render: render::State,
+    /// Timestamp query pools.
+    pub(super) timing: timestamps::State,
 }
 
 /// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
@@ -736,6 +747,7 @@ impl State {
         }
         self.render.destroy(r);
         self.textures.destroy(r);
+        self.timing.destroy(r);
         self.set_keys.clear();
         self.layout_keys.clear();
         self.pipeline_keys.clear();
@@ -1597,6 +1609,7 @@ impl Device {
         commands: &[Command],
         offsets: &[u32],
         plan: &mut render::Plan,
+        written: &mut timestamps::Written,
     ) -> Result<usize, Error> {
         if commands.len() > MAX_COMMANDS || offsets.len() > MAX_OFFSETS {
             return Err(Error::Interface("the stream is too long"));
@@ -1625,6 +1638,9 @@ impl Device {
                     if let Some(copy) = command.image_copy() {
                         self.check_image_copy(&copy)?;
                     }
+                }
+                Command::Timestamp { slot, query } => {
+                    self.dispatch.timing.check(written, slot, query)?;
                 }
                 Command::Pipeline(id) => {
                     self.dispatch
@@ -1761,7 +1777,8 @@ impl Device {
         index: u64,
         plan: &mut render::Plan,
     ) -> Result<(), Error> {
-        let indirect = self.validate_commands(commands, offsets, plan)?;
+        let mut written = timestamps::Written::default();
+        let indirect = self.validate_commands(commands, offsets, plan, &mut written)?;
         let draw_clamp = if plan.draws() > 0 {
             Some(self.ensure_draw_clamp()?)
         } else {
@@ -1784,6 +1801,7 @@ impl Device {
             .get(at)
             .ok_or(Error::Interface("no command pool slot"))?
             .until;
+        let until = until.max(self.dispatch.timing.busy_until(commands));
         if until > self.completed {
             self.poll(Some(until))?;
         }
@@ -1840,16 +1858,24 @@ impl Device {
             // a count above 65535 (<= the guaranteed minimum limit) by (0, 0, 0), and only that
             // slot is dispatched, with a global dependency after the copy and after the kernel.
             // The slot is rewritten before every use, so no earlier content matters.
+            //
+            // Timestamps: each query was checked (enabled slot, in range, written once), the
+            // pools the stream writes are idle (waited above) and each written slot is reset
+            // here, ahead of the first pass, before its queries are written outside a pass.
             unsafe {
                 self.raw
                     .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
                 self.raw.begin_command_buffer(cmd, &begin)?;
+                self.dispatch.timing.reset(&self.raw, cmd, &written);
                 let recorder = Recorder::new(&self.raw, cmd, stages);
                 let mut at = 0usize;
                 let mut pass = 0usize;
                 while let Some(command) = commands.get(at) {
                     at = at.saturating_add(1);
-                    let moves = !matches!(command, Command::Pipeline(_) | Command::Group { .. });
+                    let moves = !matches!(
+                        command,
+                        Command::Pipeline(_) | Command::Group { .. } | Command::Timestamp { .. }
+                    );
                     if moves {
                         recorder.sync();
                     }
@@ -1866,6 +1892,9 @@ impl Device {
                         ),
                         Command::Clear(a, x, n) => {
                             self.raw.cmd_fill_buffer(cmd, self.get(a)?.raw, x, n, 0)
+                        }
+                        Command::Timestamp { slot, query } => {
+                            self.dispatch.timing.write(&self.raw, cmd, slot, query)
                         }
                         Command::Pipeline(id) => {
                             let p = self
@@ -2089,6 +2118,7 @@ impl Device {
             slot.until = index;
         }
         self.submitted = index;
+        self.dispatch.timing.submitted(&written, index);
         if let Some(clamp) = clamp {
             if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
                 g.last = index;
