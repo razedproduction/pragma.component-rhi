@@ -1614,6 +1614,13 @@ impl Device {
                     "a strip drawn with another index format than the pipeline's",
                 ));
             }
+            // Index values go unread, and robust access does not cover
+            // maxDrawIndexedIndexValue: only the full range makes every 32-bit value valid.
+            if wide && !self.adapter.full_index {
+                return Err(Error::Interface(
+                    "32-bit indices need the device's fullDrawIndexUint32",
+                ));
+            }
             let count = if wide { size / 4 } else { size / 2 };
             limits.indices = u32::try_from(count).unwrap_or(u32::MAX);
         }
@@ -2566,6 +2573,64 @@ mod tests {
         assert!(pass_is_refused(&mut d, 1)?);
         d.adapter.props.limits = limits;
         assert!(!pass_is_refused(&mut d, 1)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn a_device_without_full_indices_refuses_32_bit_indexed_draws() -> Result<(), Error> {
+        use crate::{BufferUse, GroupEntry};
+        let mut d = device()?;
+        let (set, layout) = particle_spec(&mut d)?;
+        let pipeline = particle_pipeline(&mut d, layout, |_| {})?;
+        let particles = d.allocate_buffer(16, BufferUse::new(true, false, false))?;
+        let args = d.allocate_buffer(20, BufferUse::new(false, false, true))?;
+        let usage = BufferUse {
+            index: true,
+            ..BufferUse::default()
+        };
+        let index = d.allocate_buffer(16, usage)?;
+        let group = d.create_bind_group(set, &[GroupEntry::new(0, particles, 0, 16)])?;
+        let texture = target(&mut d)?;
+        let view = view(&mut d, texture)?;
+        d.adapter.full_index = false;
+        for (wide, indirect) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut color = ColorAttachmentSpec::new(view);
+            color.clear = Some([0.0; 4]);
+            let mut pass = PassSpec::default();
+            pass.colors[0] = Some(color);
+            d.record_pass(&pass)?;
+            d.record(Command::RenderPipeline(pipeline))?;
+            d.record_group(0, group, &[])?;
+            d.record(Command::IndexBuffer {
+                buffer: index,
+                offset: 0,
+                size: 12,
+                wide,
+            })?;
+            d.record(if indirect {
+                Command::DrawIndexedIndirect(args, 0)
+            } else {
+                Command::DrawIndexed {
+                    indices: 3,
+                    instances: 1,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                }
+            })?;
+            d.record(Command::EndPass)?;
+            let next = d.submitted.saturating_add(1);
+            let got = d.submit_recorded(next);
+            assert_eq!(
+                matches!(got, Err(Error::Interface(_))),
+                wide,
+                "wide={wide} indirect={indirect}: {got:?}"
+            );
+            if !wide {
+                got?;
+            }
+        }
         Ok(())
     }
 

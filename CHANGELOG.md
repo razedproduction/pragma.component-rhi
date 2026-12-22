@@ -34,6 +34,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 - The leaf refuses with typed errors primitive restart on lists, alpha to coverage with one
   sample, more colour attachments than the device allows and attachments larger than its
   framebuffers or viewports.
+- A device without `fullDrawIndexUint32` refuses indexed draws from 32-bit index buffers,
+  whose values it could not bound.
 
 ### Changed (breaking toward 2.0; see docs/migration-2.0.md)
 

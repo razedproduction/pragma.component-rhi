@@ -267,13 +267,16 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   topology; an attachment also sampled in its own pass, a read-only depth attachment
   included; an empty vertex or index range; and more distinct attachment sets in one
   submission than the 256 the caches hold. A device without robust buffer access creates no
-  render pipelines. Indirect draws with a first instance other than 0 draw nothing on every
+  render pipelines, and one without `fullDrawIndexUint32` refuses indexed draws from 32-bit
+  index buffers. Indirect draws with a first instance other than 0 draw nothing on every
   provider, and a submission holds at most 256 indirect draws.
 - **Affects.** renderer, ui: every render pipeline and pass once they move to native.
 - **Rework.** Port the stages to Slang and have them reviewed into the registry; use
   triangle or line topologies; sample depth from a copy or a previous pass's target;
-  start indirect draws at instance 0 and pass any base through a buffer.
-- **Verify.** `crates/pragma_rhi/tests/render.rs`, `crates/pragma_rhi_vk/tests/render.rs`.
+  start indirect draws at instance 0 and pass any base through a buffer; use 16-bit indices
+  where the device lacks `fullDrawIndexUint32`.
+- **Verify.** `crates/pragma_rhi/tests/render.rs`, `crates/pragma_rhi_vk/tests/render.rs`,
+  `a_device_without_full_indices_refuses_32_bit_indexed_draws`.
 - **Status.** open.
 
 ### L-27 Instance and vertex indices differ between WGSL and Slang
