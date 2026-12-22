@@ -541,6 +541,16 @@ pub(crate) enum RenderCommand {
         base_vertex: i32,
         instances: Range<u32>,
     },
+    SetStencilReference(u32),
+    SetBlendConstant(Color),
+    DrawIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
+    DrawIndexedIndirect {
+        buffer: Buffer,
+        offset: u64,
+    },
 }
 
 impl RenderCommand {
@@ -554,6 +564,10 @@ impl RenderCommand {
             Self::SetScissorRect { .. } => "set_scissor_rect",
             Self::Draw { .. } => "draw",
             Self::DrawIndexed { .. } => "draw_indexed",
+            Self::SetStencilReference(_) => "set_stencil_reference",
+            Self::SetBlendConstant(_) => "set_blend_constant",
+            Self::DrawIndirect { .. } => "draw_indirect",
+            Self::DrawIndexedIndirect { .. } => "draw_indexed_indirect",
         }
     }
 }
@@ -1084,6 +1098,38 @@ impl RenderPass<'_> {
             base_vertex,
             instances,
         });
+    }
+
+    /// Sets the value the stencil test compares with and `Replace` writes, for both faces.
+    /// A pass starts with 0.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.push(RenderCommand::SetStencilReference(reference));
+    }
+
+    /// Sets the color the `Constant` blend factors read; its components are finite. A pass
+    /// starts with transparent black.
+    pub fn set_blend_constant(&mut self, color: Color) {
+        self.push(RenderCommand::SetBlendConstant(color));
+    }
+
+    /// Draws with four `u32` words read from `buffer` at `offset`: vertex count, instance
+    /// count, first vertex, first instance. The buffer needs
+    /// [`BufferUsages::INDIRECT`](crate::BufferUsages::INDIRECT).
+    ///
+    /// The words are not known when the pass is checked, so they are bounded on the device:
+    /// a draw that would read past a bound vertex buffer, or whose first instance is not 0,
+    /// draws nothing. The native provider guarantees this (DECISIONS.md #60).
+    pub fn draw_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndirect { buffer, offset });
+    }
+
+    /// Draws with five words: index count, instance count, first index, base vertex, first
+    /// instance; bounded as [`Self::draw_indirect`], with the index range checked against
+    /// the index buffer. A base vertex larger in magnitude than the bound vertices also
+    /// draws nothing; the values of the indices themselves are covered by the device's
+    /// robust buffer access.
+    pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64) {
+        self.push(RenderCommand::DrawIndexedIndirect { buffer, offset });
     }
 
     /// Ends the pass (as dropping it does).

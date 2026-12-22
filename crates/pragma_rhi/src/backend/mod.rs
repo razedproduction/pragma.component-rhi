@@ -10,6 +10,8 @@ mod convert;
 mod gpu;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "native")]
+mod native_render;
 mod null;
 mod texel;
 
@@ -217,6 +219,12 @@ pub(crate) enum RenderOp<'a> {
     SetScissorRect([u32; 4]),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
+    StencilReference(u32),
+    BlendConstant(Color),
+    /// Buffer, offset of four `u32` words.
+    DrawIndirect(&'a BufferObj, u64),
+    /// Buffer, offset of five words.
+    DrawIndexedIndirect(&'a BufferObj, u64),
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -234,6 +242,8 @@ pub(crate) struct RenderPassOp<'a> {
     pub(crate) colors: smallvec::SmallVec<[Option<ColorOp<'a>>; 1]>,
     pub(crate) depth: Option<DepthOp<'a>>,
     pub(crate) ops: Vec<RenderOp<'a>>,
+    /// How many of `ops` are indirect draws.
+    pub(crate) indirect: usize,
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -292,6 +302,8 @@ pub(crate) struct Batch<'a> {
     pub(crate) passes: smallvec::SmallVec<[RenderPassOp<'a>; 1]>,
     /// Indirect dispatches in its compute passes, counted while validating.
     pub(crate) indirect: usize,
+    /// Indirect draws in its render passes.
+    pub(crate) indirect_draws: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -326,6 +338,9 @@ pub(crate) enum RenderJob {
         fragment: Option<wgpu::ShaderModule>,
         key: RenderKey,
     },
+    /// The pipeline was created on the native device when the job was prepared.
+    #[cfg(feature = "native")]
+    Native(u64),
     Null,
 }
 
@@ -343,6 +358,8 @@ impl RenderJob {
             } => context
                 .compile_render(label.as_deref(), &layout, &vertex, fragment.as_ref(), &key)
                 .map(Obj::Wgpu),
+            #[cfg(feature = "native")]
+            Self::Native(id) => Ok(Obj::Native(id)),
             Self::Null => Ok(Obj::Null(())),
         }
     }
@@ -441,14 +458,16 @@ impl DeviceBackend {
             Self::Wgpu(device) => device.create_buffer(label, info).map(Obj::Wgpu),
             #[cfg(feature = "native")]
             Self::Native(d) => d
-                .allocate_buffer(
-                    info.size,
-                    pragma_rhi_vk::BufferUse::new(
+                .allocate_buffer(info.size, {
+                    let mut usage = pragma_rhi_vk::BufferUse::new(
                         info.usage.contains(BufferUsages::STORAGE),
                         info.usage.contains(BufferUsages::UNIFORM),
                         info.usage.contains(BufferUsages::INDIRECT),
-                    ),
-                )
+                    );
+                    usage.vertex = info.usage.contains(BufferUsages::VERTEX);
+                    usage.index = info.usage.contains(BufferUsages::INDEX);
+                    usage
+                })
                 .map(Obj::Native)
                 .map_err(native_error),
             Self::Null(device) => device.allocate(info.size).map(Obj::Null),
@@ -726,7 +745,7 @@ impl DeviceBackend {
     }
 
     pub(crate) fn render_job(
-        &self,
+        &mut self,
         label: Option<&str>,
         layout: &PipelineLayoutObj,
         vertex: &ShaderModuleObj,
@@ -744,7 +763,14 @@ impl DeviceBackend {
                 key: key.clone(),
             }),
             #[cfg(feature = "native")]
-            Self::Native(_) => Err(RhiError::NativeUnsupported("render_job")),
+            Self::Native(d) => native_render::pipeline(
+                d,
+                native_id(layout)?,
+                native_render::trusted(vertex)?,
+                fragment.map(native_render::trusted).transpose()?,
+                key,
+            )
+            .map(RenderJob::Native),
             Self::Null(_) => Ok(RenderJob::Null),
         }
     }
@@ -767,10 +793,7 @@ impl DeviceBackend {
             }),
             #[cfg(feature = "native")]
             Self::Native(d) => {
-                let module = u8::try_from(native_id(module)?)
-                    .ok()
-                    .and_then(pragma_rhi_vk::TrustedModule::from_index)
-                    .ok_or_else(wrong_backend)?;
+                let module = native_render::trusted(module)?;
                 d.create_compute_pipeline(native_id(layout)?, module)
                     .map(ComputeJob::Native)
                     .map_err(native_error)
@@ -1084,7 +1107,10 @@ fn texture_point(region: &TexRegion<'_>) -> Result<pragma_rhi_vk::TexturePoint, 
 fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result<(), RhiError> {
     use pragma_rhi_vk::Command;
     let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
-    for op in batches.iter().flat_map(|b| &b.ops) {
+    for (batch, op) in batches
+        .iter()
+        .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+    {
         match op {
             Op::CopyBufferToBuffer {
                 src,
@@ -1171,7 +1197,7 @@ fn native_record(d: &mut pragma_rhi_vk::Device, batches: &[Batch<'_>]) -> Result
                     .map_err(native_error)?;
                 }
             }
-            Op::RenderPass(_) => return Err(RhiError::NativeUnsupported("render commands")),
+            Op::RenderPass(at) => native_render::record(d, batch.pass(*at)?)?,
         }
     }
     Ok(())

@@ -37,8 +37,8 @@ fn device(provider: Provider) -> Result<Device> {
     Ok(adapter.request_device(&DeviceDescriptor::default())?)
 }
 
-/// Render commands are not translated yet (V5b part B).
-fn render_is_unsupported(d: &mut Device) -> Result {
+/// A pass that only loads and stores runs (render commands are translated since V5b part B).
+fn an_empty_pass_runs(d: &mut Device) -> Result {
     let target = d.create_texture(&TextureDescriptor {
         usage: TextureUsages::RENDER_ATTACHMENT,
         ..Default::default()
@@ -56,10 +56,8 @@ fn render_is_unsupported(d: &mut Device) -> Result {
         })],
         ..Default::default()
     });
-    assert!(matches!(
-        d.submit([encoder.finish()]),
-        Err(RhiError::NativeUnsupported(_))
-    ));
+    let done = d.submit([encoder.finish()])?;
+    d.wait(done)?;
     d.destroy_texture_view(view)?;
     d.destroy_texture(target)?;
     Ok(())
@@ -443,7 +441,7 @@ fn native_matches_the_cpu_oracle() -> Result {
     let mut d = device(Provider::Native)?;
     let kit = Kit::new(&mut d)?;
     // Compute-only startup: nothing but buffers, layouts, groups and pipelines exists.
-    render_is_unsupported(&mut d)?;
+    an_empty_pass_runs(&mut d)?;
     for n in sizes() {
         let data = pseudo(n, n as u32 | 5);
         let sum = data.iter().fold(0u32, |a, w| a.wrapping_add(*w));

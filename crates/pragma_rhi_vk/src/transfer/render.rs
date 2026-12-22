@@ -1364,7 +1364,7 @@ impl Device {
         let mut add = |view: u64, depth: bool| -> Result<(vk::Format, u32), Error> {
             let target = textures.target(view)?;
             if !target.usage.attachment
-                || target.kind != ViewKind::D2
+                || !matches!(target.kind, ViewKind::D2 | ViewKind::D2Array)
                 || target.mips.len() != 1
                 || target.layers.len() != 1
                 || target.format.has_depth() != depth

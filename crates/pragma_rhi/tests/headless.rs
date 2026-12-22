@@ -216,7 +216,7 @@ fn exercise(provider: Provider) -> Result {
     assert_eq!(d.deferred_destructions(), 0);
     assert_eq!(d.read_buffer(dst, 0, 64)?, expected);
     if provider == Provider::Native {
-        // Render commands are not translated yet (V5b part B).
+        // A pass that only loads and stores runs.
         let target = d.create_texture(&TextureDescriptor {
             usage: TextureUsages::RENDER_ATTACHMENT,
             ..Default::default()
@@ -234,10 +234,8 @@ fn exercise(provider: Provider) -> Result {
             })],
             ..Default::default()
         });
-        assert!(matches!(
-            d.submit([render.finish()]),
-            Err(RhiError::NativeUnsupported(_))
-        ));
+        let done = d.submit([render.finish()])?;
+        d.wait(done)?;
         d.destroy_texture_view(view)?;
         d.destroy_texture(target)?;
     }
