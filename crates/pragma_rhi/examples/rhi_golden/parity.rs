@@ -25,6 +25,7 @@ pub(super) fn compare(
         return Err("warm cache missed".into());
     }
     let mut ok = true;
+    let mut through_facade = facade::device(name)?;
     for (label, _, reference) in results {
         let (scene, vertices) = match *label {
             "triangles" => (Scene::Triangles, colored(triangles_data())),
@@ -70,6 +71,21 @@ pub(super) fn compare(
             .filter(|(a, b)| a != b)
             .count();
         ok &= first.bytes == reference.bytes;
+        // The same scene through the facade must equal the closed profile.
+        for run in 0..2 {
+            let drawn = facade::render(&mut through_facade, label)?;
+            let differs = drawn
+                .iter()
+                .zip(&first.bytes)
+                .filter(|(a, b)| a != b)
+                .count();
+            ok &= drawn == first.bytes;
+            println!(
+                "Facade {label} run {run} {:016x} len={} diff_from_closed={differs}",
+                hash(&drawn),
+                drawn.len()
+            );
+        }
         println!(
             "Native {label} {:016x} diff={diff} submit={:?} gpu_ns={:?} allocated={}",
             hash(&first.bytes),

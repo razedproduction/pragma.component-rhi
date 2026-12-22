@@ -2388,6 +2388,38 @@ mod tests {
         )
     }
 
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn compute_work_creates_no_graphics_objects() -> Result<(), Error> {
+        use crate::{BufferKind, BufferUse, GroupEntry, LayoutBinding, Stages, TrustedModule};
+        let mut d = device()?;
+        let storage = d.allocate_buffer(16, BufferUse::new(true, false, false))?;
+        let params = d.allocate_buffer(256, BufferUse::new(false, true, false))?;
+        let stages = Stages::new(true, false, false);
+        let set = d.create_set_layout(&[
+            LayoutBinding::new(0, BufferKind::Storage, false, stages),
+            LayoutBinding::new(1, BufferKind::Uniform, false, stages),
+        ])?;
+        let layout = d.create_pipeline_layout(&[set])?;
+        let module = TrustedModule::named("particle").ok_or(Error::Invalid)?;
+        let kernel = d.create_compute_pipeline(layout, module)?;
+        let group = d.create_bind_group(
+            set,
+            &[
+                GroupEntry::new(0, storage, 0, 16),
+                GroupEntry::new(1, params, 0, 16),
+            ],
+        )?;
+        d.record(Command::Pipeline(kernel))?;
+        d.record_group(0, group, &[])?;
+        d.record(Command::Dispatch([1, 1, 1]))?;
+        d.submit_recorded(1)?;
+        let render = &d.dispatch.render;
+        assert!(render.pipelines.is_empty() && render.passes.is_empty());
+        assert!(render.frames.is_empty() && render.clamp.is_none());
+        Ok(())
+    }
+
     fn clear(d: &mut Device, view: u64) -> Result<(), Error> {
         let mut color = ColorAttachmentSpec::new(view);
         color.clear = Some([1.0; 4]);
