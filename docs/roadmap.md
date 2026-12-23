@@ -2043,6 +2043,50 @@ descriptor pools below.
 
   `FREE_DESCRIPTOR_SET` changes neither number at 64 and 256.
 
+#### Shared descriptor pools — after the GTX 650 run
+
+The change the run asked for (DECISIONS #76): groups of one layout share pools of 4 to 128 sets. The
+numbers and checks above are from before it. Everything here is lavapipe again; memory on the
+NVIDIA driver is not measured with this code.
+
+`lifetime_cost`, lowest and highest of 2 alternating runs with own pools (`ff5b73b`) and shared ones,
+both with the new test. KB are 1000 bytes; the "5.3 KiB" in the first table above are KB too, so
+a full table was 86 MB.
+
+| | Memory each, own / shared | Create, own / shared | Free after release, own / shared |
+|---|---|---|---|
+| 1024 groups of one layout | 5.2 / 5.1 KB | 9.3 to 9.4 / 7.5 to 7.9 us | 3.4 to 6.8 / 0.4 to 0.6 us |
+| 8192 groups of one layout | 5.3 / 5.2 KB | 6.8 to 7.1 / 5.2 to 6.8 us | 3.9 to 6.1 / 0.4 to 0.6 us |
+| 16384 groups of one layout | 5.3 / 5.2 KB | 7.3 to 7.9 / 7.4 to 7.6 us | 2.7 to 5.5 / 0.1 to 0.4 us |
+| 8192 layouts with one group each | 5.4 / 5.7 KB | 8.1 / 7.8 to 7.9 us | not measured alone |
+
+- Binding, release and an idle poll are as before: 32 to 54 ns, 26 to 44 ns and 81 to 106 ns.
+  Replacing a layout's only group took 5.7 to 9.3 us with own pools and 1.9 to 6.2 us now. A set
+  layout itself takes 0.7 KB. The test reports no memory on Windows: asking needs `unsafe`.
+- lavapipe keeps its memory by set, so sharing saves almost nothing here. A first version that
+  allocated all sets of a block at once took 20 KB for the only group of a layout, hence sets
+  are allocated when needed.
+- The limit of 65530 memory mappings still holds on lavapipe: it maps memory for every set, not for
+  every pool (about 31500 mappings of one kind near 32000 groups, 60845 in all shortly before the
+  crash). With `MAX_GROUPS` raised to 65536 it crashes as before; 32768 works.
+- `tools/object_cost.py --base` against `81a57d1`, 3 alternating runs of 2 rounds: medians of native
+  submit 0.79 to 1.03 of the base and of native frame 0.86 to 1.08; of the unchanged wgpu path 0.79
+  to 1.01 and 0.95 to 1.16. No cost above the noise.
+- Tests of the leaf, all but the lost device seen failing on the old code or on a first version: a set is used again
+  after its submission completed was polled and not before; 1000 groups in 13 pools; 500 layouts with
+  one group each, and 32 spare pools once those are released; no pool made at the edge of a block;
+  the table of 16384 filled, emptied to at most 32 pools and filled again; failed creates that
+  cost no set and leave a bounded number of pools; a lost device that gives nothing back. The
+  bookkeeping has host tests, one with 4000 random steps.
+- Unsafe: 1 in the new `transfer/pools.rs`, still 9 in `transfer/dispatch.rs`.
+- Checks run again on `f71d264`, all as in the list above: workspace tests 409 passed, 156 ignored;
+  provider matrix 135, 160, 137, 163; MSRV and doctests; semver-checks of both crates; the native
+  steps as they are and staged under synchronization validation, clean but for the same four reports
+  of `native_compressed`; `window` on Xlib and Xcb; the wgpu steps; mutation test and parity;
+  `rhi_golden --adapter lavapipe` differs in `textured` with the same hash as the base. Miri
+  without the tests of admission, the registry and the layouts within the limits: pass. Bench gate
+  9 of 9, 0.901 to 1.043. Wayland was not run again; no surface code changed.
+
 #### Found on the way
 
 - lavapipe on X11 reports a destroyed window as a surface it does not support, which Vulkan gives
@@ -2058,7 +2102,11 @@ descriptor pools below.
   driver says so.
 - Destroying a shader module or pipeline layout walks the facade's pipeline cache, as before. With
   thousands of pipelines, a hot reload that destroys many modules pays that for each. Not measured.
-- Memory of layouts was not measured by itself.
+- Memory of pipelines with real, different shaders is not known: the 8192 of the measurement on the
+  GTX 650 differ only in depth bias. To be measured in the renderer port; until then pipelines have
+  no budget of memory.
+- After a peak of groups a pool stays until its last group is gone. Survivors that are spread over
+  many pools keep all of them; how the renderer's groups behave is not measured.
 - Vulkan errors other than "surface lost" for a destroyed window on other drivers are not known.
 - Hosted CI has not run on this branch. The fuzz targets were built, not run.
 
@@ -2071,8 +2119,16 @@ descriptor pools below.
 3. `window` on Win32: the size after a resize, `(0, 0)` while minimized, and `Lost` for a destroyed
    window on native and on wgpu.
 4. `tools/object_cost.py --base` against `81a57d1`: a cost below the noise of this container.
+5. After #76: `lifetime_cost` again, both `groups` and `layouts_with_one_group`, with the memory
+   sampled from outside, and the leaf's `lifetime` and `pools` tests with and without
+   synchronization validation. The probe suggests about 20 to 30 MB for 16384 groups of one layout.
+   8192 layouts with one group each still need 8192 pools, so about 0.6 GB: decide whether that case
+   matters.
 
 #### Open questions
+
+Answered by the coordinator after the GTX 650 run: 1, `None` is fine until V6; 2, 16384 are enough for
+now; 3, no budget for now, see Gaps.
 
 1. Is `None` on wgpu acceptable until V6, given that only `unsafe` code could ask?
 2. Is 16384 bind groups enough for the renderer? More needs descriptor pools shared by several

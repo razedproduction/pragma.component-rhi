@@ -127,10 +127,11 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 ### L-15 Native resource lifetimes and limits
 
 - **Change.** Native set layouts, pipeline layouts and pipelines are deduplicated. Since S10
-  (DECISIONS #72 to #74) they are freed once their handles, everything made from them and the
+  (DECISIONS #72 to #74, #76) they are freed once their handles, everything made from them and the
   submissions that use them are gone; before, they lived as long as the device, 256 of each at
-  most. At most 8192 distinct ones of each kind are alive, and 16384 bind groups (was 4096), which
-  hold a private descriptor pool each. Exceeding a limit is `RhiError::LimitExceeded` (was
+  most. At most 8192 distinct ones of each kind are alive, and 16384 bind groups (was 4096).
+  Groups of one layout share descriptor pools, so many groups of few layouts cost less memory than
+  one group of each of many layouts. Exceeding a limit is `RhiError::LimitExceeded` (was
   `OutOfMemory`), not a fallback; it goes away when objects are destroyed. In the leaf an id
   without a handle is refused, and a stream that names a released pipeline cannot be submitted;
   `release_set_layout`, `release_pipeline_layout` and `release_pipeline` give handles back, one

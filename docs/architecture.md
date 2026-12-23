@@ -447,14 +447,14 @@ device's objects before recording: ids and owners, layout equality per set, dyna
 usage and bounds. It then records one command buffer with a global memory dependency before
 each data-moving command and a host barrier at the end, and submits on the timeline.
 Layouts and pipelines are structural: an equal description gives the same object. Bind groups
-own one descriptor pool each. Known tradeoffs: no per-range barriers,
+of one layout share descriptor pools (below). Known tradeoffs: no per-range barriers,
 indirect counts are copied into private scratch and clamped on the device before the
 indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
 synchronously on native.
 
 ### Lifetimes of layouts, pipelines and bind groups
 
-Decisions #72 to #74, `transfer/lifetime.rs`. An object lives while any of these holds:
+Decisions #72 to #74 and #76, `transfer/lifetime.rs` and `transfer/pools.rs`. An object lives while any of these holds:
 
 | Object | Handle | Users | GPU |
 |---|---|---|---|
@@ -476,6 +476,14 @@ GPU, and in the facade drops pipelines only the cache keeps; then it is `LimitEx
 `live_render_pipelines` or `live_bind_groups`. Creating, finding an equal object, binding and
 releasing do not depend on how many are alive. What does: destroying a shader module or pipeline
 layout walks the facade's pipeline cache, as before, and so does a create at the limit.
+
+A group's descriptor set comes from a block, one Vulkan pool for sets of that group's layout alone
+(#76). A layout's first block has room for 4 sets, and each further one doubles what the layout has,
+up to 128 in a block. A set is allocated when a group first needs it. Where the heap above frees a
+group, the set goes back to its block, and the next group of the layout writes it again; nothing
+else decides about reuse, so a set in use is never written. A block that no group uses is kept as a
+spare, at most 32 in a device, and the longest unused goes first. A block with one group left stays,
+so memory follows a peak down only as blocks empty. Blocks are destroyed before their layout.
 
 ## Shader admission
 

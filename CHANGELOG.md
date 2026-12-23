@@ -20,6 +20,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   limit counts live ones, 8192 of each kind; it was 256 ever created. Live bind groups: 16384, was
   4096. A full table is `RhiError::LimitExceeded`, was `OutOfMemory` (DECISIONS #72 to #74, ledger
   L-15).
+- Native bind groups of one layout share descriptor pools of 4 to 128 sets; each group had a pool of
+  its own, about 68 KB of host memory on an NVIDIA driver (DECISIONS #76).
 - `configure_surface` returns `SurfaceError::Lost`, not `Unsupported`, when the surface's window
   was destroyed, on native and wgpu, and drops the configuration (DECISIONS #75, ledger L-33).
 
