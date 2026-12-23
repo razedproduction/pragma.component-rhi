@@ -1,0 +1,1 @@
+objects.slang -entry vs_uniform -entry vs_instance -entry fs_lit -entry fs_bump -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o objects.spv -depfile deps
