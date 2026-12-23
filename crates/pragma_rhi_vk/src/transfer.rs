@@ -1,4 +1,5 @@
-//! Single-owner transfer queue. Each buffer owns one host-visible allocation.
+//! Single-owner transfer queue. Each buffer owns one allocation: in memory of the host when the
+//! host maps it, otherwise in memory of the device where possible (`staging`).
 use super::{Error, TileFeatures};
 pub mod cache;
 pub(crate) mod compute;
@@ -8,9 +9,11 @@ pub(crate) mod limits;
 pub mod present;
 pub mod render;
 pub mod scan;
+pub mod staging;
 pub mod texture;
 pub mod timestamps;
 use ash::vk;
+use staging::{BufferMemory, Home, Place};
 use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
@@ -362,6 +365,7 @@ impl Adapter {
             scans: Default::default(),
             scan_builds: 0,
             dispatch: Default::default(),
+            staging: Default::default(),
         };
         d.dispatch
             .textures
@@ -413,6 +417,8 @@ struct Buffer {
     last: u64,
     dead: bool,
     usage: vk::BufferUsageFlags,
+    home: staging::Home,
+    waiting: staging::Waiting,
 }
 
 /// A four-byte aligned copy or zero fill. IDs come from [Device::allocate].
@@ -458,6 +464,7 @@ pub struct Device {
     epoch: u64,
     present: present::State,
     pending_probe: Option<compute::Handles>,
+    staging: staging::State,
 }
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -510,6 +517,7 @@ impl Drop for Device {
                 slot.destroy(&self.raw);
             }
             self.dispatch.destroy(&self.raw);
+            self.staging.destroy(&self.raw);
             for slot in &self.slots {
                 self.raw.destroy_command_pool(slot.pool, None)
             }
@@ -741,69 +749,138 @@ impl Device {
         if graphics {
             usage |= vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
         }
-        self.allocate_flags(size, non_coherent, usage, false)
+        let place = Place::Mapped {
+            non_coherent,
+            host_read: false,
+        };
+        self.allocate_flags(size, usage, place)
     }
-    #[allow(unsafe_code)]
     fn allocate_flags(
         &mut self,
         size: u64,
-        non_coherent: bool,
         usage: vk::BufferUsageFlags,
-        host_read: bool,
+        place: Place,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
-            let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
-            if size == 0 || size > MAX_SIZE || d.allocation_count() >= limit as usize {
+            if size == 0 || size > MAX_SIZE {
                 return Err(Error::Memory(size));
             }
+            d.check_count(size)?;
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
+            if matches!(place, Place::Unmapped { .. }) {
+                d.wait_room()?;
+            }
             let id = next_id(&NEXT)?;
-            let info = vk::BufferCreateInfo::default().size(size).usage(usage);
-            // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
-            let raw = unsafe { d.raw.create_buffer(&info, None) }?;
-            let mut b = Buffer {
-                raw,
-                memory: vk::DeviceMemory::null(),
-                size,
-                bytes: 0,
-                last: 0,
-                dead: false,
-                usage,
+            let left = BUDGET.saturating_sub(d.allocated);
+            let (mut b, index) = d.make_buffer(size, usage, place, Some(left))?;
+            if b.home.memory == BufferMemory::Device {
+                d.stage_zeros(&mut b, id);
+            }
+            d.allocated = d.allocated.saturating_add(b.bytes);
+            d.buffers.insert(id, b);
+            Ok((id, index))
+        })
+    }
+    /// One more allocation stays within the device's count.
+    fn check_count(&self, size: u64) -> Result<(), Error> {
+        let limit = self
+            .adapter
+            .props
+            .limits
+            .max_memory_allocation_count
+            .min(4096);
+        if self.allocation_count() >= limit as usize {
+            return Err(Error::Memory(size));
+        }
+        Ok(())
+    }
+    /// A buffer with its own memory of at most `left` bytes, zeroed unless it lives in memory
+    /// of the device. The caller checked size and count and keeps the accounts.
+    #[allow(unsafe_code)]
+    fn make_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        place: Place,
+        left: Option<u64>,
+    ) -> Result<(Buffer, u32), Error> {
+        // Fills work on whole words.
+        let whole = size
+            .checked_next_multiple_of(4)
+            .ok_or(Error::Memory(size))?;
+        let info = vk::BufferCreateInfo::default().size(whole).usage(usage);
+        // SAFETY: valid nonempty exclusive buffer on this device. All failures below destroy it.
+        let raw = unsafe { self.raw.create_buffer(&info, None) }?;
+        let mut b = Buffer {
+            raw,
+            memory: vk::DeviceMemory::null(),
+            size,
+            bytes: 0,
+            last: 0,
+            dead: false,
+            usage,
+            home: Home {
+                memory: BufferMemory::Host,
+                cached: false,
+            },
+            waiting: Default::default(),
+        };
+        let init = (|| {
+            // SAFETY: newly created unbound buffer from this device.
+            let req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
+            let table = &self.adapter.memory;
+            let homes = match place {
+                Place::Mapped {
+                    non_coherent,
+                    host_read,
+                } => [
+                    Some((memory_type(table, req, non_coherent, host_read)?, b.home)),
+                    None,
+                ],
+                Place::Unmapped { host_read } => {
+                    staging::homes(table, req, host_read, staging::share())
+                }
             };
-            let init = (|| {
-                // SAFETY: newly created unbound buffer from this device.
-                let req = unsafe { d.raw.get_buffer_memory_requirements(raw) };
-                let n = memory_type(&d.adapter.memory, req, non_coherent, host_read)?;
-                let total = d
-                    .allocated
-                    .checked_add(req.size)
-                    .filter(|v| *v <= BUDGET && req.size <= d.adapter.max_alloc)
-                    .ok_or(Error::Memory(size))?;
+            if left.is_some_and(|left| req.size > left) || req.size > self.adapter.max_alloc {
+                return Err(Error::Memory(size));
+            }
+            let mut index = None;
+            for (n, home) in homes.into_iter().flatten() {
                 let alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(n);
-                // SAFETY: checked compatible memory type, allocation size, count and heap.
-                b.memory = unsafe { d.raw.allocate_memory(&alloc, None) }?;
-                b.bytes = req.size;
-                // SAFETY: offset zero satisfies alignment, dedicated allocation covers requirements.
-                unsafe { d.raw.bind_buffer_memory(raw, b.memory, 0) }?;
                 #[cfg(test)]
-                fault(Fault::Bound)?;
-                b.access(&d.raw, 0, size, Mapping::Initialize, |_| {})?;
-                d.allocated = total;
-                Ok::<_, Error>(alloc.memory_type_index)
-            })();
-            match init {
-                Err(e) => {
-                    b.destroy(&d.raw);
-                    Err(e)
+                if home.memory != BufferMemory::Host && fault(Fault::DeviceMemory).is_err() {
+                    continue;
                 }
-                Ok(index) => {
-                    d.buffers.insert(id, b);
-                    Ok((id, index))
+                // SAFETY: checked compatible memory type, allocation size, count and heap.
+                match unsafe { self.raw.allocate_memory(&alloc, None) } {
+                    Ok(memory) => {
+                        (b.memory, b.home, index) = (memory, home, Some(n));
+                        break;
+                    }
+                    Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
-        })
+            let index = index.ok_or(Error::Memory(size))?;
+            b.bytes = req.size;
+            // SAFETY: offset zero satisfies alignment, dedicated allocation covers requirements.
+            unsafe { self.raw.bind_buffer_memory(raw, b.memory, 0) }?;
+            #[cfg(test)]
+            fault(Fault::Bound)?;
+            if b.home.memory != BufferMemory::Device {
+                b.access(&self.raw, 0, size, Mapping::Initialize, |_| {})?;
+            }
+            Ok::<_, Error>(index)
+        })();
+        match init {
+            Ok(index) => Ok((b, index)),
+            Err(e) => {
+                b.destroy(&self.raw);
+                Err(e)
+            }
+        }
     }
     fn get(&self, id: u64) -> Result<&Buffer, Error> {
         self.buffers
@@ -844,30 +921,17 @@ impl Device {
         }
         Ok(())
     }
-    /// Write after prior uses of this allocation finish.
+    /// Write before the next submission's commands and after everything submitted so far. A
+    /// buffer the host cannot reach now takes the bytes through staging: they are copied by
+    /// the next submission, without waiting. A buffer in memory of the host waits for its
+    /// last use. A write that fails for want of staging memory may have written a prefix, if
+    /// it is longer than a staging block (4 MiB).
     pub fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.run(|d| {
-            let size = data.len() as u64;
-            d.ready(id, offset, size)?;
-            d.get(id)?
-                .access(&d.raw, offset, size, Mapping::Write, |dst| {
-                    dst.copy_from_slice(data)
-                })
-        })
+        self.run(|d| d.write_inner(id, offset, data))
     }
-    /// Read only after the last use completes.
+    /// Read what every write and submission so far leaves in the range; waits for them.
     pub fn read(&mut self, id: u64, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
-        self.run(|d| {
-            d.ready(id, offset, size)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(size as usize)
-                .map_err(|_| Error::Memory(size))?;
-            d.get(id)?
-                .access(&d.raw, offset, size, Mapping::Read, |src| {
-                    out.extend_from_slice(src)
-                })?;
-            Ok(out)
-        })
+        self.run(|d| d.read_inner(id, offset, size))
     }
     /// Query completion or wait for an accepted index.
     #[allow(unsafe_code)]
@@ -941,10 +1005,12 @@ impl Device {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: exclusive slot after its timeline signal, reset discards any failed recording.
+        // The staged copies go first; `staged_sent` below learns of an accepted submission.
         unsafe {
             self.raw
                 .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
             self.raw.begin_command_buffer(cmd, &begin)?;
+            self.record_staged(cmd)?;
         }
         let transfer = vk::PipelineStageFlags::TRANSFER;
         let access = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
@@ -1015,6 +1081,7 @@ impl Device {
         }
         slot.until = index;
         self.submitted = index;
+        self.staged_sent(index);
         for &op in ops {
             let (a, b) = match op {
                 Transfer::Copy(a, _, b, _, _) => (a, b),
@@ -1043,6 +1110,11 @@ enum Fault {
     ScanPipeline,
     ScanDelay,
     ScanPoll,
+    /// The driver has no device memory left.
+    DeviceMemory,
+    Staging,
+    Lane,
+    LaneWait,
 }
 #[cfg(test)]
 thread_local! { static FAILURE:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)}; }
@@ -1295,6 +1367,11 @@ mod tests {
             last: 0,
             dead: false,
             usage: vk::BufferUsageFlags::empty(),
+            home: Home {
+                memory: BufferMemory::Host,
+                cached: false,
+            },
+            waiting: Default::default(),
         };
         // Even a partial access uses whole atoms, including the final short one.
         let range = b.mapped_range();

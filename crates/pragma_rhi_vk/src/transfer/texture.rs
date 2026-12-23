@@ -6,6 +6,7 @@
 //! replaces the committed one only after the queue accepted it, so a rejected or failed
 //! submission changes nothing. A subresource in `UNDEFINED` has never been written: it is
 //! zeroed before its first use, unless a copy overwrites all of it.
+use super::staging::Place;
 use super::{BUDGET, Device, Error, IdMap, NEXT, next_id, select_memory};
 use ash::vk;
 use std::ops::Range;
@@ -1365,7 +1366,8 @@ impl Device {
             }
             if self.dispatch.textures.zero.is_none() {
                 let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-                let (zero, _) = self.allocate_flags(ZERO_BYTES, false, usage, false)?;
+                let (zero, _) =
+                    self.allocate_flags(ZERO_BYTES, usage, Place::Unmapped { host_read: false })?;
                 self.dispatch.textures.zero = Some(zero);
             }
         }

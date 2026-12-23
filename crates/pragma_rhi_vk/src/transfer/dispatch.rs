@@ -7,6 +7,7 @@
 //! per-instance and retire after their last submission. Every object is named by an id that
 //! is never reused, so a foreign or destroyed id is rejected here even without the facade.
 use super::render::{self, PassRecording};
+use super::staging::Place;
 use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
@@ -184,8 +185,12 @@ pub struct BufferUse {
     pub vertex: bool,
     /// Bindable as an index buffer.
     pub index: bool,
-    /// The host reads the buffer: it prefers cached memory when the adapter has one.
+    /// The host reads the buffer: where it can map the buffer's memory it prefers a cached
+    /// type when the adapter has one.
     pub host_read: bool,
+    /// The host maps the buffer: it stays in memory of the host. Every other buffer goes to
+    /// memory of the device, and `write` and `read` stage where they must.
+    pub mapped: bool,
 }
 
 impl BufferUse {
@@ -198,6 +203,7 @@ impl BufferUse {
             vertex: false,
             index: false,
             host_read: false,
+            mapped: false,
         }
     }
 }
@@ -819,8 +825,16 @@ impl Device {
         if usage.index {
             flags |= vk::BufferUsageFlags::INDEX_BUFFER;
         }
-        self.allocate_flags(size, false, flags, usage.host_read)
-            .map(|(id, _)| id)
+        let host_read = usage.host_read;
+        let place = if usage.mapped {
+            Place::Mapped {
+                non_coherent: false,
+                host_read,
+            }
+        } else {
+            Place::Unmapped { host_read }
+        };
+        self.allocate_flags(size, flags, place).map(|(id, _)| id)
     }
 
     /// A descriptor set layout. Equal layouts share one id. Bindings must
@@ -1951,10 +1965,13 @@ impl Device {
             // Timestamps: each query was checked (enabled slot, in range, written once), the
             // pools the stream writes are idle (waited above) and each written slot is reset
             // here, ahead of the first pass, before its queries are written outside a pass.
+            //
+            // Staged writes are copied first; `staged_sent` below learns of an accepted stream.
             unsafe {
                 self.raw
                     .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
                 self.raw.begin_command_buffer(cmd, &begin)?;
+                self.record_staged(cmd)?;
                 self.dispatch.timing.reset(&self.raw, cmd, &written);
                 let recorder = Recorder::new(&self.raw, cmd, stages);
                 let mut at = 0usize;
@@ -2207,6 +2224,7 @@ impl Device {
             slot.until = index;
         }
         self.submitted = index;
+        self.staged_sent(index);
         self.dispatch.timing.submitted(&written, index);
         if let Some(clamp) = clamp {
             if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {

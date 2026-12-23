@@ -42,8 +42,9 @@ V1 enumerates Vulkan 1.2 adapters with timeline support and opens independent
 headless devices. V1 covers buffer operations. The native leaf
 checks IDs independently of the facade. Each queue rotates three command
 pools and waits only for the chosen slot or an accessed buffer on reuse.
-Dedicated host-visible allocations use whole-allocation cache maintenance
-and zero initialization. Queue writes wait for prior accesses to the buffer.
+Each buffer has a dedicated allocation. Mappings use whole-allocation cache
+maintenance. See "Memory of native buffers" for where a buffer lives and how
+queue writes reach it.
 Submission places a global transfer dependency before each command and a
 host dependency at the end. Only a successful submit commits the slot, last
 uses and upload belt. See decisions #36–37 for budgets and tradeoffs.
@@ -576,9 +577,44 @@ Where this differs from the reference provider (wgpu-hal 30.0.1) on the same dev
   65535 or sides by 16384.
 - wgpu reports at least 1000 bindings in a group; native never more than `maxPerSetDescriptors`.
 
-No field of `Limits` covers the leaf's budget of 512 MiB of memory for each device, its object
+No field of `Limits` covers the leaf's budget of 512 MiB of memory for each device (staging
+blocks, at most 36 MiB of host memory, come on top), its object
 counts, workgroup memory, or fragment outputs together with storage buffers. The first two are
 `OutOfMemory` when reached, the last two `LimitExceeded` when a pipeline is created.
+
+## Memory of native buffers
+
+**Decisions #67, #68.** `transfer/staging.rs` chooses the memory and holds the staged copies.
+
+| Buffer | Memory | Host write | Host read |
+|---|---|---|---|
+| `MAP_READ` | host, cached if possible | mapping, waits for the last use | mapping, waits for the last use |
+| `MAP_WRITE`, belt chunks | host | mapping, waits for the last use | mapping, waits for the last use |
+| any other, largest device heap visible to the host | device, shared | mapping if idle, else staged | mapping if cached, else by a copy |
+| any other, discrete GPU | device | staged | by a copy |
+| any other, no device memory left | host | mapping, waits for the last use | mapping, waits for the last use |
+| private clamp and zero buffers | as "any other" | never written by the host | never |
+
+The host-visible window (BAR) of a discrete GPU is never used.
+
+- **Order.** A staged write is a copy that the next submission records before everything else,
+  after the writes that came before it. So it comes after all earlier submissions, and before
+  belt uploads, which are commands of that submission. A mapping is written only if no earlier
+  submission uses the buffer and no staged copy waits for it, which gives the same order.
+- **Zeros.** A buffer in memory the host cannot map is filled with zeros by the same means,
+  before its first copy.
+- **Rejected submissions** keep the waiting copies. Copies into a destroyed buffer are skipped.
+- **Bounds.** Eight upload blocks and one readback block of 4 MiB, 65,536 waiting copies. A block
+  serves one submission and is reused when that has retired. When all are in use, a write waits
+  for the oldest; when all of them wait for a submission that has not come, it sends them itself.
+- **The lane.** Such a send, and a read by copy, use a command buffer of the leaf's own on the
+  same queue with its own timeline semaphore, waited for at once. `last_submission` does not see it.
+- **Synchronization.** One global dependency before the copies (all commands to transfer), one
+  after them (transfer to all commands and the host), and one between copies that may overlap.
+  One queue, so there are no ownership transfers.
+
+lavapipe has one memory type, which is shared. Building with `RUSTFLAGS="--cfg pragma_staging"`
+makes the leaf treat every device as one without shared memory, so tests reach the staged path.
 
 ## V5b native textures and layout tracking
 

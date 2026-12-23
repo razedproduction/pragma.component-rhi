@@ -4,6 +4,21 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed (native buffer memory, breaking toward 2.0)
+
+- On the native provider, buffers without `MAP_READ` or `MAP_WRITE` live in device-local memory;
+  writes, zero initialisation and readback go through bounded staging copies, or directly where
+  the host can map all of the device's memory. `write_buffer` no longer waits for submissions
+  that use the buffer. Contents and order do not change (DECISIONS #67, #68, ledger L-32).
+- Native draws bind only the descriptor sets that changed, and check bindings again only after
+  something was bound. Ids are looked up without SipHash.
+
+### Added (native buffer memory)
+
+- Leaf: `BufferUse::mapped`, `BufferMemory`, `Device::buffer_memory`.
+- `tools/object_cost.py` and `tests/object_cost.rs` compare native with wgpu on scenes of 1000
+  and 10000 objects, and two checkouts with each other.
+
 ### Changed (native limits, breaking toward 2.0)
 
 - `Adapter::limits` on the native provider reports what the device and the Vulkan leaf accept,

@@ -5,11 +5,16 @@
 //! submissions of one to three command buffers of copies and clears, some naming a destroyed
 //! buffer. The model applies the WebGPU rules (DECISIONS #15): usages, 4-byte alignment, ranges,
 //! no copy within one buffer, a stale handle; a submission with one broken command is rejected
-//! as a whole and changes nothing. Every readable buffer must then read back exactly what the
+//! as a whole and changes nothing. Belt uploads land at the start of the next submission, after
+//! the queue writes made until then; an asynchronous readback holds the bytes of its moment. Every readable buffer must then read back exactly what the
 //! model holds. A recreated buffer reads as zeros even while the memory of its predecessor waits
-//! for deferred destruction. Used by `tests/oracle.rs` and the `transfers` fuzz target.
+//! for deferred destruction. The harness takes any device, so hardware tests run the same
+//! operations on the native provider. Used by `tests/oracle.rs` and the `transfers` fuzz target.
 
-use pragma_rhi::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, RhiError};
+use pragma_rhi::{
+    Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, PendingReadback, RhiError,
+    UploadConfig,
+};
 
 use super::bytes::Bytes;
 
@@ -56,6 +61,15 @@ pub enum Op {
         len: u64,
         seed: u8,
     },
+    /// A belt upload, for the next submission.
+    Upload {
+        buffer: usize,
+        offset: u64,
+        len: u64,
+        seed: u8,
+    },
+    /// Requests a readback of a whole buffer, compared at the next [`Op::ReadAll`].
+    ReadAsync(usize),
     /// One submission: its command buffers, each a list of commands.
     Submit(Vec<Vec<Command>>),
     /// Destroys a buffer and creates it again (zeroed); the old handle goes stale.
@@ -83,6 +97,9 @@ struct Harness {
     handles: Vec<Buffer>,
     stale: Vec<Buffer>,
     contents: Vec<Vec<u8>>,
+    /// Uploads no submission has taken yet: buffer, offset, bytes.
+    uploads: Vec<(usize, usize, Vec<u8>)>,
+    readbacks: Vec<(PendingReadback, Vec<u8>)>,
 }
 
 /// Why the model rejects a command.
@@ -93,6 +110,21 @@ enum Reject {
 }
 
 impl Harness {
+    /// The pending uploads reach `contents`.
+    fn land(&self, contents: &mut [Vec<u8>]) {
+        for (buffer, offset, bytes) in &self.uploads {
+            contents[*buffer][*offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    /// A call that flushed the belt came back.
+    fn flushed(&mut self) {
+        let mut contents = std::mem::take(&mut self.contents);
+        self.land(&mut contents);
+        self.contents = contents;
+        self.uploads.clear();
+    }
+
     /// The buffer a reference names: `Ok(index)` for a live one.
     fn resolve(&self, r: Ref) -> (Buffer, Option<usize>) {
         if r.0 < BUFFERS.len() || self.stale.is_empty() {
@@ -225,8 +257,48 @@ impl Harness {
                     }
                 }
             }
+            Op::Upload {
+                buffer,
+                offset,
+                len,
+                seed,
+            } => {
+                let bytes = data(len, seed);
+                let (size, usage) = BUFFERS[buffer];
+                let result = self
+                    .device
+                    .upload_buffer(self.handles[buffer], offset, &bytes);
+                let ok = usage.contains(BufferUsages::COPY_DST)
+                    && aligned(offset)
+                    && aligned(len)
+                    && within(offset, len, size);
+                if ok {
+                    assert_eq!(result, Ok(()));
+                    self.uploads.push((buffer, offset as usize, bytes));
+                } else {
+                    assert!(
+                        matches!(result, Err(RhiError::InvalidCommand { .. })),
+                        "the upload breaks a rule, got {result:?}"
+                    );
+                }
+            }
+            Op::ReadAsync(n) => {
+                let index = n % BUFFERS.len();
+                let (size, usage) = BUFFERS[index];
+                if usage.contains(BufferUsages::COPY_SRC) {
+                    let len = size - size % 4;
+                    let pending = self
+                        .device
+                        .read_buffer_async(self.handles[index], 0, len)
+                        .expect("a readable buffer");
+                    self.flushed();
+                    let expected = self.contents[index][..len as usize].to_vec();
+                    self.readbacks.push((pending, expected));
+                }
+            }
             Op::Submit(buffers) => {
                 let mut contents = self.contents.clone();
+                self.land(&mut contents);
                 let mut verdict = Ok(());
                 'outer: for commands in &buffers {
                     for command in commands {
@@ -244,6 +316,7 @@ impl Harness {
                         let index = result.expect("a valid submission");
                         assert!(before.is_none_or(|b| b < index));
                         self.contents = contents;
+                        self.uploads.clear();
                     }
                     Err(Reject::Stale) => {
                         assert!(
@@ -264,6 +337,9 @@ impl Harness {
             Op::Recreate(n) => {
                 let index = n % BUFFERS.len();
                 let old = self.handles[index];
+                // An upload into a destroyed buffer would reject every later submission.
+                self.device.flush_uploads().expect("the uploads");
+                self.flushed();
                 self.device.destroy_buffer(old).expect("destroy");
                 self.stale.push(old);
                 self.handles[index] = create(&mut self.device, index);
@@ -274,6 +350,12 @@ impl Harness {
     }
 
     fn read_all(&mut self) {
+        for (pending, expected) in std::mem::take(&mut self.readbacks) {
+            let got = self.device.wait_readback(pending).expect("a readback");
+            assert_eq!(got, expected, "an asynchronous readback");
+        }
+        self.device.flush_uploads().expect("the uploads");
+        self.flushed();
         for (index, (size, usage)) in BUFFERS.iter().enumerate() {
             let readable = usage.intersects(BufferUsages::MAP_READ | BufferUsages::COPY_SRC);
             let len = size - size % 4;
@@ -302,9 +384,21 @@ fn create(device: &mut Device, index: usize) -> Buffer {
         .expect("a buffer")
 }
 
-/// Runs the operations against the model and reads every buffer back at the end.
+/// The belt of a device for [`check_on`]: it holds all uploads of [`MAX_OPS`] operations, so it
+/// never flushes by itself, and fits the null device's memory.
+pub const BELT: UploadConfig = UploadConfig {
+    chunk_size: 4096,
+    capacity: 64 << 10,
+};
+
+/// Runs the operations on a null device against the model.
 pub fn check(ops: impl IntoIterator<Item = Op>) {
-    let mut device = super::null_device(1 << 20, 2);
+    check_on(super::null_device_with(1 << 20, 2, BELT), ops);
+}
+
+/// Runs the operations against the model and reads every buffer back at the end. The device
+/// was created with [`BELT`].
+pub fn check_on(mut device: Device, ops: impl IntoIterator<Item = Op>) {
     let handles = (0..BUFFERS.len()).map(|i| create(&mut device, i)).collect();
     let mut h = Harness {
         device,
@@ -314,6 +408,8 @@ pub fn check(ops: impl IntoIterator<Item = Op>) {
             .iter()
             .map(|(size, _)| vec![0; *size as usize])
             .collect(),
+        uploads: Vec::new(),
+        readbacks: Vec::new(),
     };
     for op in ops {
         h.apply(op);
@@ -364,7 +460,7 @@ pub fn decode(data: &[u8]) -> Vec<Op> {
     let mut bytes = Bytes::new(data);
     let mut ops = Vec::new();
     while !bytes.is_empty() && ops.len() < MAX_OPS {
-        let op = match bytes.below(10) {
+        let op = match bytes.below(12) {
             0..=2 => Op::Write {
                 buffer: reference(&mut bytes),
                 offset: amount(&mut bytes),
@@ -386,6 +482,13 @@ pub fn decode(data: &[u8]) -> Vec<Op> {
                 Op::Submit(buffers)
             }
             8 => Op::Recreate(bytes.index()),
+            9 => Op::Upload {
+                buffer: usize::from(bytes.below(BUFFERS.len() as u8)),
+                offset: amount(&mut bytes),
+                len: u64::from(bytes.below(17)) * 4,
+                seed: bytes.byte(),
+            },
+            10 => Op::ReadAsync(bytes.index()),
             _ => Op::ReadAll,
         };
         ops.push(op);

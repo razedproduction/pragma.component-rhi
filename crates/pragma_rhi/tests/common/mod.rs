@@ -21,10 +21,17 @@ pub mod descriptors;
 pub mod handles;
 pub mod transfers;
 
-use pragma_rhi::{Device, DeviceDescriptor, Instance, InstanceDescriptor, NullConfig};
+use pragma_rhi::{
+    Device, DeviceDescriptor, Instance, InstanceDescriptor, NullConfig, UploadConfig,
+};
 
 /// A null device with the given memory budget and submission latency.
 pub fn null_device(memory_budget: u64, latency: u32) -> Device {
+    null_device_with(memory_budget, latency, UploadConfig::default())
+}
+
+/// [`null_device`] with an upload belt of its own.
+pub fn null_device_with(memory_budget: u64, latency: u32, upload: UploadConfig) -> Device {
     let desc = InstanceDescriptor {
         null: NullConfig {
             memory_budget,
@@ -36,6 +43,9 @@ pub fn null_device(memory_budget: u64, latency: u32) -> Device {
     Instance::new(&desc)
         .adapters()
         .remove(0)
-        .request_device(&DeviceDescriptor::default())
+        .request_device(&DeviceDescriptor {
+            upload,
+            ..DeviceDescriptor::default()
+        })
         .expect("a null device")
 }

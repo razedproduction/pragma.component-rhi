@@ -384,3 +384,22 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `Device::limits` instead of constants. Handle `LimitExceeded` from `request_device`.
 - **Verify.** `tests/limits.rs` on the target device (`--features native -- --ignored`).
 - **Status.** open.
+
+### L-32 Native buffers move to memory of the device
+
+- **Change.** On native, a buffer without `MAP_READ` or `MAP_WRITE` lives in device-local memory
+  where the device has it (DECISIONS #67, #68). Contents and order are those of before. What a
+  program can notice: `write_buffer` to a buffer in use no longer waits for the GPU; a
+  `read_buffer` from memory the host cannot map waits for all earlier submissions, not only for
+  the last that used the buffer; the leaf holds up to 36 MiB of host memory for staging, next to
+  the 512 MiB budget; `write_buffer` can be `OutOfMemory` when no staging block can be made, and
+  if it is longer than 4 MiB it may then have written a prefix. In the leaf: `BufferUse::mapped`
+  is new, and a buffer allocated without it is written and read by staged copies; `Device::write`
+  and `Device::read` keep their signatures; `BufferMemory` and `Device::buffer_memory` are new.
+- **Affects.** Consumers that request `Provider::Native`; direct users of the leaf that relied on
+  `allocate_buffer` returning memory of the host. No signature changes.
+- **Rework.** None for contents. Read back large results with `read_buffer_async`; keep
+  `write_buffer` for small data and stream through `upload_buffer`.
+- **Verify.** `cargo test -p pragma_rhi_vk --lib staging -- --ignored --nocapture` on the target
+  device prints where each kind of buffer lives.
+- **Status.** open.

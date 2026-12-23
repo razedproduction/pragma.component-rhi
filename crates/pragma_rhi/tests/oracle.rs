@@ -35,3 +35,34 @@ proptest! {
         common::transfers::check(common::transfers::decode(&data));
     }
 }
+
+/// The transfer oracle on a native device: the same decoder, fixed seeds. CI runs it twice,
+/// the second time with every unmapped buffer staged (`--cfg pragma_staging`).
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_transfers_match_the_model() {
+    use pragma_rhi::{Backends, DeviceDescriptor, Instance, InstanceDescriptor, Provider};
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::try_new(&desc, Provider::Native).and_then(|i| i.try_adapters());
+    let adapter = adapters.expect("a loader").remove(0);
+    let mut state = 0x5eed_u64;
+    for _ in 0..48 {
+        let data: Vec<u8> = (0..2048)
+            .map(|_| {
+                state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        let device = adapter
+            .request_device(&DeviceDescriptor {
+                upload: common::transfers::BELT,
+                ..Default::default()
+            })
+            .expect("a device");
+        common::transfers::check_on(device, common::transfers::decode(&data));
+    }
+}
