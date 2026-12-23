@@ -250,7 +250,6 @@ impl Adapter {
             super::TileFeatures::default(),
             Default::default(),
             scene == Scene::Quad,
-            false,
         )?;
         let (id, _) = device.allocate_profile(65536, false, true, true)?;
         if !vertices.is_empty() {
@@ -285,7 +284,7 @@ impl Adapter {
             device.write(id, TEXELS, &pixels)?;
         }
         let mut resources = Resources {
-            raw: device.raw.clone(),
+            raw: device.raw.raw.clone(),
             h: Handles::default(),
         };
         let h = &mut resources.h;
@@ -935,7 +934,7 @@ impl Prepared {
         let submit = unsafe {
             d.reset_fences(&[h.fence])?;
             let start = Instant::now();
-            d.queue_submit(dev.queue, &submits, h.fence)?;
+            d.queue_submit(dev.raw.queue().raw, &submits, h.fence)?;
             start.elapsed()
         };
         dev.lost = false;

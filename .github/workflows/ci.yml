@@ -67,7 +67,7 @@ jobs:
       # required, so a runner without it fails instead of passing silently.
       - name: lavapipe
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers xvfb xauth libx11-6 libx11-xcb1 libxcb1
       - name: Verify the packaged Slang distribution and compiler import closure
         run: python tools/package_slang.py
       - name: Validate Slang output with SPIRV-Tools v2026.5
@@ -108,7 +108,10 @@ jobs:
           VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
           test -f "$VK_DRIVER_FILES"
           export VK_DRIVER_FILES
-          cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/native.log
+          # A virtual X server for the swapchain tests. -noreset: it would restart after the
+          # last window of a test, while the next one connects.
+          window() { xvfb-run -a -s '-screen 0 1280x800x24 -noreset' "$@"; }
+          window cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/native.log
           cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee target/headless.log
           cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture 2>&1 | tee target/slang.log
           cargo test -p pragma_rhi --no-default-features --features native --test scan -- --ignored --nocapture 2>&1 | tee target/scan.log
@@ -133,6 +136,10 @@ jobs:
           cargo test -p pragma_rhi --all-features --test limits -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/limits.log
           cargo test -p pragma_rhi --all-features --test object_cost -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/object-cost.log
           grep -F 'picture objects=200 variant=change' target/object-cost.log
+          # Surfaces, Xlib and Xcb, native alone: wgpu breaks rules of the layer when a surface
+          # changes its device (DECISIONS #69). The next step compares the two.
+          PRAGMA_PROVIDER=native window cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1 --skip measure 2>&1 | tee target/window.log
+          grep -F 'Native on Xcb' target/window.log
           # Again as on a discrete GPU: every unmapped buffer is staged (DECISIONS #68), which
           # lavapipe's single memory type would not do by itself.
           for suite in headless oracle compute textures render limits; do
@@ -143,12 +150,13 @@ jobs:
           done
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/object-cost.log target/parity.log target/oracle.log target/staged-*.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/object-cost.log target/window.log target/parity.log target/oracle.log target/staged-*.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: |
           cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
           cargo test -p pragma_rhi --all-features --test admission -- --ignored --exact --nocapture wgpu_keeps_what_memory_holds
+          xvfb-run -a -s '-screen 0 1280x800x24 -noreset' cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1 --skip measure
       - if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
@@ -164,6 +172,7 @@ jobs:
             target/admission.log
             target/limits.log
             target/object-cost.log
+            target/window.log
             target/oracle.log
             target/staged-*.log
             target/parity.log

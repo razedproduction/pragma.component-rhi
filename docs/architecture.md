@@ -720,40 +720,44 @@ separately from queue retirement before reusing present semaphores or
 destroying old swapchains. Handle timeout, resize, outdated and lost surfaces
 without treating every surface error as device loss.
 
-### V4 native presentation profile
+### Surfaces of the native provider
 
-Decision #49. `pragma_rhi_vk::Surface` retains the engine's window (`Arc` of
-anything with raw-window-handle 0.6 handles), so the handle outlives the
-Vulkan surface. `Loader::try_presentation_adapters` enables
-`VK_KHR_surface` and the Win32, Xlib, Xcb and Wayland extensions that the
-loader offers. `Adapter::surface_support` requires one family for graphics
-and present (`SurfaceFault::QueueFamily` otherwise) and lists formats, modes,
-image counts, the window extent and transfer usages. `open_presenting`
-enables `VK_KHR_swapchain` on that device only. The profile is closed: it
-clears the acquired image to a color, copies the first texel into a probe
-buffer when the surface allows `TRANSFER_SRC`, and presents. The facade's
-`Surface` stays wgpu and Null until V5 supplies native textures.
+Decisions #69 and #70. The facade's `Surface` works on `Provider::Native` as on wgpu. An
+`Instance` has one Vulkan instance for its adapters and surfaces, with the surface extensions the
+loader offers (Win32, Xlib, Xcb, Wayland), and a device has `VK_KHR_swapchain` where it exists.
+Headless use needs none of them. The one queue family of a device serves graphics, compute and
+present; a surface it cannot present to reports no capabilities.
 
-A device holds one swapchain. `Frame` names the device epoch and a serial, so
-a frame of an earlier acquire, swapchain or device is `StaleFrame`.
-`acquire_frame` takes a timeout; `Timeout`, `Outdated` (resize, or after a
-frame was consumed by a present that reported it), `Lost` (window destroyed)
-and `ZeroExtent` (minimized) are typed and leave the device usable. Without
-present fences, completion is tracked on the host:
+An acquired image is a texture of the device's table with a default view. Barriers, staged writes
+and validation treat it like any other, with four additions: its content is undefined after an
+acquire and therefore zero until something writes it; a stream that touches it leaves it in
+`PRESENT_SRC_KHR`; `destroy_texture` refuses it; present and discard make its handles stale.
 
 | Object | Reused or destroyed when |
 |---|---|
-| Render-finished semaphore of image *i* | image *i* is acquired again |
-| Acquire semaphore | the submission that waited it completed on the timeline |
-| Old swapchain | no frame acquired, all its submissions complete, queue drained; otherwise parked until teardown |
-| Discarded frame | its acquire semaphore is consumed by an empty submission; the image stays with the application and the next acquire returns it |
+| Acquire semaphore, ring of images + 1 | the submission that waited for it completed on the timeline |
+| Two render-finished semaphores of an image, in turn | the next submission of the frame, or the present, waited for the other |
+| Fill of a frame no submission used | its last use completed on the swapchain's own timeline |
+| Image of a discarded frame | the next acquire returns it |
+| Old swapchain | the queue is idle; a drain that proves nothing parks it, two at most for a surface |
 
-`VK_EXT_swapchain_maintenance1` would add per-present fences and a release
-operation; it is not required and not used. A surface has one owning device
-epoch. A new device, including one that replaces a lost device, configures
-the surface after the old epoch calls `release_surface` or is dropped
-(`SurfaceFault::InUse` before that); the old frames and buffers are foreign
-or stale there.
+What a program can see that differs from wgpu:
+
+| Case | Native | wgpu |
+|---|---|---|
+| Configured size is not the window's | configuring succeeds; `acquire_frame` is `Outdated` until they agree | a swapchain of the size asked for, which Vulkan does not allow |
+| Window without area (minimized on Win32) | `Outdated`, then after a configuration `Occluded` from `acquire_frame`; frames come back with the window by themselves | as the driver answers |
+| Content of an acquired image | zero | zero the first time, then what the image last held |
+| Discarded frame | the next acquire returns its image | the image is lost to the swapchain until the next configuration |
+| `Lost` | ends the configuration, as on Null: configure again, or replace the surface | the configuration stays |
+| Dropping a surface, or configuring it on another device, with a frame acquired | allowed | wgpu 30 panics on the drop |
+| Reconfiguring | waits for the queue | waits for the device |
+| Formats | those of `TextureFormat` in the sRGB colour space, sRGB ones first | the same set and more |
+
+A window that is resized is found by the driver, at once on Win32 and within a few frames on X11.
+Wayland surfaces have no size of their own and take the swapchain's.
+`VK_EXT_swapchain_maintenance1` would add per-present fences and a release operation; it is not
+required and not used.
 
 ### V4 driver pipeline cache
 

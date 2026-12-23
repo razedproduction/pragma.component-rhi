@@ -15,6 +15,8 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 #[cfg(feature = "wgpu")]
 use crate::backend::gpu_surface_capabilities;
 use crate::backend::{DeviceBackend, NullId, Obj};
+#[cfg(feature = "native")]
+use crate::backend::{native, native_error};
 use crate::device::TextureEntry;
 use crate::frame::{Garbage, MAX_FRAMES_IN_FLIGHT};
 use crate::instance::AdapterInner;
@@ -22,6 +24,10 @@ use crate::{
     Adapter, Device, Extent3d, Instance, ResourceKind, RhiError, Texture, TextureDimension,
     TextureFormat, TextureInfo, TextureUsages, TextureView, TextureViewDescriptor,
 };
+
+/// How long the native provider waits for an image: as long as wgpu does.
+#[cfg(feature = "native")]
+const NATIVE_TIMEOUT_NS: u64 = 1_000_000_000;
 
 /// How presented frames reach the display.
 ///
@@ -204,20 +210,25 @@ impl Default for SurfaceConfiguration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum SurfaceError {
-    /// The window changed (usually resized): configure the surface again, then retry.
+    /// The window changed (usually resized): configure the surface again with its size, then
+    /// retry. The native provider also reports this while the configured size is not the
+    /// window's.
     #[error("the surface is outdated (the window changed); configure it again")]
     Outdated,
-    /// The surface was lost: create a new one from the window and configure it.
+    /// The surface was lost: create a new one from the window and configure it. On the native
+    /// provider, as on the null backend, this also ends the configuration.
     #[error("the surface was lost; create it again")]
     Lost,
     /// Acquiring the next frame timed out: skip this frame.
     #[error("acquiring the next frame timed out")]
     Timeout,
-    /// The window is occluded or minimized: skip frames until it is visible again.
+    /// The window is occluded or minimized: skip frames until it is visible again. The native
+    /// provider reports a window without area this way.
     #[error("the window is occluded")]
     Occluded,
     /// The adapter or device cannot present to this surface (a null surface on a GPU device,
-    /// a window surface on the null device, an instance without the needed backend).
+    /// a window surface on the null device, an instance without the needed backend or without
+    /// support for the window's system).
     #[error("this adapter or device cannot present to the surface")]
     Unsupported,
     /// The surface has not been configured, or not since it was lost.
@@ -281,6 +292,8 @@ pub(crate) struct NullSurface {
 }
 
 pub(crate) enum SurfaceBackend {
+    #[cfg(feature = "native")]
+    Native(Box<pragma_rhi_vk::Surface>),
     #[cfg(feature = "wgpu")]
     Wgpu(wgpu::Surface<'static>),
     Null(NullSurface),
@@ -288,6 +301,9 @@ pub(crate) enum SurfaceBackend {
 
 /// The backend part of an acquired frame.
 pub(crate) enum Acquired {
+    /// The surface keeps it.
+    #[cfg(feature = "native")]
+    Native,
     #[cfg(feature = "wgpu")]
     Wgpu(wgpu::SurfaceTexture),
     Null(NullId),
@@ -358,6 +374,8 @@ pub struct Surface {
 impl fmt::Debug for Surface {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let backend = match &self.inner {
+            #[cfg(feature = "native")]
+            SurfaceBackend::Native(_) => "native",
             #[cfg(feature = "wgpu")]
             SurfaceBackend::Wgpu(_) => "wgpu",
             SurfaceBackend::Null(_) => "null",
@@ -408,8 +426,8 @@ impl Surface {
     fn null_mut(&mut self) -> Result<&mut NullSurface, RhiError> {
         match &mut self.inner {
             SurfaceBackend::Null(surface) => Ok(surface),
-            #[cfg(feature = "wgpu")]
-            SurfaceBackend::Wgpu(_) => Err(SurfaceError::Unsupported.into()),
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => Err(SurfaceError::Unsupported.into()),
         }
     }
 
@@ -443,8 +461,8 @@ impl Surface {
     pub fn null_presented(&self) -> Option<&[u8]> {
         match &self.inner {
             SurfaceBackend::Null(surface) => surface.presented.as_deref(),
-            #[cfg(feature = "wgpu")]
-            SurfaceBackend::Wgpu(_) => None,
+            #[cfg(any(feature = "wgpu", feature = "native"))]
+            _ => None,
         }
     }
 }
@@ -561,6 +579,19 @@ impl Instance {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
+        #[cfg(feature = "native")]
+        if let Some(instance) = self.native_instance() {
+            use pragma_rhi_vk::Error;
+            let surface =
+                instance
+                    .and_then(|i| i.create_surface(window))
+                    .map_err(|err| match err {
+                        // No driver: there is no adapter a surface could be for.
+                        Error::Unavailable => SurfaceError::Unsupported.into(),
+                        err => crate::backend::native_error(err),
+                    })?;
+            return Ok(Surface::new(SurfaceBackend::Native(Box::new(surface))));
+        }
         #[cfg(feature = "wgpu")]
         {
             let instance = self.wgpu.as_ref().ok_or(SurfaceError::Unsupported)?;
@@ -611,6 +642,11 @@ impl Adapter {
     #[must_use]
     pub fn surface_capabilities(&self, surface: &Surface) -> SurfaceCapabilities {
         match (&self.inner, &surface.inner) {
+            #[cfg(feature = "native")]
+            (AdapterInner::Native(adapter), SurfaceBackend::Native(surface)) => adapter
+                .surface_support(surface)
+                .map(|s| native::surface_capabilities(&s))
+                .unwrap_or_default(),
             #[cfg(feature = "wgpu")]
             (AdapterInner::Wgpu(adapter), SurfaceBackend::Wgpu(surface)) => {
                 gpu_surface_capabilities(surface, adapter)
@@ -626,7 +662,21 @@ impl Device {
     /// What `surface` supports on this device; see [`Adapter::surface_capabilities`].
     #[must_use]
     pub fn surface_capabilities(&self, surface: &Surface) -> SurfaceCapabilities {
-        match (&self.backend, &surface.inner) {
+        self.offered(surface).unwrap_or_default()
+    }
+
+    /// The capabilities, or why there are none; no error where the backends do not match.
+    fn offered(&self, surface: &Surface) -> Result<SurfaceCapabilities, RhiError> {
+        Ok(match (&self.backend, &surface.inner) {
+            #[cfg(feature = "native")]
+            (DeviceBackend::Native(device), SurfaceBackend::Native(surface)) => {
+                match device.surface_support(surface) {
+                    Ok(support) => native::surface_capabilities(&support),
+                    // A surface of another instance.
+                    Err(pragma_rhi_vk::Error::ForeignOwner) => SurfaceCapabilities::default(),
+                    Err(err) => return Err(native_error(err)),
+                }
+            }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(surface)) => {
                 device.surface_capabilities(surface)
@@ -634,7 +684,7 @@ impl Device {
             (DeviceBackend::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
             #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
-        }
+        })
     }
 
     /// Configures (or reconfigures, after a resize) `surface` for this device. A frame acquired
@@ -658,12 +708,22 @@ impl Device {
             }
             surface.frame = None;
         }
-        let caps = self.surface_capabilities(surface);
+        let caps = self.offered(surface)?;
         if !caps.is_supported() {
             return Err(SurfaceError::Unsupported.into());
         }
         let config = validate(config, &caps, self.limits.max_texture_dimension_2d)?;
-        match (&self.backend, &mut surface.inner) {
+        match (&mut self.backend, &mut surface.inner) {
+            #[cfg(feature = "native")]
+            (DeviceBackend::Native(device), SurfaceBackend::Native(inner)) => {
+                let configured = device.configure_surface(inner, &native::surface_config(&config));
+                if let Err(err) = configured {
+                    if !inner.is_configured() {
+                        surface.configured = None;
+                    }
+                    return Err(native_error(err));
+                }
+            }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
                 device.configure_surface(inner, &config)?;
@@ -718,6 +778,24 @@ impl Device {
         self.textures.reserve()?;
         self.views.reserve()?;
         let (obj, acquired, suboptimal) = match (&mut self.backend, &mut surface.inner) {
+            #[cfg(feature = "native")]
+            (DeviceBackend::Native(device), SurfaceBackend::Native(inner)) => {
+                let frame = match device.acquire_frame(inner, NATIVE_TIMEOUT_NS) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let err = native_error(err);
+                        if err == RhiError::Surface(SurfaceError::Lost) {
+                            surface.configured = None;
+                        }
+                        return Err(err);
+                    }
+                };
+                (
+                    Obj::Native(frame.texture),
+                    Acquired::Native,
+                    frame.suboptimal,
+                )
+            }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
                 let (texture, suboptimal) = device.acquire(inner)?;
@@ -757,6 +835,13 @@ impl Device {
         ) {
             Ok(view) => view,
             Err(err) => {
+                #[cfg(feature = "native")]
+                if let (DeviceBackend::Native(device), SurfaceBackend::Native(inner)) =
+                    (&mut self.backend, &mut surface.inner)
+                {
+                    // Kept for the next acquire. This only fails on a lost device.
+                    let _ = device.discard_frame(inner);
+                }
                 if let Ok(entry) = self.textures.remove(texture) {
                     self.release_swapchain_texture(entry.obj, bytes, acquired);
                 }
@@ -836,7 +921,10 @@ impl Device {
         };
         let entry = self.textures.remove(frame.texture)?;
         if present {
-            #[cfg_attr(not(feature = "wgpu"), allow(irrefutable_let_patterns))]
+            #[cfg_attr(
+                not(any(feature = "wgpu", feature = "native")),
+                allow(irrefutable_let_patterns)
+            )]
             if let (Acquired::Null(id), DeviceBackend::Null(device), SurfaceBackend::Null(inner)) =
                 (&frame.acquired, &self.backend, &mut surface.inner)
             {
@@ -845,6 +933,20 @@ impl Device {
             surface.presents = surface.presents.saturating_add(1);
         }
         match frame.acquired {
+            #[cfg(feature = "native")]
+            Acquired::Native => {
+                if let (DeviceBackend::Native(device), SurfaceBackend::Native(inner)) =
+                    (&mut self.backend, &mut surface.inner)
+                {
+                    // A window that changed or went away is reported by the next acquire.
+                    if present {
+                        device.present_frame(inner).map(|_| ())
+                    } else {
+                        device.discard_frame(inner)
+                    }
+                    .map_err(native_error)?;
+                }
+            }
             #[cfg(feature = "wgpu")]
             Acquired::Wgpu(texture) => {
                 if present && let DeviceBackend::Wgpu(device) = &self.backend {

@@ -307,7 +307,9 @@ impl Probe<'_> {
             );
             set
         };
-        let queue = self.d.queue;
+        let core = std::sync::Arc::clone(&self.d.raw);
+        let locked = core.queue();
+        let queue = locked.raw;
         use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
         let region = vk::BufferImageCopy::default()
             .buffer_row_length(width.saturating_mul(2))

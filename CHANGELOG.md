@@ -4,6 +4,23 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added (native surfaces)
+
+- Surfaces work on the native provider: `Instance::create_surface`, `surface_capabilities`,
+  `configure_surface`, `acquire_frame`, `present` and `discard_frame`, with the frame loop of the
+  crate docs unchanged, on Win32, Xlib, Xcb and Wayland. Where the result differs from wgpu is
+  listed in `docs/architecture.md`, "Surfaces of the native provider" (DECISIONS #69, #70).
+- `cargo run --example rhi_window`: a window with a moving square on either provider.
+- Leaf: `Loader::instance`, `Instance`, `SurfaceConfig`, `SurfaceSupport`, `AlphaKind`.
+
+### Changed (native surfaces, breaking toward 2.0)
+
+- `create_surface` on a native instance returned `SurfaceError::Unsupported` and now succeeds.
+- Leaf: the closed clear profile is gone, with `try_presentation_adapters`, `open_presenting`,
+  `present_clear`, `frame_probe`, `surface_extent`, `release_surface`, `Adapter::create_surface`,
+  `PresentConfig`, `Presented`, `SurfaceInfo` and `SurfaceFormat`. A `Surface` is made by
+  `Instance` and borrowed exclusively by the calls that use it (ledger L-33).
+
 ### Changed (native buffer memory, breaking toward 2.0)
 
 - On the native provider, buffers without `MAP_READ` or `MAP_WRITE` live in device-local memory;

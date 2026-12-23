@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -101,6 +101,43 @@ impl Drop for Runtime {
     }
 }
 
+/// What outlives a [`Device`] while a surface still holds a swapchain of it: the Vulkan device
+/// and its only queue.
+struct Core {
+    raw: ash::Device,
+    swapchain: Option<ash::khr::swapchain::Device>,
+    queue: Mutex<present::Queue>,
+    /// Swapchains retired so far: tells the device when to look for entries to release.
+    retired: AtomicU64,
+    _runtime: Arc<Runtime>,
+}
+impl std::ops::Deref for Core {
+    type Target = ash::Device;
+    fn deref(&self) -> &ash::Device {
+        &self.raw
+    }
+}
+impl Core {
+    /// Exclusive access to the queue, for submissions, presentation and waits for it. Never
+    /// held while waiting for anything but the queue. The state behind it changes in
+    /// single assignments, so a panic elsewhere leaves it usable.
+    fn queue(&self) -> MutexGuard<'_, present::Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+impl Drop for Core {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.queue().idle() {
+            // A swapchain that may be in use: `Surface` leaks what it needs, too.
+            return;
+        }
+        // SAFETY: the last owner. The device destroyed its objects after draining the queue,
+        // every swapchain is gone, and the runtime outlives this call.
+        unsafe { self.raw.destroy_device(None) }
+    }
+}
+
 /// A physical device with one graphics, compute and transfer queue family.
 /// ```no_run
 /// # fn run()->Result<(),pragma_rhi_vk::Error>{
@@ -123,6 +160,8 @@ pub struct Adapter {
     robust: bool,
     bits: u32,
     family: u32,
+    /// The device extension for swapchains exists.
+    swapchain: bool,
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
     max_alloc: u64,
@@ -138,31 +177,46 @@ impl std::fmt::Debug for Adapter {
             .finish_non_exhaustive()
     }
 }
+/// An instance with the surface extensions of every window system the loader offers, if any.
 #[allow(unsafe_code)]
-pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<Adapter>, Error> {
-    let (names, platforms) = if presenting {
-        present::instance_extensions(&entry)?
-    } else {
-        (Vec::new(), present::Platforms::default())
-    };
-    if presenting && names.is_empty() {
-        return Err(present::SurfaceFault::Unsupported.into());
-    }
-    let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+pub(super) fn instance(entry: Arc<ash::Entry>) -> Result<present::Instance, Error> {
+    let offered = present::instance_extensions(&entry)?;
+    instance_with(entry, offered)
+}
+
+#[allow(unsafe_code)]
+fn instance_with(
+    entry: Arc<ash::Entry>,
+    (names, platforms): (Vec<&'static std::ffi::CStr>, present::Platforms),
+) -> Result<present::Instance, Error> {
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-    let info = vk::InstanceCreateInfo::default()
-        .application_info(&app)
-        .enabled_extension_names(&names);
-    // SAFETY: borrowed descriptors live through creation, no callbacks. Extension names
-    // are static strings the loader just listed (surface and window system only).
-    let instance = unsafe { entry.create_instance(&info, None) }.map_err(instance_error)?;
-    let surface = presenting.then(|| ash::khr::surface::Instance::new(&entry, &instance));
-    let runtime = Arc::new(Runtime {
+    let create = |names: &[&'static std::ffi::CStr]| {
+        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+        let info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&names);
+        // SAFETY: borrowed descriptors live through creation, no callbacks. Extension names
+        // are static strings the loader just listed (surface and window system only).
+        unsafe { entry.create_instance(&info, None) }
+    };
+    let (instance, presents) = match create(&names) {
+        // Offered but refused: presentation is lost, everything else is not.
+        Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT) => (create(&[]), false),
+        made => (made, !names.is_empty()),
+    };
+    let instance = instance.map_err(instance_error)?;
+    let surface = presents.then(|| ash::khr::surface::Instance::new(&entry, &instance));
+    Ok(present::Instance::new(Arc::new(Runtime {
         instance,
         _entry: entry,
         surface,
         platforms,
-    });
+    })))
+}
+
+/// The eligible adapters of an instance.
+#[allow(unsafe_code)]
+fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
     let i = &runtime.instance;
     let mut out = Vec::new();
     // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
@@ -205,6 +259,15 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
         let full_index = features.features.full_draw_index_uint32 != 0;
         let independent_blend = features.features.independent_blend != 0;
         let bias_clamp = features.features.depth_bias_clamp != 0;
+        // SAFETY: as above, owned output. Without the list there is only no presentation.
+        let swapchain = runtime.surface.is_some()
+            && unsafe { i.enumerate_device_extension_properties(physical) }
+                .unwrap_or_default()
+                .iter()
+                .any(|e| {
+                    e.extension_name_as_c_str()
+                        .is_ok_and(|n| n == ash::khr::swapchain::NAME)
+                });
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -229,6 +292,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
                 runtime: runtime.clone(),
                 physical,
                 family: n as u32,
+                swapchain,
                 props,
                 memory,
                 max_alloc: maintenance.max_memory_allocation_size,
@@ -278,7 +342,7 @@ impl Adapter {
     }
     /// Enable exactly the requested compressed probe formats.
     pub fn open_with_tiles(&self, tiles: TileFeatures) -> Result<Device, Error> {
-        self.open_profile(tiles, texture::Compression::default(), false, false)
+        self.open_profile(tiles, texture::Compression::default(), false)
     }
     /// Enable the requested probe formats and compressed texture families.
     pub fn open_with_features(
@@ -286,7 +350,7 @@ impl Adapter {
         tiles: TileFeatures,
         textures: texture::Compression,
     ) -> Result<Device, Error> {
-        self.open_profile(tiles, textures, false, false)
+        self.open_profile(tiles, textures, false)
     }
     #[allow(unsafe_code)]
     fn open_profile(
@@ -294,7 +358,6 @@ impl Adapter {
         tiles: TileFeatures,
         textures: texture::Compression,
         draw: bool,
-        presenting: bool,
     ) -> Result<Device, Error> {
         if draw && !self.draw_parameters {
             return Err(Error::Unavailable);
@@ -332,7 +395,7 @@ impl Adapter {
             .robust_buffer_access(self.robust);
         let extensions = [ash::khr::swapchain::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
-            .enabled_extension_names(if presenting { &extensions } else { &[] })
+            .enabled_extension_names(if self.swapchain { &extensions } else { &[] })
             .push_next(&mut draw_features)
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
@@ -345,9 +408,17 @@ impl Adapter {
         }?;
         // SAFETY: queue zero was requested on this family. Device retains exclusive queue access.
         let queue = unsafe { raw.get_device_queue(self.family, 0) };
+        let raw = Arc::new(Core {
+            swapchain: self
+                .swapchain
+                .then(|| ash::khr::swapchain::Device::new(&self.runtime.instance, &raw)),
+            raw,
+            queue: Mutex::new(present::Queue::new(queue)),
+            retired: AtomicU64::new(0),
+            _runtime: Arc::clone(&self.runtime),
+        });
         let mut d = Device {
             raw,
-            queue,
             adapter: self.clone(),
             semaphore: vk::Semaphore::null(),
             slots: Vec::with_capacity(SLOTS),
@@ -360,7 +431,6 @@ impl Adapter {
             graphics: None,
             cache: cache::Live::none(),
             epoch: next_id(&NEXT)?,
-            present: present::State::none(),
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
@@ -376,12 +446,6 @@ impl Adapter {
         // SAFETY: timeline enabled, initial value zero. Device owns all partial results.
         d.semaphore = unsafe { d.raw.create_semaphore(&sem, None) }?;
         d.cache = cache::create(&d.raw, &self.props, self.driver_cache.as_ref())?;
-        if presenting {
-            d.present.enable(ash::khr::swapchain::Device::new(
-                &self.runtime.instance,
-                &d.raw,
-            ));
-        }
         for _ in 0..SLOTS {
             let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family);
             // SAFETY: same family as the queue. Register pool before fallible allocation.
@@ -445,8 +509,7 @@ pub enum Transfer {
 /// # Ok(()) }
 /// ```
 pub struct Device {
-    raw: ash::Device,
-    queue: vk::Queue,
+    raw: Arc<Core>,
     adapter: Adapter,
     semaphore: vk::Semaphore,
     slots: Vec<Slot>,
@@ -462,7 +525,6 @@ pub struct Device {
     graphics: Option<graphics::Resources>,
     cache: cache::Live,
     epoch: u64,
-    present: present::State,
     pending_probe: Option<compute::Handles>,
     staging: staging::State,
 }
@@ -482,8 +544,8 @@ fn retired(status: Result<(), vk::Result>) -> bool {
 impl Drop for Device {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // An acquired frame's semaphore signal is pending until consumed.
-        let settled = matches!(self.settle_frame(), Ok(()) | Err(Error::Lost));
+        // Surfaces keep what cannot be retired yet, and the Vulkan device with it.
+        self.raw.retire_chains();
         // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
@@ -493,20 +555,16 @@ impl Drop for Device {
             let injected = fault(Fault::DeviceDrain).is_err();
             #[cfg(not(test))]
             let injected = false;
-            if (injected || !retired(self.raw.device_wait_idle()))
-                && !retired(self.raw.queue_wait_idle(self.queue))
-            {
+            let queue = self.raw.queue();
+            let drained = !injected && retired(self.raw.device_wait_idle());
+            let drained = drained || retired(self.raw.queue_wait_idle(queue.raw));
+            drop(queue);
+            if !drained {
                 // Raw ash handles have no destructors. Keep the instance and loader
                 // live too if even the final drain cannot prove retirement.
                 std::mem::forget(self.graphics.take());
-                self.present.forget();
-                std::mem::forget(Arc::clone(&self.adapter.runtime));
+                std::mem::forget(Arc::clone(&self.raw));
                 return;
-            }
-            if settled {
-                self.present.destroy(&self.raw);
-            } else {
-                self.present.forget();
             }
             drop(self.graphics.take());
             if let Some(h) = self.pending_probe.take() {
@@ -528,7 +586,6 @@ impl Drop for Device {
                 cache::destroy(&self.raw, self.cache.raw);
             }
             self.raw.destroy_semaphore(self.semaphore, None);
-            self.raw.destroy_device(None);
         }
     }
 }
@@ -1077,7 +1134,7 @@ impl Device {
             #[cfg(test)]
             fault(Fault::Submit)?;
             self.raw
-                .queue_submit(self.queue, &[info], vk::Fence::null())?;
+                .queue_submit(self.raw.queue().raw, &[info], vk::Fence::null())?;
         }
         slot.until = index;
         self.submitted = index;
@@ -1115,6 +1172,8 @@ enum Fault {
     Staging,
     Lane,
     LaneWait,
+    /// The queue of a retired swapchain cannot be drained.
+    ChainDrain,
 }
 #[cfg(test)]
 thread_local! { static FAILURE:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)}; }

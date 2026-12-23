@@ -1,5 +1,5 @@
 //! Safe loader boundary. The platform library search environment and Vulkan
-//! installation must be trusted. Headless transfers and checked compute.
+//! installation must be trusted. Every GPU operation of the facade, headless or into windows.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -8,6 +8,9 @@ mod admit;
 mod registry;
 mod slang;
 mod transfer;
+#[cfg(test)]
+#[path = "../../pragma_rhi/tests/common/window.rs"]
+mod window;
 pub use admit::{AdmittedModule, Rejection, StageModule};
 pub use registry::{Access, Interface, ModuleStage, Sampling, Scalar, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
@@ -22,8 +25,8 @@ pub use transfer::dispatch::{
 };
 pub use transfer::limits::DeviceLimits;
 pub use transfer::present::{
-    Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
-    SurfaceInfo, SurfaceSupport,
+    AlphaKind, Frame, Instance, PresentModeKind, Surface, SurfaceConfig, SurfaceFault,
+    SurfaceSupport,
 };
 pub use transfer::render::{
     AspectOps, BlendComponentSpec, BlendFactor, BlendOp, ColorAttachmentSpec, ColorTargetSpec,
@@ -180,15 +183,14 @@ impl Loader {
         .map(|entry| Self { entry })
     }
 
-    /// Enumerate headless transfer adapters with Vulkan 1.2 timelines.
-    pub fn try_adapters(&self) -> Result<Vec<Adapter>, Error> {
-        transfer::discover(self.entry.clone(), false)
+    /// Create an instance that can present wherever the loader offers a window system.
+    pub fn instance(&self) -> Result<Instance, Error> {
+        transfer::instance(self.entry.clone())
     }
 
-    /// Enumerate adapters on an instance with the surface extensions, for windows. Fails
-    /// with [`SurfaceFault::Unsupported`] when the loader offers no window system extension.
-    pub fn try_presentation_adapters(&self) -> Result<Vec<Adapter>, Error> {
-        transfer::discover(self.entry.clone(), true)
+    /// The adapters of a new [`Instance`]; for headless work.
+    pub fn try_adapters(&self) -> Result<Vec<Adapter>, Error> {
+        self.instance()?.adapters()
     }
 }
 

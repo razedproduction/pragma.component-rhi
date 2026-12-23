@@ -517,7 +517,7 @@ impl Device {
             super::fault(super::Fault::Submit)?;
             slot.profile(req.subgroup).submit(
                 &d.raw,
-                d.queue,
+                d.raw.queue().raw,
                 groups,
                 buffer.raw,
                 req.timestamps,

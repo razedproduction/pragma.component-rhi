@@ -1,25 +1,33 @@
-//! Closed presentation profile (DECISIONS.md #49): one swapchain per device that clears the
-//! acquired image to a color, optionally copies its first texel into a probe buffer and
-//! presents. General rendering into swapchain images arrives with the facade integration (V5).
+//! Surfaces and swapchains (DECISIONS.md #49, #69).
 //!
-//! Window ownership stays with the caller: a [`Surface`] retains the caller's window object
-//! (`Arc`) so the native handle stays valid while Vulkan uses it.
+//! A [`Surface`] owns the caller's window object, so the native handle stays valid while Vulkan
+//! uses it, and at most one swapchain. The images of the swapchain are ordinary entries of the
+//! texture table of the device that configured the surface, each with one view that lives as long
+//! as the swapchain: a frame creates no Vulkan object.
 //!
-//! Presentation completion. Without present fences the only proof that the presentation
-//! engine finished with an image is acquiring it again. The tracker therefore reuses an
-//! image's render-finished semaphore only after that image is re-acquired, reuses an acquire
-//! semaphore only after the submission that waited on it completed on the timeline, and retires
-//! an old swapchain only when no frame is acquired, every submission touching its images
-//! completed and the queue drained.
-use super::{Adapter, Device, Error, Runtime, retired, vk};
+//! The swapchain itself is in the [`Queue`] of its device, behind the lock every submission
+//! takes. A surface can therefore retire a swapchain (a new configuration, another device, a
+//! dropped surface) without its device's help: it takes the lock, waits for the queue and
+//! destroys, whatever thread the device is on.
+//!
+//! Semaphores. Every submission that uses the acquired image waits for the semaphore the image
+//! last had signaled (the acquire's, then the previous submission's), leaves the image in the
+//! present layout and signals one of the two semaphores of the image, in turn; presenting waits
+//! for the last one. An image's semaphores are free again once the image is acquired again; an
+//! acquire semaphore once the submission that waited for it completed. A frame presented
+//! without a use of its image takes a prerecorded submission of the swapchain, on a timeline of
+//! its own. A discarded frame keeps its image and its pending semaphore, and the next acquire
+//! returns them. A swapchain is destroyed only after a pending acquire semaphore was consumed
+//! and the queue drained; when that cannot be proved it is parked, and leaked in the end (#42).
+use super::{Adapter, Core, Device, Error, NEXT, Runtime, next_id, retired, vk};
+use crate::{ImageKind, ImageUse, TexelFormat, TextureSpec};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
     ffi::CStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, atomic::Ordering},
 };
 
-const MAX_IMAGES: u32 = 8;
-/// Retired swapchains that may wait for a conclusive drain.
+/// Retired swapchains of one surface that may wait for a conclusive drain.
 const MAX_PARKED: usize = 2;
 
 /// Why a presentation call failed without ending the device.
@@ -36,20 +44,23 @@ pub enum SurfaceFault {
     #[error("unusable window handle")]
     Handle,
     /// The window is minimized or has no area. Skip frames until it has one.
-    #[error("zero surface extent")]
-    ZeroExtent,
+    #[error("the window has no area")]
+    Occluded,
     /// The window changed. Configure the surface again.
     #[error("surface is outdated")]
     Outdated,
-    /// The surface is gone. Release it and create a new one from the window.
+    /// The surface is gone. Drop it and create a new one from the window.
     #[error("surface lost")]
     Lost,
     /// No image became available in time.
     #[error("acquire timed out")]
     Timeout,
-    /// Another device or swapchain owns the surface. Release it there first.
-    #[error("surface is owned by another device")]
+    /// Something outside this instance presents to the window.
+    #[error("the window is in use")]
     InUse,
+    /// The surface is configured for another device.
+    #[error("surface is configured for another device")]
+    OtherDevice,
     /// Configure the surface first.
     #[error("surface is not configured")]
     NotConfigured,
@@ -59,15 +70,12 @@ pub enum SurfaceFault {
     /// No frame is acquired.
     #[error("no frame is acquired")]
     NoFrame,
-    /// The frame belongs to another device, swapchain or an earlier acquire.
-    #[error("stale frame")]
+    /// The texture's frame was presented or discarded, or its swapchain is gone.
+    #[error("the frame of the swapchain texture has ended")]
     StaleFrame,
-    /// The surface cannot be written by transfers or has no usable format.
-    #[error("no usable surface format or usage")]
-    Format,
-    /// The driver's image count limits are inconsistent or exceed this profile's eight.
-    #[error("unusable swapchain image count limits")]
-    ImageCount,
+    /// The surface or the device does not support the configuration.
+    #[error("unsupported surface configuration")]
+    Configuration,
     /// Retired swapchains are still in use after an inconclusive drain. Try again later.
     #[error("too many retired swapchains pending")]
     Parked,
@@ -127,76 +135,133 @@ pub(crate) fn instance_extensions(
     Ok((list, platforms))
 }
 
-/// A window surface. Keeps the caller's window alive. One device owns it at a time.
+/// A window surface. Keeps the caller's window alive, and the swapchain of the device that
+/// configured it.
 ///
-/// Window teardown is the caller's. The surface holds an `Arc` of the window so its native
-/// handle stays valid while Vulkan may use it, which also means the last `Arc` may be dropped
-/// by whichever thread drops the last `Surface` clone or device. Windows with thread affinity
-/// (Win32, X11) must therefore be dropped on their owning thread: keep your own `Arc` and drop
-/// the surface and its devices there first, or make the window type's `Drop` thread safe.
+/// Dropping it waits for that device's queue, destroys the swapchain and the Vulkan surface,
+/// then drops the window. Windows with thread affinity (Win32, X11) must therefore be dropped
+/// on their owning thread, or make their own `Drop` thread safe.
 /// ```no_run
-/// # fn run(a: &pragma_rhi_vk::Adapter, window: std::sync::Arc<impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + Send + Sync + 'static>) -> Result<(), pragma_rhi_vk::Error> {
-/// let surface = a.create_surface(window)?;
-/// let support = a.surface_support(&surface)?;
-/// assert!(!support.formats.is_empty());
+/// # fn run(window: impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + Send + Sync + 'static) -> Result<(), pragma_rhi_vk::Error> {
+/// use pragma_rhi_vk::{ImageUse, Loader, SurfaceConfig, TexelFormat};
+/// let instance = Loader::load()?.instance()?;
+/// let mut surface = instance.create_surface(window)?;
+/// for adapter in instance.adapters()? {
+///     let Ok(support) = adapter.surface_support(&surface) else { continue };
+///     let mut device = adapter.open()?;
+///     let usage = ImageUse::new(false, false, false, false, true);
+///     let format = support.formats[0];
+///     device.configure_surface(&mut surface, &SurfaceConfig::new(format, usage, [640, 480]))?;
+///     let frame = device.acquire_frame(&mut surface, 1_000_000_000)?;
+///     // ... `device.dispatch(..)` a stream that draws into `frame.view` ...
+///     device.present_frame(&mut surface)?;
+/// }
 /// # Ok(()) }
 /// ```
-#[derive(Clone)]
-pub struct Surface(Arc<SurfaceInner>);
-
-struct SurfaceInner {
+pub struct Surface {
     runtime: Arc<Runtime>,
     raw: vk::SurfaceKHR,
-    owner: Mutex<Option<u64>>,
-    _window: Arc<dyn std::any::Any + Send + Sync>,
+    configured: Option<Configured>,
+    /// Retired swapchains whose drain was inconclusive.
+    parked: Vec<(Arc<Core>, u64)>,
+    /// Dropped last, or leaked with the Vulkan surface.
+    window: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
-impl Drop for SurfaceInner {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if let Some(s) = &self.runtime.surface {
-            // SAFETY: the last reference. Chains that used the surface held a reference and
-            // were destroyed first. The runtime keeps the instance alive.
-            unsafe { s.destroy_surface(self.raw, None) }
-        }
-    }
+struct Configured {
+    core: Arc<Core>,
+    config: SurfaceConfig,
+    /// The swapchain; none while the window does not have the configured size.
+    chain: Option<Linked>,
+}
+
+/// A swapchain in its device's queue, with the table entries of its images.
+struct Linked {
+    id: u64,
+    raw: vk::SwapchainKHR,
+    textures: Vec<(u64, u64)>,
 }
 
 impl std::fmt::Debug for Surface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Surface")
-            .field("in_use", &self.in_use())
+            .field("config", &self.configured.as_ref().map(|c| c.config))
+            .field("swapchain", &self.has_swapchain())
             .finish_non_exhaustive()
     }
 }
 
-impl SurfaceInner {
-    /// Claim the surface for `epoch` in one atomic step. `Ok(true)` if newly claimed,
-    /// `Ok(false)` if this epoch already owned it.
-    fn claim(&self, epoch: u64) -> Result<bool, SurfaceFault> {
-        let mut owner = self.owner.lock().map_err(|_| SurfaceFault::InUse)?;
-        match *owner {
-            None => {
-                *owner = Some(epoch);
-                Ok(true)
+impl Drop for Surface {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        self.unconfigure();
+        self.retry_parked();
+        if !self.parked.is_empty() {
+            // Swapchains that may be in use need their device, the surface and the window.
+            for (core, _) in self.parked.drain(..) {
+                std::mem::forget(core);
             }
-            Some(e) if e == epoch => Ok(false),
-            Some(_) => Err(SurfaceFault::InUse),
+            std::mem::forget(self.window.take());
+            std::mem::forget(Arc::clone(&self.runtime));
+            return;
         }
-    }
-    fn unclaim(&self, epoch: u64) {
-        if let Ok(mut o) = self.owner.lock()
-            && *o == Some(epoch)
-        {
-            *o = None;
+        if let Some(s) = &self.runtime.surface {
+            // SAFETY: every swapchain of the surface was destroyed above, `&mut self` is the
+            // only reference and the runtime keeps the instance alive.
+            unsafe { s.destroy_surface(self.raw, None) }
         }
     }
 }
 
 impl Surface {
-    /// Whether a device currently owns the surface through a swapchain.
-    pub fn in_use(&self) -> bool {
-        self.0.owner.lock().map(|o| o.is_some()).unwrap_or(true)
+    /// Whether a device holds a swapchain of this surface.
+    pub fn has_swapchain(&self) -> bool {
+        self.configured.as_ref().is_some_and(|c| c.chain.is_some())
+    }
+
+    /// Whether the last configuration still holds; one that failed late ended the one before.
+    pub fn is_configured(&self) -> bool {
+        self.configured.is_some()
+    }
+
+    /// Swapchains that wait for a conclusive drain of their queue, for diagnostics.
+    pub fn parked_swapchains(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// Ends the configuration: waits for the queue of the device that holds the swapchain and
+    /// destroys it. An acquired frame ends with it.
+    pub fn unconfigure(&mut self) {
+        if let Some(Configured {
+            core,
+            chain: Some(chain),
+            ..
+        }) = self.configured.take()
+        {
+            self.retire(core, chain.id);
+        }
+    }
+
+    fn retire(&mut self, core: Arc<Core>, id: u64) {
+        if !core.retire_chain(id) {
+            self.parked.push((core, id));
+        }
+    }
+
+    fn retry_parked(&mut self) {
+        self.parked.retain(|(core, id)| !core.retire_chain(*id));
+    }
+
+    /// The configuration of `device`.
+    fn of(&mut self, device: &Device) -> Result<&mut Configured, SurfaceFault> {
+        let configured = self
+            .configured
+            .as_mut()
+            .ok_or(SurfaceFault::NotConfigured)?;
+        if !Arc::ptr_eq(&configured.core, &device.raw) {
+            return Err(SurfaceFault::OtherDevice);
+        }
+        Ok(configured)
     }
 }
 
@@ -251,34 +316,80 @@ fn make_surface(
     }
 }
 
-/// Swapchain formats this profile can clear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SurfaceFormat {
-    /// `B8G8R8A8_UNORM`
-    Bgra8Unorm,
-    /// `R8G8B8A8_UNORM`
-    Rgba8Unorm,
-    /// `B8G8R8A8_SRGB`
-    Bgra8Srgb,
-    /// `R8G8B8A8_SRGB`
-    Rgba8Srgb,
+/// A Vulkan instance: adapters, and surfaces they can present to. Cheap to clone. Loaded with
+/// the surface extensions of every window system the loader offers; without any of them it
+/// still enumerates adapters, and only [`Self::create_surface`] fails.
+/// ```no_run
+/// # fn run() -> Result<(), pragma_rhi_vk::Error> {
+/// for adapter in pragma_rhi_vk::Loader::load()?.instance()?.adapters()? {
+///     println!("{}", adapter.name());
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+pub struct Instance {
+    runtime: Arc<Runtime>,
 }
 
-impl SurfaceFormat {
-    const ORDER: [(Self, vk::Format); 4] = [
-        (Self::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM),
-        (Self::Rgba8Unorm, vk::Format::R8G8B8A8_UNORM),
-        (Self::Bgra8Srgb, vk::Format::B8G8R8A8_SRGB),
-        (Self::Rgba8Srgb, vk::Format::R8G8B8A8_SRGB),
-    ];
+impl std::fmt::Debug for Instance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instance")
+            .field("presentation", &self.can_present())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Instance {
+    pub(super) fn new(runtime: Arc<Runtime>) -> Self {
+        Self { runtime }
+    }
+
+    /// Whether the loader offered a window system.
+    pub fn can_present(&self) -> bool {
+        self.runtime.surface.is_some()
+    }
+
+    /// The adapters with Vulkan 1.2 timelines; each can be asked about every surface of this
+    /// instance.
+    pub fn adapters(&self) -> Result<Vec<Adapter>, Error> {
+        super::enumerate(&self.runtime)
+    }
+
+    /// Create a surface for a window, which it keeps alive.
+    pub fn create_surface<W>(&self, window: W) -> Result<Surface, Error>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        if !self.can_present() {
+            return Err(SurfaceFault::Unsupported.into());
+        }
+        // Handles are read from the place the window stays at.
+        let window = Box::new(window);
+        let display = window
+            .display_handle()
+            .map_err(|_| Error::Surface(SurfaceFault::Handle))?
+            .as_raw();
+        let handle = window
+            .window_handle()
+            .map_err(|_| Error::Surface(SurfaceFault::Handle))?
+            .as_raw();
+        let raw = make_surface(&self.runtime, display, handle)?;
+        Ok(Surface {
+            runtime: self.runtime.clone(),
+            raw,
+            configured: None,
+            parked: Vec::new(),
+            window: Some(window),
+        })
+    }
 }
 
 /// How frames reach the display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PresentModeKind {
     /// Vertical blank, queued. Always available.
+    #[default]
     Fifo,
     /// As Fifo, late frames show at once.
     FifoRelaxed,
@@ -309,287 +420,569 @@ impl PresentModeKind {
     }
 }
 
+/// How the compositor blends the alpha of a presented image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AlphaKind {
+    /// Alpha is ignored.
+    #[default]
+    Opaque,
+    /// Color is premultiplied.
+    PreMultiplied,
+    /// The compositor multiplies.
+    PostMultiplied,
+    /// What the window system sets.
+    Inherit,
+}
+
+impl AlphaKind {
+    /// Preferred first.
+    const ALL: [Self; 4] = [
+        Self::Opaque,
+        Self::PreMultiplied,
+        Self::PostMultiplied,
+        Self::Inherit,
+    ];
+    fn raw(self) -> vk::CompositeAlphaFlagsKHR {
+        match self {
+            Self::Opaque => vk::CompositeAlphaFlagsKHR::OPAQUE,
+            Self::PreMultiplied => vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            Self::PostMultiplied => vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            Self::Inherit => vk::CompositeAlphaFlagsKHR::INHERIT,
+        }
+    }
+}
+
 /// What a surface offers on an adapter that can present to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SurfaceSupport {
-    /// Formats this profile can use, preferred first.
-    pub formats: Vec<SurfaceFormat>,
+    /// Formats of the sRGB color space, those that encode sRGB first, then as the driver
+    /// orders them. Never empty.
+    pub formats: Vec<TexelFormat>,
     /// Present modes the surface offers.
     pub modes: Vec<PresentModeKind>,
-    /// Smallest image count.
-    pub min_images: u32,
-    /// Largest image count, zero for unlimited.
-    pub max_images: u32,
-    /// Fixed extent of the window now, `None` when the swapchain chooses. Zero sides mean
-    /// a minimized window.
-    pub extent: Option<(u32, u32)>,
-    /// Swapchain images can be cleared by transfers.
-    pub transfer_dst: bool,
-    /// Swapchain images can be copied from for the probe.
-    pub transfer_src: bool,
+    /// Alpha modes, preferred first.
+    pub alphas: Vec<AlphaKind>,
+    /// What the images can be used for.
+    pub usage: ImageUse,
+    /// Fixed size of the window now, `None` when the swapchain chooses. Zero sides mean a
+    /// minimized window.
+    pub extent: Option<[u32; 2]>,
 }
 
-/// Swapchain request.
-#[derive(Clone, Copy, Debug)]
+/// Swapchain request. Everything must be within the [`SurfaceSupport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct PresentConfig {
-    /// Wanted width. A fixed window extent wins.
-    pub width: u32,
-    /// Wanted height.
-    pub height: u32,
-    /// Wait for vertical blank (Fifo). Otherwise Mailbox, Immediate, then Fifo.
-    pub vsync: bool,
-    /// Wanted image count, clamped to the surface and to eight.
-    pub images: u32,
+pub struct SurfaceConfig {
+    /// Image format.
+    pub format: TexelFormat,
+    /// Image usages.
+    pub usage: ImageUse,
+    /// Width and height. While the window has another size, frames cannot be acquired.
+    pub size: [u32; 2],
+    /// Present mode.
+    pub mode: PresentModeKind,
+    /// Alpha mode.
+    pub alpha: AlphaKind,
+    /// Frames the presentation engine may queue. One image more, within the surface's bounds.
+    pub latency: u32,
 }
 
-impl PresentConfig {
-    /// Vsync on, three images.
-    pub const fn new(width: u32, height: u32) -> Self {
+impl SurfaceConfig {
+    /// Fifo, opaque, two queued frames.
+    pub const fn new(format: TexelFormat, usage: ImageUse, size: [u32; 2]) -> Self {
         Self {
-            width,
-            height,
-            vsync: true,
-            images: 3,
+            format,
+            usage,
+            size,
+            mode: PresentModeKind::Fifo,
+            alpha: AlphaKind::Opaque,
+            latency: 2,
         }
     }
 }
 
-/// The swapchain in effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SurfaceInfo {
-    /// Chosen format.
-    pub format: SurfaceFormat,
-    /// Chosen extent.
-    pub width: u32,
-    /// Chosen extent.
-    pub height: u32,
-    /// Chosen mode.
-    pub mode: PresentModeKind,
-    /// Image count.
-    pub images: u32,
-    /// The probe texel can be read back.
-    pub probe: bool,
-}
-
-/// An acquired swapchain image. Valid until presented, discarded or the chain changes.
+/// An acquired swapchain image, valid until it is presented or discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Frame {
-    epoch: u64,
-    serial: u64,
-    /// The swapchain image index.
-    pub image: u32,
+    /// The image as a texture of the device. It reads as zero until written. Later frames
+    /// get the same id again; between frames its use is refused.
+    pub texture: u64,
+    /// Its default view, which lives as long as the swapchain.
+    pub view: u64,
     /// The swapchain no longer matches the window. Configure again soon.
     pub suboptimal: bool,
 }
 
-/// A presented frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Presented {
-    /// Timeline index of the submission that drew it.
-    pub submission: u64,
-    /// The swapchain no longer matches the window.
-    pub suboptimal: bool,
+/// What an acquire semaphore still waits for before it can be used again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Busy {
+    #[default]
+    Free,
+    /// A submission of the device's timeline.
+    Queue(u64),
+    /// A submission of the swapchain's own timeline.
+    Fill(u64),
 }
 
-/// Host-side bookkeeping of images, semaphores and the single acquired frame. No Vulkan.
-#[derive(Debug)]
-pub(crate) struct Tracker {
-    /// Per image: timeline value of its last submission.
-    images: Vec<u64>,
-    /// Per acquire semaphore: timeline value of the submission that waited on it.
-    ring: Vec<u64>,
+/// The semaphore the next use of an acquired image waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    /// The acquire semaphore at this place of the ring.
+    Acquire(usize),
+    /// This one of the image's two.
+    Done(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Current {
+    image: usize,
+    pending: Pending,
+    /// A submission since the acquire used the image: it holds the frame's contents and is in
+    /// the present layout.
+    used: bool,
+}
+
+/// Host-side bookkeeping of the semaphores and the acquired image. No Vulkan.
+#[derive(Debug, Default)]
+struct Tracker {
+    images: usize,
+    ring: Vec<Busy>,
     next: usize,
     current: Option<Current>,
-    held: Option<u32>,
-    serial: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Current {
-    pub serial: u64,
-    pub image: u32,
-    pub sem: Option<usize>,
+    /// The image of a discarded frame.
+    held: Option<Current>,
 }
 
 impl Tracker {
-    pub(crate) fn new(images: usize, serial: u64) -> Self {
+    fn new(images: usize) -> Self {
         Self {
-            images: vec![0; images],
-            ring: vec![0; images.max(1)],
-            next: 0,
-            current: None,
-            held: None,
-            serial,
+            images,
+            ring: vec![Busy::Free; images],
+            ..Self::default()
         }
     }
-    /// The acquire semaphore to hand to the next acquire and the timeline value to wait for
-    /// before reusing it. `None` when a frame is already acquired.
-    pub(crate) fn reserve(&self) -> Result<(usize, u64), SurfaceFault> {
+    /// The acquire semaphore for the next acquire and what it waits for.
+    fn reserve(&self) -> Result<(usize, Busy), SurfaceFault> {
         if self.current.is_some() {
             return Err(SurfaceFault::FrameAcquired);
         }
-        let at = self.next.checked_rem(self.ring.len()).unwrap_or(0);
-        Ok((at, self.ring.get(at).copied().unwrap_or(0)))
+        let busy = self.ring.get(self.next).ok_or(SurfaceFault::Outdated)?;
+        Ok((self.next, *busy))
     }
-    pub(crate) fn held(&self) -> Option<u32> {
-        self.held
-    }
-    /// Record a successful acquire of `image` that will signal semaphore `sem`.
-    pub(crate) fn acquired(&mut self, image: u32, sem: usize) -> Result<Current, SurfaceFault> {
-        if self.current.is_some() || (image as usize) >= self.images.len() {
+    /// An acquire of `image` that signals semaphore `next` was accepted.
+    fn acquired(&mut self, image: usize) -> Result<(), SurfaceFault> {
+        if self.current.is_some() || image >= self.images {
             return Err(SurfaceFault::FrameAcquired);
         }
-        self.next = self.next.wrapping_add(1);
-        self.serial = self.serial.saturating_add(1);
-        let c = Current {
-            serial: self.serial,
+        self.current = Some(Current {
             image,
-            sem: Some(sem),
-        };
-        self.current = Some(c);
-        Ok(c)
-    }
-    /// Take back the image a discarded frame kept. Its acquire semaphore was consumed.
-    pub(crate) fn reacquire_held(&mut self) -> Result<Current, SurfaceFault> {
-        let image = self.held.take().ok_or(SurfaceFault::NoFrame)?;
-        self.serial = self.serial.saturating_add(1);
-        let c = Current {
-            serial: self.serial,
-            image,
-            sem: None,
-        };
-        self.current = Some(c);
-        Ok(c)
-    }
-    pub(crate) fn check(&self, serial: u64) -> Result<Current, SurfaceFault> {
-        match self.current {
-            Some(c) if c.serial == serial => Ok(c),
-            Some(_) => Err(SurfaceFault::StaleFrame),
-            None => Err(SurfaceFault::NoFrame),
-        }
-    }
-    /// The frame's submission with timeline `value` was accepted.
-    pub(crate) fn submitted(
-        &mut self,
-        serial: u64,
-        value: u64,
-        keep: bool,
-    ) -> Result<(), SurfaceFault> {
-        let c = self.check(serial)?;
-        if let Some(v) = self.images.get_mut(c.image as usize) {
-            *v = value;
-        }
-        if let Some(s) = c.sem
-            && let Some(v) = self.ring.get_mut(s)
-        {
-            *v = value;
-        }
-        self.current = None;
-        if keep {
-            self.held = Some(c.image);
-        }
+            pending: Pending::Acquire(self.next),
+            used: false,
+        });
+        self.next = self
+            .next
+            .checked_add(1)
+            .filter(|n| *n < self.ring.len())
+            .unwrap_or(0);
         Ok(())
     }
-    /// An old chain may be destroyed: nothing acquired and all its submissions completed.
-    /// The caller still drains the queue for presents.
-    pub(crate) fn can_retire(&self, completed: u64) -> bool {
-        self.current.is_none()
-            && self
-                .images
-                .iter()
-                .chain(self.ring.iter())
-                .all(|&v| v <= completed)
+    /// Take back the image a discarded frame kept, with new contents.
+    fn reacquire(&mut self) -> Option<usize> {
+        let held = self.held.take()?;
+        self.current = Some(Current {
+            used: false,
+            ..held
+        });
+        Some(held.image)
     }
-    pub(crate) fn current(&self) -> Option<Current> {
-        self.current
+    fn discard(&mut self) -> Result<(), SurfaceFault> {
+        self.held = Some(self.current.take().ok_or(SurfaceFault::NoFrame)?);
+        Ok(())
     }
-    pub(crate) fn has_frame(&self) -> bool {
-        self.current.is_some()
+    /// The semaphore a submission using `image` waits for and the one of the image it signals.
+    fn step(&self, image: usize) -> Result<(Pending, usize), SurfaceFault> {
+        let current = self
+            .current
+            .filter(|c| c.image == image)
+            .ok_or(SurfaceFault::StaleFrame)?;
+        let signal = match current.pending {
+            Pending::Done(0) => 1,
+            _ => 0,
+        };
+        Ok((current.pending, signal))
     }
-    pub(crate) fn serial(&self) -> u64 {
-        self.serial
+    /// The queue accepted that submission.
+    fn stepped(&mut self, signal: usize, busy: Busy) {
+        if let Some(c) = &mut self.current {
+            if let Pending::Acquire(at) = c.pending
+                && let Some(b) = self.ring.get_mut(at)
+            {
+                *b = busy;
+            }
+            c.pending = Pending::Done(signal);
+            c.used = true;
+        }
+    }
+    /// The acquire semaphore nothing waited for yet.
+    fn unconsumed(&self) -> Option<usize> {
+        match self.current.or(self.held)?.pending {
+            Pending::Acquire(at) => Some(at),
+            Pending::Done(_) => None,
+        }
     }
 }
 
-/// Vulkan objects of one swapchain.
-pub(crate) struct Chain {
-    surface: Arc<SurfaceInner>,
-    loader: ash::khr::swapchain::Device,
+/// A swapchain. In the [`Queue`] of its device from creation to destruction.
+pub(super) struct Chain {
+    id: u64,
     raw: vk::SwapchainKHR,
-    images: Vec<vk::Image>,
     acquire: Vec<vk::Semaphore>,
-    done: Vec<vk::Semaphore>,
-    info: SurfaceInfo,
+    done: Vec<[vk::Semaphore; 2]>,
     track: Tracker,
-    owned: bool,
+    /// Prerecorded per image: zero it and leave it in the present layout.
+    pool: vk::CommandPool,
+    fills: Vec<(vk::CommandBuffer, u64)>,
+    timeline: vk::Semaphore,
+    filled: u64,
+    /// A failed present left a semaphore in an unknown state.
+    broken: bool,
 }
 
 impl Chain {
+    fn semaphore(&self, image: usize, pending: Pending) -> Result<vk::Semaphore, Error> {
+        match pending {
+            Pending::Acquire(at) => self.acquire.get(at).copied(),
+            Pending::Done(which) => self.done.get(image).and_then(|d| d.get(which)).copied(),
+        }
+        .ok_or(Error::Invalid)
+    }
+
+    /// # Safety
+    /// No submission or presentation uses anything of the chain, now or later, and the chain
+    /// is not used afterwards.
     #[allow(unsafe_code)]
-    fn destroy(&mut self, d: &ash::Device) {
-        // SAFETY: the owner proved all uses complete and the queue drained (or the device is
-        // lost). Handles are consumed once, null and empty after partial construction.
+    unsafe fn destroy(&mut self, d: &ash::Device, loader: &ash::khr::swapchain::Device) {
+        // SAFETY: per the contract. Handles are consumed once; null handles are allowed.
         unsafe {
-            for s in self.acquire.drain(..).chain(self.done.drain(..)) {
-                d.destroy_semaphore(s, None)
+            for s in self
+                .acquire
+                .drain(..)
+                .chain(self.done.drain(..).flatten())
+                .chain([self.timeline])
+            {
+                d.destroy_semaphore(s, None);
             }
-            if self.raw != vk::SwapchainKHR::null() {
-                self.loader.destroy_swapchain(self.raw, None);
-                self.raw = vk::SwapchainKHR::null();
-            }
+            d.destroy_command_pool(self.pool, None);
+            loader.destroy_swapchain(self.raw, None);
         }
-        if self.owned
-            && let Ok(mut o) = self.surface.owner.lock()
-        {
-            *o = None;
-        }
-        self.owned = false;
     }
 }
 
-/// Presentation state of a device.
-pub(crate) struct State {
-    loader: Option<ash::khr::swapchain::Device>,
-    chain: Option<Chain>,
-    /// Retired chains whose drain was inconclusive. Bounded by one live and one pending.
-    stuck: Vec<Chain>,
-    probe: Option<u64>,
-    serial: u64,
+/// The device's queue and what every submission may have to know of its swapchains.
+pub(super) struct Queue {
+    pub(super) raw: vk::Queue,
+    chains: Vec<Chain>,
 }
 
-impl State {
-    pub(crate) fn none() -> Self {
+impl Queue {
+    fn chain(&mut self, id: u64) -> Result<&mut Chain, SurfaceFault> {
+        self.chains
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or(SurfaceFault::StaleFrame)
+    }
+
+    pub(super) fn new(raw: vk::Queue) -> Self {
         Self {
-            loader: None,
-            chain: None,
-            stuck: Vec::new(),
-            probe: None,
-            serial: 0,
+            raw,
+            chains: Vec::new(),
         }
     }
-    pub(crate) fn enable(&mut self, loader: ash::khr::swapchain::Device) {
-        self.loader = Some(loader);
+
+    /// Whether every swapchain is gone.
+    pub(super) fn idle(&self) -> bool {
+        self.chains.is_empty()
     }
-    /// Destroy every chain. Called with the queue drained or the device lost, before the
-    /// device goes away.
-    pub(crate) fn destroy(&mut self, d: &ash::Device) {
-        for c in self.chain.iter_mut().chain(self.stuck.iter_mut()) {
-            // Frame serials never repeat on one device, also after a release.
-            self.serial = self.serial.max(c.track.serial());
-            c.destroy(d)
+}
+
+/// The place of a texture in a swapchain.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Swapped {
+    chain: u64,
+    image: usize,
+}
+
+/// Semaphores of one stream's submission, reused from stream to stream.
+#[derive(Default)]
+pub(super) struct Gates {
+    pub(super) waits: Vec<vk::Semaphore>,
+    pub(super) stages: Vec<vk::PipelineStageFlags>,
+    pub(super) wait_values: Vec<u64>,
+    pub(super) signals: Vec<vk::Semaphore>,
+    pub(super) signal_values: Vec<u64>,
+    steps: Vec<(u64, usize)>,
+    /// The swapchain textures the stream touched.
+    pub(super) images: Vec<u64>,
+}
+
+impl Gates {
+    /// Room for a stream that uses a frame of each of `surfaces` surfaces.
+    fn reserve(&mut self, surfaces: usize) -> Result<(), Error> {
+        let n = surfaces.saturating_add(1);
+        let gone = |_| Error::Memory(0);
+        // Empty between streams, so this is the capacity.
+        self.waits.try_reserve(n).map_err(gone)?;
+        self.stages.try_reserve(n).map_err(gone)?;
+        self.wait_values.try_reserve(n).map_err(gone)?;
+        self.signals.try_reserve(n).map_err(gone)?;
+        self.signal_values.try_reserve(n).map_err(gone)?;
+        self.steps.try_reserve(n).map_err(gone)?;
+        self.images.try_reserve(n).map_err(gone)
+    }
+
+    /// Start a submission that signals `timeline` with `index`.
+    pub(super) fn open(&mut self, timeline: vk::Semaphore, index: u64) {
+        self.waits.clear();
+        self.stages.clear();
+        self.wait_values.clear();
+        self.signals.clear();
+        self.signal_values.clear();
+        self.steps.clear();
+        self.signals.push(timeline);
+        self.signal_values.push(index);
+    }
+
+    /// The submission uses the acquired image `at`.
+    pub(super) fn pass(&mut self, queue: &mut Queue, at: Swapped) -> Result<(), Error> {
+        let chain = queue.chain(at.chain)?;
+        let (pending, signal) = chain.track.step(at.image)?;
+        self.waits.push(chain.semaphore(at.image, pending)?);
+        self.stages.push(ACQUIRED);
+        self.wait_values.push(0);
+        self.signals
+            .push(chain.semaphore(at.image, Pending::Done(signal))?);
+        self.signal_values.push(0);
+        self.steps.push((at.chain, signal));
+        Ok(())
+    }
+
+    /// The queue accepted the submission as `index`.
+    pub(super) fn passed(&mut self, queue: &mut Queue, index: u64) {
+        for (id, signal) in self.steps.drain(..) {
+            if let Ok(chain) = queue.chain(id) {
+                chain.track.stepped(signal, Busy::Queue(index));
+            }
         }
-        self.chain = None;
-        self.stuck.clear();
     }
-    /// Leak on an inconclusive teardown drain: images and semaphores stay allocated.
-    pub(crate) fn forget(&mut self) {
-        std::mem::forget(self.chain.take());
-        std::mem::forget(std::mem::take(&mut self.stuck));
+}
+
+/// Where work waits for an acquired image: every barrier of a stream starts from this stage
+/// among others, so the first transition of the image comes after the wait.
+const ACQUIRED: vk::PipelineStageFlags = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+
+impl Core {
+    /// Destroy a swapchain once nothing uses it. `false` when that could not be proved.
+    #[allow(unsafe_code)]
+    pub(super) fn retire_chain(&self, id: u64) -> bool {
+        let Some(loader) = &self.swapchain else {
+            return true;
+        };
+        let mut queue = self.queue();
+        let raw = queue.raw;
+        let Some(at) = queue.chains.iter().position(|c| c.id == id) else {
+            // Its device was dropped first and took it along.
+            return true;
+        };
+        let Some(chain) = queue.chains.get_mut(at) else {
+            return true;
+        };
+        if let Some(sem) = chain
+            .track
+            .unconsumed()
+            .and_then(|s| chain.acquire.get(s).copied())
+        {
+            // Draining the queue does not cover the pending signal of the acquire.
+            let waits = [sem];
+            let stages = [ACQUIRED];
+            let info = vk::SubmitInfo::default()
+                .wait_semaphores(&waits)
+                .wait_dst_stage_mask(&stages);
+            // SAFETY: the acquire signals the semaphore and nothing else waits for it. The
+            // queue is locked, the arrays live through the call.
+            let sent = unsafe { self.queue_submit(raw, &[info], vk::Fence::null()) };
+            if !retired(sent) {
+                return false;
+            }
+            if let Some(c) = chain.track.current.take().or(chain.track.held.take()) {
+                // Keeps nothing pending if the drain below has to be repeated.
+                chain.track.held = Some(Current {
+                    pending: Pending::Done(0),
+                    ..c
+                });
+            }
+        }
+        #[cfg(test)]
+        if super::fault(super::Fault::ChainDrain).is_err() {
+            return false;
+        }
+        // SAFETY: the locked queue is the only one of the device, so it is the only one that
+        // ever submitted or presented anything of the chain.
+        if !retired(unsafe { self.queue_wait_idle(raw) }) {
+            return false;
+        }
+        let mut chain = queue.chains.swap_remove(at);
+        // SAFETY: drained or lost, and no longer in the queue's list. Device entries of its
+        // images refuse their use without the chain.
+        unsafe { chain.destroy(&self.raw, loader) };
+        self.retired.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// The device goes away: retire its swapchains, which surfaces may still hold.
+    pub(super) fn retire_chains(&self) {
+        let ids: Vec<u64> = self.queue().chains.iter().map(|c| c.id).collect();
+        for id in ids {
+            self.retire_chain(id);
+        }
+    }
+
+    /// Whether the swapchain still exists.
+    pub(super) fn has_chain(&self, at: Swapped) -> bool {
+        self.queue().chain(at.chain).is_ok()
+    }
+
+    /// Submit the prerecorded fill of the acquired image, which no submission used.
+    #[allow(unsafe_code)]
+    fn fill(&self, queue: vk::Queue, chain: &mut Chain, image: usize) -> Result<(), Error> {
+        let (pending, signal) = chain.track.step(image)?;
+        let value = chain.filled.checked_add(1).ok_or(Error::Invalid)?;
+        let (cmd, last) = *chain.fills.get(image).ok_or(Error::Invalid)?;
+        self.wait_fill(chain.timeline, last)?;
+        let waits = [chain.semaphore(image, pending)?];
+        let signals = [
+            chain.timeline,
+            chain.semaphore(image, Pending::Done(signal))?,
+        ];
+        let (stages, commands) = ([ACQUIRED], [cmd]);
+        let values = [value, 0];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&[0])
+            .signal_semaphore_values(&values);
+        let info = vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stages)
+            .command_buffers(&commands)
+            .signal_semaphores(&signals)
+            .push_next(&mut timeline);
+        // SAFETY: the caller locked the queue. The image is acquired; its pending semaphore is
+        // signaled by the acquire or the last submission and waited for once. The command
+        // buffer's previous use completed (waited above), the signaled semaphores are free by
+        // the module's rules, the timeline value increases, arrays live through the call.
+        unsafe { self.queue_submit(queue, &[info], vk::Fence::null()) }?;
+        chain.filled = value;
+        if let Some(fill) = chain.fills.get_mut(image) {
+            fill.1 = value;
+        }
+        chain.track.stepped(signal, Busy::Fill(value));
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn wait_fill(&self, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
+        if value == 0 {
+            return Ok(());
+        }
+        let (semaphores, values) = ([timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: a value an accepted submission signals; arrays live through the wait.
+        unsafe { self.wait_semaphores(&info, u64::MAX) }?;
+        Ok(())
+    }
+
+    /// The semaphores and fills of a new swapchain's images. The caller destroys the chain on
+    /// failure.
+    #[allow(unsafe_code)]
+    fn populate(&self, chain: &mut Chain, images: &[vk::Image], family: u32) -> Result<(), Error> {
+        chain.track = Tracker::new(images.len());
+        let pool = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let timeline = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        let binary = vk::SemaphoreCreateInfo::default();
+        let begin = vk::CommandBufferBeginInfo::default();
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as P};
+        // SAFETY: the live device, its queue's family, timelines enabled at creation. Every
+        // object is in the chain before the next call can fail. The commands name the whole
+        // single-mip image of a swapchain with the transfer destination usage, start after the
+        // stage the submission waits at, and are recorded in new buffers of an exclusive pool.
+        unsafe {
+            chain.pool = self.create_command_pool(&pool, None)?;
+            chain.timeline = self.create_semaphore(&timeline, None)?;
+            for &image in images {
+                chain.acquire.push(self.create_semaphore(&binary, None)?);
+                chain.done.push([vk::Semaphore::null(); 2]);
+                if let Some(done) = chain.done.last_mut() {
+                    for slot in done {
+                        *slot = self.create_semaphore(&binary, None)?;
+                    }
+                }
+                let alloc = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(chain.pool)
+                    .command_buffer_count(1);
+                let made = self.allocate_command_buffers(&alloc)?;
+                let cmd = *made.first().ok_or(Error::Invalid)?;
+                let change = |from, to, before, after| {
+                    [vk::ImageMemoryBarrier::default()
+                        .old_layout(from)
+                        .new_layout(to)
+                        .src_access_mask(before)
+                        .dst_access_mask(after)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(range)]
+                };
+                let target = L::TRANSFER_DST_OPTIMAL;
+                self.begin_command_buffer(cmd, &begin)?;
+                self.cmd_pipeline_barrier(
+                    cmd,
+                    ACQUIRED,
+                    P::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &change(L::UNDEFINED, target, A::empty(), A::TRANSFER_WRITE),
+                );
+                self.cmd_clear_color_image(
+                    cmd,
+                    image,
+                    target,
+                    &vk::ClearColorValue::default(),
+                    &[range],
+                );
+                self.cmd_pipeline_barrier(
+                    cmd,
+                    P::TRANSFER,
+                    P::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &change(target, L::PRESENT_SRC_KHR, A::TRANSFER_WRITE, A::empty()),
+                );
+                self.end_command_buffer(cmd)?;
+                chain.fills.push((cmd, 0));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -602,817 +995,522 @@ fn acquire_error(r: vk::Result) -> Error {
     }
 }
 
-/// Wait arrays of at most one acquire semaphore, on the stack: no per-frame allocation.
-fn wait_arrays(
-    wait: Option<vk::Semaphore>,
-) -> (
-    [vk::Semaphore; 1],
-    [vk::PipelineStageFlags; 1],
-    [u64; 1],
-    usize,
-) {
-    (
-        [wait.unwrap_or_default()],
-        [vk::PipelineStageFlags::TRANSFER],
-        [0],
-        usize::from(wait.is_some()),
+/// Drivers report a window that is going away as a failed initialization of its swapchain.
+fn create_error(r: vk::Result) -> Error {
+    match r {
+        vk::Result::ERROR_INITIALIZATION_FAILED => SurfaceFault::Lost.into(),
+        r => r.into(),
+    }
+}
+
+/// Whether a swapchain of `size` fits the window now.
+fn fits(caps: &vk::SurfaceCapabilitiesKHR, size: [u32; 2]) -> Result<(), SurfaceFault> {
+    let [width, height] = size;
+    let now = caps.current_extent;
+    if now.width != u32::MAX {
+        return if now.width == 0 || now.height == 0 {
+            Err(SurfaceFault::Occluded)
+        } else if (now.width, now.height) == (width, height) {
+            Ok(())
+        } else {
+            Err(SurfaceFault::Outdated)
+        };
+    }
+    // The swapchain chooses the size, within bounds.
+    let (least, most) = (caps.min_image_extent, caps.max_image_extent);
+    let inside = width >= least.width
+        && height >= least.height
+        && width <= most.width
+        && height <= most.height;
+    if inside {
+        Ok(())
+    } else {
+        Err(SurfaceFault::Configuration)
+    }
+}
+
+/// One image more than may be queued, within what the surface allows.
+fn image_count(caps: &vk::SurfaceCapabilitiesKHR, latency: u32) -> u32 {
+    let most = match caps.max_image_count {
+        0 => u32::MAX,
+        n => n,
+    };
+    latency
+        .saturating_add(1)
+        .min(most)
+        .max(caps.min_image_count)
+}
+
+fn usages(flags: vk::ImageUsageFlags) -> ImageUse {
+    use vk::ImageUsageFlags as U;
+    ImageUse::new(
+        flags.contains(U::TRANSFER_SRC),
+        flags.contains(U::TRANSFER_DST),
+        flags.contains(U::SAMPLED),
+        flags.contains(U::STORAGE),
+        flags.contains(U::COLOR_ATTACHMENT),
     )
 }
 
-fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Option<(SurfaceFormat, vk::SurfaceFormatKHR)> {
-    SurfaceFormat::ORDER.iter().find_map(|(kind, raw)| {
-        formats
-            .iter()
-            .find(|f| f.format == *raw && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
-            .map(|f| (*kind, *f))
-    })
-}
-
-fn pick_mode(vsync: bool, offered: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    let order: &[vk::PresentModeKHR] = if vsync {
-        &[vk::PresentModeKHR::FIFO]
-    } else {
-        &[
-            vk::PresentModeKHR::MAILBOX,
-            vk::PresentModeKHR::IMMEDIATE,
-            vk::PresentModeKHR::FIFO,
-        ]
-    };
-    order
-        .iter()
-        .copied()
-        .find(|m| offered.contains(m))
-        .unwrap_or(vk::PresentModeKHR::FIFO)
-}
-
-/// Pick the swapchain extent: a fixed window extent wins, a free one takes the request.
-fn pick_extent(
-    caps: &vk::SurfaceCapabilitiesKHR,
-    w: u32,
-    h: u32,
-) -> Result<(u32, u32), SurfaceFault> {
-    let cur = caps.current_extent;
-    let (x, y) = if cur.width == u32::MAX {
-        (
-            bounded(w, caps.min_image_extent.width, caps.max_image_extent.width),
-            bounded(
-                h,
-                caps.min_image_extent.height,
-                caps.max_image_extent.height,
-            ),
-        )
-    } else {
-        (cur.width, cur.height)
-    };
-    if x == 0 || y == 0 {
-        return Err(SurfaceFault::ZeroExtent);
+fn usage_flags(usage: ImageUse) -> vk::ImageUsageFlags {
+    use vk::ImageUsageFlags as U;
+    let mut flags = NEEDED;
+    for (used, flag) in [
+        (usage.copy_src, U::TRANSFER_SRC),
+        (usage.sampled, U::SAMPLED),
+        (usage.storage, U::STORAGE),
+    ] {
+        if used {
+            flags |= flag;
+        }
     }
-    Ok((x, y))
+    flags
 }
 
-/// `v` limited to `[lo, hi]` without panicking on inconsistent driver limits (`hi < lo` wins
-/// for `lo`) and never below one.
-fn bounded(v: u32, lo: u32, hi: u32) -> u32 {
-    v.max(lo).min(hi.max(lo)).max(1)
-}
+/// Every swapchain image has these usages: the default view needs one a view can have, and an
+/// image nobody wrote is zeroed.
+const NEEDED: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
 
-fn pick_images(caps: &vk::SurfaceCapabilitiesKHR, wanted: u32) -> Result<u32, SurfaceFault> {
-    let lo = caps.min_image_count.max(1);
-    let hi = if caps.max_image_count == 0 {
-        MAX_IMAGES
-    } else {
-        caps.max_image_count.min(MAX_IMAGES)
-    };
-    if lo > hi {
-        return Err(SurfaceFault::ImageCount);
+fn formats(offered: &[vk::SurfaceFormatKHR]) -> Vec<TexelFormat> {
+    use TexelFormat as F;
+    let known = [
+        F::Bgra8UnormSrgb,
+        F::Rgba8UnormSrgb,
+        F::Bgra8Unorm,
+        F::Rgba8Unorm,
+        F::Rgba16Float,
+    ];
+    let srgb = |f: &F| matches!(f, F::Bgra8UnormSrgb | F::Rgba8UnormSrgb);
+    let mut list: Vec<F> = Vec::with_capacity(known.len());
+    for o in offered {
+        if o.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            && let Some(f) = known.iter().find(|f| f.vk() == o.format)
+            && !list.contains(f)
+        {
+            list.push(*f);
+        }
     }
-    Ok(wanted.max(lo).min(hi))
-}
-
-struct Probe {
-    caps: vk::SurfaceCapabilitiesKHR,
-    formats: Vec<vk::SurfaceFormatKHR>,
-    modes: Vec<vk::PresentModeKHR>,
-    shared: bool,
+    list.sort_by_key(|f| !srgb(f));
+    list
 }
 
 impl Adapter {
-    fn runtime_surface(&self) -> Result<&ash::khr::surface::Instance, Error> {
-        self.runtime
+    #[allow(unsafe_code)]
+    fn surface_caps(&self, s: &Surface) -> Result<vk::SurfaceCapabilitiesKHR, Error> {
+        if !Arc::ptr_eq(&s.runtime, &self.runtime) {
+            return Err(Error::ForeignOwner);
+        }
+        let ext = self
+            .runtime
             .surface
             .as_ref()
-            .ok_or(Error::Surface(SurfaceFault::Unsupported))
+            .ok_or(SurfaceFault::Unsupported)?;
+        // SAFETY: live physical device and surface of one instance, which the runtime keeps.
+        Ok(unsafe { ext.get_physical_device_surface_capabilities(self.physical, s.raw) }?)
     }
 
-    /// Create a surface for a window that outlives it through the `Arc`. The adapter must
-    /// come from [`crate::Loader::try_presentation_adapters`].
-    pub fn create_surface<W>(&self, window: Arc<W>) -> Result<Surface, Error>
-    where
-        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
-    {
-        self.runtime_surface()?;
-        let display = window
-            .display_handle()
-            .map_err(|_| Error::Surface(SurfaceFault::Handle))?
-            .as_raw();
-        let handle = window
-            .window_handle()
-            .map_err(|_| Error::Surface(SurfaceFault::Handle))?
-            .as_raw();
-        let raw = make_surface(&self.runtime, display, handle)?;
-        Ok(Surface(Arc::new(SurfaceInner {
-            runtime: self.runtime.clone(),
-            raw,
-            owner: Mutex::new(None),
-            _window: window,
-        })))
-    }
-
-    fn check_surface(&self, s: &Surface) -> Result<(), Error> {
-        if Arc::ptr_eq(&s.0.runtime, &self.runtime) {
-            Ok(())
-        } else {
-            Err(Error::ForeignOwner)
-        }
-    }
-
+    /// What the surface offers here. Fails with [`Error::ForeignOwner`] for a surface of
+    /// another [`Instance`], and with [`SurfaceFault::QueueFamily`],
+    /// [`SurfaceFault::Unsupported`] when the adapter cannot present to it: one queue family
+    /// does graphics, compute and presentation.
     #[allow(unsafe_code)]
-    fn probe(&self, s: &Surface) -> Result<Probe, Error> {
-        self.check_surface(s)?;
-        let ext = self.runtime_surface()?;
-        let (p, raw, fam) = (self.physical, s.0.raw, self.family);
-        // SAFETY: live physical device and surface of one instance, the runtime keeps both
-        // alive, outputs are owned vectors.
+    pub fn surface_support(&self, s: &Surface) -> Result<SurfaceSupport, Error> {
+        if !Arc::ptr_eq(&s.runtime, &self.runtime) {
+            return Err(Error::ForeignOwner);
+        }
+        let ext = self
+            .runtime
+            .surface
+            .as_ref()
+            .filter(|_| self.swapchain)
+            .ok_or(SurfaceFault::Unsupported)?;
+        let (p, raw) = (self.physical, s.raw);
+        // SAFETY: as in `surface_caps`; the outputs are owned.
         unsafe {
-            Ok(Probe {
-                shared: ext.get_physical_device_surface_support(p, fam, raw)?,
-                caps: ext.get_physical_device_surface_capabilities(p, raw)?,
-                formats: ext.get_physical_device_surface_formats(p, raw)?,
-                modes: ext.get_physical_device_surface_present_modes(p, raw)?,
+            if !ext.get_physical_device_surface_support(p, self.family, raw)? {
+                return Err(SurfaceFault::QueueFamily.into());
+            }
+            let caps = self.surface_caps(s)?;
+            let formats = formats(&ext.get_physical_device_surface_formats(p, raw)?);
+            let modes = ext.get_physical_device_surface_present_modes(p, raw)?;
+            if formats.is_empty() || !caps.supported_usage_flags.contains(NEEDED) {
+                return Err(SurfaceFault::Unsupported.into());
+            }
+            let now = caps.current_extent;
+            Ok(SurfaceSupport {
+                formats,
+                modes: modes
+                    .iter()
+                    .filter_map(|m| PresentModeKind::of(*m))
+                    .collect(),
+                alphas: AlphaKind::ALL
+                    .into_iter()
+                    .filter(|a| caps.supported_composite_alpha.contains(a.raw()))
+                    .collect(),
+                usage: usages(caps.supported_usage_flags),
+                extent: (now.width != u32::MAX).then_some([now.width, now.height]),
             })
         }
-    }
-
-    /// Probe graphics and present support of the selected surface. The profile requires one
-    /// queue family for both, so any other combination is reported as
-    /// [`SurfaceFault::QueueFamily`].
-    pub fn surface_support(&self, s: &Surface) -> Result<SurfaceSupport, Error> {
-        let pr = self.probe(s)?;
-        if !pr.shared {
-            return Err(SurfaceFault::QueueFamily.into());
-        }
-        let usage = pr.caps.supported_usage_flags;
-        let cur = pr.caps.current_extent;
-        Ok(SurfaceSupport {
-            formats: SurfaceFormat::ORDER
-                .iter()
-                .filter(|(_, raw)| pr.formats.iter().any(|f| f.format == *raw))
-                .map(|(k, _)| *k)
-                .collect(),
-            modes: pr
-                .modes
-                .iter()
-                .filter_map(|m| PresentModeKind::of(*m))
-                .collect(),
-            min_images: pr.caps.min_image_count,
-            max_images: pr.caps.max_image_count,
-            extent: (cur.width != u32::MAX).then_some((cur.width, cur.height)),
-            transfer_dst: usage.contains(vk::ImageUsageFlags::TRANSFER_DST),
-            transfer_src: usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
-        })
-    }
-
-    /// Open a device that can present to the surface (graphics and present on one family).
-    #[allow(unsafe_code)]
-    pub fn open_presenting(&self, s: &Surface) -> Result<Device, Error> {
-        if !self.surface_support(s)?.transfer_dst {
-            return Err(SurfaceFault::Format.into());
-        }
-        // SAFETY: live physical device of this instance, owned output vector.
-        let have = unsafe {
-            self.runtime
-                .instance
-                .enumerate_device_extension_properties(self.physical)
-        }?;
-        if !have.iter().any(|e| {
-            e.extension_name_as_c_str()
-                .is_ok_and(|n| n == ash::khr::swapchain::NAME)
-        }) {
-            return Err(SurfaceFault::Unsupported.into());
-        }
-        self.open_profile(
-            super::TileFeatures::default(),
-            Default::default(),
-            false,
-            true,
-        )
     }
 }
 
 impl Device {
-    /// Unique identity of this device epoch. Frames and surface ownership carry it.
+    /// Unique identity of this device epoch.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    fn chain_mut(&mut self) -> Result<&mut Chain, Error> {
-        self.present
-            .chain
-            .as_mut()
-            .ok_or(Error::Surface(SurfaceFault::NotConfigured))
+    /// As [`Adapter::surface_support`], for the adapter of this device.
+    pub fn surface_support(&self, s: &Surface) -> Result<SurfaceSupport, Error> {
+        self.adapter.surface_support(s)
     }
 
-    /// Current window extent, `None` if the swapchain chooses. Zero sides mean minimized.
-    pub fn surface_extent(&self, s: &Surface) -> Result<Option<(u32, u32)>, Error> {
-        let pr = self.adapter.probe(s)?;
-        let c = pr.caps.current_extent;
-        Ok((c.width != u32::MAX).then_some((c.width, c.height)))
-    }
-
-    /// Create or replace this device's swapchain for the surface. The old swapchain is
-    /// retired once no frame is acquired and every submission that used it completed.
-    pub fn configure_surface(
-        &mut self,
-        s: &Surface,
-        cfg: &PresentConfig,
-    ) -> Result<SurfaceInfo, Error> {
+    /// Configure the surface for this device, or again. A swapchain it already has is replaced,
+    /// after a wait for the queue that used it; one of another device is taken over, with its
+    /// acquired frame, whether that device is lost, dropped or working.
+    ///
+    /// The window may have another size than the configuration, or none: then the swapchain
+    /// is created by the first acquire that finds the configured size, and until then acquiring
+    /// reports [`SurfaceFault::Outdated`] or [`SurfaceFault::Occluded`].
+    pub fn configure_surface(&mut self, s: &mut Surface, cfg: &SurfaceConfig) -> Result<(), Error> {
         self.run(|d| d.configure(s, cfg))
     }
 
-    fn configure(&mut self, s: &Surface, cfg: &PresentConfig) -> Result<SurfaceInfo, Error> {
-        self.retry_parked();
-        if self.present.stuck.len() >= MAX_PARKED {
+    fn configure(&mut self, s: &mut Surface, cfg: &SurfaceConfig) -> Result<(), Error> {
+        s.retry_parked();
+        if s.parked.len() >= MAX_PARKED {
             return Err(SurfaceFault::Parked.into());
         }
-        // One atomic step: two devices can never both own the surface.
-        let newly = s.0.claim(self.epoch)?;
-        let result = self.configure_claimed(s, cfg);
-        if result.is_err() && newly {
-            s.0.unclaim(self.epoch);
-        }
-        result
-    }
-
-    /// On failure after the swapchain creation call began, the previous swapchain is retired by
-    /// Vulkan whether or not creation succeeded, so the device is left without a swapchain
-    /// (`NotConfigured`) and the old one goes through retirement.
-    #[allow(unsafe_code)]
-    fn configure_claimed(
-        &mut self,
-        s: &Surface,
-        cfg: &PresentConfig,
-    ) -> Result<SurfaceInfo, Error> {
-        let loader = self
-            .present
-            .loader
-            .clone()
-            .ok_or(Error::Surface(SurfaceFault::Unsupported))?;
-        let pr = self.adapter.probe(s)?;
-        if !pr.shared {
-            return Err(SurfaceFault::QueueFamily.into());
-        }
-        if let Some(c) = &self.present.chain {
-            if !Arc::ptr_eq(&c.surface, &s.0) {
-                return Err(SurfaceFault::InUse.into());
-            }
-            if c.track.has_frame() {
-                return Err(SurfaceFault::FrameAcquired.into());
-            }
-        }
-        let usage = pr.caps.supported_usage_flags;
-        if !usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
-            return Err(SurfaceFault::Format.into());
-        }
-        // Frame serials never repeat across swapchains of one device.
-        if let Some(c) = &self.present.chain {
-            self.present.serial = self.present.serial.max(c.track.serial());
-        }
-        let probe = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let (kind, format) = pick_format(&pr.formats).ok_or(SurfaceFault::Format)?;
-        let (width, height) = pick_extent(&pr.caps, cfg.width, cfg.height)?;
-        let mode = pick_mode(cfg.vsync, &pr.modes);
-        let count = pick_images(&pr.caps, cfg.images)?;
-        let alpha = [
-            vk::CompositeAlphaFlagsKHR::OPAQUE,
-            vk::CompositeAlphaFlagsKHR::INHERIT,
-            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
-        ]
-        .into_iter()
-        .find(|a| pr.caps.supported_composite_alpha.contains(*a))
-        .ok_or(SurfaceFault::Format)?;
-        let mut image_usage = vk::ImageUsageFlags::TRANSFER_DST;
-        if probe {
-            image_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        let old = self
-            .present
-            .chain
+        let own = s
+            .configured
             .as_ref()
-            .map_or(vk::SwapchainKHR::null(), |c| c.raw);
-        let info = vk::SwapchainCreateInfoKHR::default()
-            .surface(s.0.raw)
-            .min_image_count(count)
-            .image_format(format.format)
-            .image_color_space(format.color_space)
-            .image_extent(vk::Extent2D { width, height })
-            .image_array_layers(1)
-            .image_usage(image_usage)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(pr.caps.current_transform)
-            .composite_alpha(alpha)
-            .present_mode(mode)
-            .clipped(true)
-            .old_swapchain(old);
-        // SAFETY: surface and device share the instance, the surface is not owned by another
-        // swapchain (checked above), the old swapchain is this device's and retired by this
-        // call, descriptor borrows live through the call.
-        let created = unsafe { loader.create_swapchain(&info, None) };
-        let raw = match created {
-            Ok(raw) => raw,
-            Err(e) => {
-                self.drop_retired_by_failure();
-                return Err(e.into());
-            }
-        };
-        let mut chain = Chain {
-            surface: s.0.clone(),
-            loader: loader.clone(),
-            raw,
-            images: Vec::new(),
-            acquire: Vec::new(),
-            done: Vec::new(),
-            info: SurfaceInfo {
-                format: kind,
-                width,
-                height,
-                mode: PresentModeKind::of(mode).unwrap_or(PresentModeKind::Fifo),
-                images: 0,
-                probe,
-            },
-            track: Tracker::new(0, self.present.serial),
-            owned: false,
-        };
-        if let Err(e) = self.populate(&mut chain) {
-            // The new chain never reached the presentation engine's use, destroy it at once.
-            chain.destroy(&self.raw);
-            self.drop_retired_by_failure();
-            return Err(e);
+            .is_some_and(|c| Arc::ptr_eq(&c.core, &self.raw));
+        if own && self.has_frame(s) {
+            return Err(SurfaceFault::FrameAcquired.into());
         }
-        // The old swapchain is retired by the creation call. Destroy it once safe.
-        let retired = self.present.chain.replace(chain);
-        if let Some(old) = retired {
-            self.retire_chain(old);
-        }
-        if probe && self.present.probe.is_none() {
-            // Best effort: a missing probe never blocks presentation.
-            self.present.probe = self.allocate(64).ok();
-        }
-        let chain = self.chain_mut()?;
-        chain.owned = true;
-        Ok(chain.info.clone())
-    }
-
-    /// Creation failed after Vulkan retired the previous swapchain: take it out of service.
-    fn drop_retired_by_failure(&mut self) {
-        if let Some(old) = self.present.chain.take() {
-            self.retire_chain(old);
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn populate(&self, chain: &mut Chain) -> Result<(), Error> {
-        // SAFETY: the swapchain was just created by this loader and device.
-        chain.images = unsafe { chain.loader.get_swapchain_images(chain.raw) }?;
-        let n = chain.images.len();
-        chain.info.images = n as u32;
-        chain.track = Tracker::new(n, self.present.serial);
-        for list in 0..2 {
-            for _ in 0..n {
-                // SAFETY: device is live; the chain owns the semaphore and destroys it on
-                // every path, including partial construction.
-                let sem = unsafe {
-                    self.raw
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                }?;
-                if list == 0 {
-                    chain.acquire.push(sem)
-                } else {
-                    chain.done.push(sem)
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Try to destroy a chain: needs every accepted submission complete, no acquired frame and
-    /// a drained queue (presents have no fences). Folds its serial either way.
-    #[allow(unsafe_code)]
-    fn try_retire(&mut self, old: &mut Chain) -> bool {
-        self.present.serial = self.present.serial.max(old.track.serial());
-        let waited = self.submitted <= self.completed || self.poll(Some(self.submitted)).is_ok();
-        let proved = waited
-            && old.track.can_retire(self.completed)
-            // SAFETY: only this device's single queue ever submitted or presented.
-            && retired(unsafe { self.raw.queue_wait_idle(self.queue) });
-        if proved {
-            old.destroy(&self.raw);
-        }
-        proved
-    }
-
-    /// Destroy a replaced chain when its use is provably over, else park it. `configure`
-    /// guarantees room before it starts, so parking never overflows.
-    fn retire_chain(&mut self, mut old: Chain) {
-        if !self.try_retire(&mut old) {
-            if self.present.stuck.len() < MAX_PARKED {
-                self.present.stuck.push(old);
-            } else {
-                // Unreachable through the public API; leak rather than free a chain in use.
-                std::mem::forget(old);
-            }
-        }
-    }
-
-    /// Retry parked chains; called before configure and acquire.
-    fn retry_parked(&mut self) {
-        let parked = std::mem::take(&mut self.present.stuck);
-        for mut c in parked {
-            if !self.try_retire(&mut c) {
-                self.present.stuck.push(c);
-            }
-        }
-    }
-
-    /// Consume an acquired frame's acquire semaphore so the swapchain can be destroyed. The
-    /// image is kept by the application as after a discard. Not an error when nothing is
-    /// acquired.
-    pub(crate) fn settle_frame(&mut self) -> Result<(), Error> {
-        let Some(c) = self.present.chain.as_ref().and_then(|c| c.track.current()) else {
-            return Ok(());
-        };
-        let value = if c.sem.is_some() {
-            self.submit_consume(c)?
+        self.check_config(s, cfg)?;
+        // The previous swapchain is only of use for the next one on the same device.
+        let old = if own {
+            s.configured.take().and_then(|c| c.chain)
         } else {
-            0
+            s.unconfigure();
+            None
         };
-        self.chain_mut()?.track.submitted(c.serial, value, true)?;
+        let made = self.create_chain(s, cfg, old.as_ref());
+        if let Some(old) = old {
+            // Views and framebuffers of the old images first; a failure leaves them to the
+            // next submission that completes.
+            self.release_swapped(&old.textures);
+            if self.submitted > self.completed {
+                let _ = self.poll(Some(self.submitted));
+            }
+            s.retire(self.raw.clone(), old.id);
+        }
+        let chain = match made {
+            Ok(chain) => Some(chain),
+            Err(Error::Surface(SurfaceFault::Outdated | SurfaceFault::Occluded)) => None,
+            Err(e) => return Err(e),
+        };
+        s.configured = Some(Configured {
+            core: self.raw.clone(),
+            config: *cfg,
+            chain,
+        });
         Ok(())
     }
 
-    /// Acquire the next image. `timeout_ns` zero polls without waiting.
-    pub fn acquire_frame(&mut self, timeout_ns: u64) -> Result<Frame, Error> {
-        self.run(|d| d.acquire(timeout_ns))
+    fn has_frame(&self, s: &Surface) -> bool {
+        s.configured
+            .as_ref()
+            .and_then(|c| c.chain.as_ref())
+            .is_some_and(|c| {
+                self.raw
+                    .queue()
+                    .chain(c.id)
+                    .is_ok_and(|c| c.track.current.is_some())
+            })
     }
 
+    /// Everything but the size, which can change at any time.
     #[allow(unsafe_code)]
-    fn acquire(&mut self, timeout_ns: u64) -> Result<Frame, Error> {
-        if !self.present.stuck.is_empty() {
-            self.retry_parked();
+    fn check_config(&self, s: &Surface, cfg: &SurfaceConfig) -> Result<(), Error> {
+        let have = self.adapter.surface_support(s)?;
+        let within = |a: bool, b: bool| !a || b;
+        let (want, can) = (cfg.usage, have.usage);
+        let [width, height] = cfg.size;
+        let side = self.adapter.props.limits.max_image_dimension2_d;
+        let ok = have.formats.contains(&cfg.format)
+            && have.modes.contains(&cfg.mode)
+            && have.alphas.contains(&cfg.alpha)
+            && within(want.copy_src, can.copy_src)
+            && within(want.sampled, can.sampled)
+            && within(want.storage, can.storage)
+            && (1..=side).contains(&width)
+            && (1..=side).contains(&height);
+        if !ok {
+            return Err(SurfaceFault::Configuration.into());
         }
-        let epoch = self.epoch;
-        let (sem_at, until) = {
-            let chain = self.chain_mut()?;
-            if chain.track.held().is_some() {
-                let c = chain.track.reacquire_held()?;
-                return Ok(Frame {
-                    epoch,
-                    serial: c.serial,
-                    image: c.image,
-                    suboptimal: false,
-                });
-            }
-            chain.track.reserve()?
+        // SAFETY: a live adapter of this instance, core formats and usages.
+        let format = unsafe {
+            self.adapter
+                .runtime
+                .instance
+                .get_physical_device_image_format_properties(
+                    self.adapter.physical,
+                    cfg.format.vk(),
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage_flags(cfg.usage),
+                    vk::ImageCreateFlags::empty(),
+                )
         };
-        if until > self.completed {
-            self.poll(Some(until))?;
-        }
-        let chain = self.chain_mut()?;
-        let sem = *chain.acquire.get(sem_at).ok_or(Error::Invalid)?;
-        // SAFETY: the swapchain and the unsignaled acquire semaphore (its previous wait
-        // completed on the timeline) belong to this device, no fence is used.
-        let got = unsafe {
-            chain
-                .loader
-                .acquire_next_image(chain.raw, timeout_ns, sem, vk::Fence::null())
-        };
-        let (image, suboptimal) = got.map_err(acquire_error)?;
-        let c = chain.track.acquired(image, sem_at)?;
-        Ok(Frame {
-            epoch,
-            serial: c.serial,
-            image,
-            suboptimal,
-        })
-    }
-
-    fn frame(&mut self, f: Frame) -> Result<Current, Error> {
-        if f.epoch != self.epoch {
-            return Err(SurfaceFault::StaleFrame.into());
-        }
-        Ok(self.chain_mut()?.track.check(f.serial)?)
-    }
-
-    /// Return an acquired frame without presenting it. The image stays with the application
-    /// and the next acquire returns it.
-    pub fn discard_frame(&mut self, f: Frame) -> Result<(), Error> {
-        self.run(|d| {
-            let c = d.frame(f)?;
-            let value = d.submit_consume(c)?;
-            d.chain_mut()?.track.submitted(f.serial, value, true)?;
-            Ok(())
-        })
-    }
-
-    /// Clear the frame's image to `rgba`, then present it. With a probe the first texel is
-    /// copied for [`Device::frame_probe`]. The frame is consumed even on `Outdated`.
-    pub fn present_clear(&mut self, f: Frame, rgba: [f32; 4]) -> Result<Presented, Error> {
-        self.run(|d| d.present_inner(f, rgba))
-    }
-
-    #[allow(unsafe_code)]
-    fn present_inner(&mut self, f: Frame, rgba: [f32; 4]) -> Result<Presented, Error> {
-        let c = self.frame(f)?;
-        let probe = self
-            .present
-            .probe
-            .filter(|_| self.present.chain.as_ref().is_some_and(|c| c.info.probe))
-            .and_then(|id| self.buffers.get(&id).map(|b| (id, b.raw)));
-        let value = self.submit_draw(c, probe, rgba)?;
-        let queue = self.queue;
-        let chain = self.chain_mut()?;
-        chain.track.submitted(f.serial, value, false)?;
-        let wait = [*chain.done.get(c.image as usize).ok_or(Error::Invalid)?];
-        let chains = [chain.raw];
-        let indices = [c.image];
-        let info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&wait)
-            .swapchains(&chains)
-            .image_indices(&indices);
-        // SAFETY: the render-finished semaphore is signaled by the submission just accepted,
-        // the image was acquired from this swapchain and its ownership returns to the engine.
-        let presented = unsafe { chain.loader.queue_present(queue, &info) };
-        match presented {
-            Ok(suboptimal) => Ok(Presented {
-                submission: value,
-                suboptimal,
-            }),
+        match format {
+            Ok(_) => Ok(()),
+            // The surface's usages do not hold for each of its formats (storage and sRGB).
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Err(SurfaceFault::Configuration.into()),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Consume the frame's acquire semaphore without touching the image: an empty submission
-    /// that waits it and signals the timeline only.
+    /// Create a swapchain and its table entries. Vulkan retires `old` even on failure.
     #[allow(unsafe_code)]
-    fn submit_consume(&mut self, c: Current) -> Result<u64, Error> {
-        let index = self.submitted.checked_add(1).ok_or(Error::Invalid)?;
-        let wait = {
-            let chain = self.chain_mut()?;
-            c.sem.and_then(|s| chain.acquire.get(s).copied())
-        };
-        let (waits, stages, wait_values, n) = wait_arrays(wait);
-        let (waits, stages, wait_values) = (
-            waits.get(..n).unwrap_or(&[]),
-            stages.get(..n).unwrap_or(&[]),
-            wait_values.get(..n).unwrap_or(&[]),
-        );
-        let signals = [self.semaphore];
-        let signal_values = [index];
-        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(wait_values)
-            .signal_semaphore_values(&signal_values);
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(waits)
-            .wait_dst_stage_mask(stages)
-            .signal_semaphores(&signals)
-            .push_next(&mut timeline);
-        // SAFETY: the semaphore was signaled by the acquire of this frame and is waited
-        // exactly once here, no commands, matching wait and signal arrays on the one queue.
-        unsafe {
-            self.raw
-                .queue_submit(self.queue, &[submit], vk::Fence::null())
-        }?;
-        self.submitted = index;
-        Ok(index)
-    }
-
-    /// Record, submit and return the timeline index. Waits the acquire semaphore if any,
-    /// signals the image's render-finished semaphore.
-    #[allow(unsafe_code)]
-    fn submit_draw(
+    fn create_chain(
         &mut self,
-        c: Current,
-        probe: Option<(u64, vk::Buffer)>,
-        rgba: [f32; 4],
-    ) -> Result<u64, Error> {
-        let index = self.submitted.checked_add(1).ok_or(Error::Invalid)?;
-        let (image, done, wait) = {
-            let chain = self.chain_mut()?;
-            (
-                *chain.images.get(c.image as usize).ok_or(Error::Invalid)?,
-                *chain.done.get(c.image as usize).ok_or(Error::Invalid)?,
-                c.sem.and_then(|s| chain.acquire.get(s).copied()),
-            )
+        s: &Surface,
+        cfg: &SurfaceConfig,
+        old: Option<&Linked>,
+    ) -> Result<Linked, Error> {
+        let core = self.raw.clone();
+        let loader = core.swapchain.as_ref().ok_or(SurfaceFault::Unsupported)?;
+        let caps = self.adapter.surface_caps(s)?;
+        fits(&caps, cfg.size)?;
+        let identity = vk::SurfaceTransformFlagsKHR::IDENTITY;
+        let transform = if caps.supported_transforms.contains(identity) {
+            identity
+        } else {
+            caps.current_transform
         };
-        let at = self
-            .slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| s.until)
-            .map(|(i, _)| i)
-            .ok_or(Error::Invalid)?;
-        let until = self.slots.get(at).ok_or(Error::Invalid)?.until;
-        if until > self.completed {
-            self.poll(Some(until))?;
-        }
-        let slot = self.slots.get(at).ok_or(Error::Invalid)?;
-        let (pool, cmd) = (slot.pool, slot.cmd);
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let barrier = |old, new, src, dst| {
-            vk::ImageMemoryBarrier::default()
-                .old_layout(old)
-                .new_layout(new)
-                .src_access_mask(src)
-                .dst_access_mask(dst)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(range)
+        let [width, height] = cfg.size;
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(s.raw)
+            .min_image_count(image_count(&caps, cfg.latency))
+            .image_format(cfg.format.vk())
+            .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .image_extent(vk::Extent2D { width, height })
+            .image_array_layers(1)
+            .image_usage(usage_flags(cfg.usage))
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(transform)
+            .composite_alpha(cfg.alpha.raw())
+            .present_mode(cfg.mode.raw())
+            .clipped(true)
+            .old_swapchain(old.map_or(vk::SwapchainKHR::null(), |c| c.raw));
+        let id = next_id(&NEXT)?;
+        // Room first, so that the chain is in the list as soon as it exists.
+        let mut queue = core.queue();
+        queue.chains.try_reserve(1).map_err(|_| Error::Memory(0))?;
+        // SAFETY: surface and device share the instance and the caller holds the surface
+        // exclusively. Its only other live swapchain is `old`, of this device. Format, usage,
+        // modes and size were checked against the surface; the size can still change before
+        // the call, which drivers answer with an error or an outdated swapchain.
+        let raw = unsafe { loader.create_swapchain(&info, None) }.map_err(create_error)?;
+        let mut chain = Chain {
+            id,
+            raw,
+            acquire: Vec::new(),
+            done: Vec::new(),
+            track: Tracker::default(),
+            pool: vk::CommandPool::null(),
+            fills: Vec::new(),
+            timeline: vk::Semaphore::null(),
+            filled: 0,
+            broken: false,
         };
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        let transfer = vk::PipelineStageFlags::TRANSFER;
-        let none = vk::AccessFlags::empty();
-        let write = vk::AccessFlags::TRANSFER_WRITE;
-        let read = vk::AccessFlags::TRANSFER_READ;
-        let color = vk::ClearColorValue { float32: rgba };
-        let (waits, wait_stages, wait_values, n) = wait_arrays(wait);
-        let (waits, wait_stages, wait_values) = (
-            waits.get(..n).unwrap_or(&[]),
-            wait_stages.get(..n).unwrap_or(&[]),
-            wait_values.get(..n).unwrap_or(&[]),
-        );
-        let signals = [self.semaphore, done];
-        let signal_values = [index, 0];
-        let commands = [cmd];
-        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(wait_values)
-            .signal_semaphore_values(&signal_values);
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(waits)
-            .wait_dst_stage_mask(wait_stages)
-            .command_buffers(&commands)
-            .signal_semaphores(&signals)
-            .push_next(&mut timeline);
-        let host = [vk::MemoryBarrier::default()
-            .src_access_mask(write)
-            .dst_access_mask(vk::AccessFlags::HOST_READ)];
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .layer_count(1),
-            )
-            .image_extent(vk::Extent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            });
-        let d = &self.raw;
-        // SAFETY: the slot's previous submission completed (timeline), so its pool resets.
-        // The image is acquired by this frame (owned by the application), the layout starts
-        // undefined, ends in present layout, every barrier names the whole single mip image.
-        // The acquire wait stage covers the first transition. The probe buffer is a live
-        // device buffer of 64 bytes retained through this submission, its copy covers one
-        // texel and a host barrier publishes it. Signal arrays match their value arrays.
-        unsafe {
-            d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
-            d.begin_command_buffer(cmd, &begin)?;
-            d.cmd_pipeline_barrier(
-                cmd,
-                transfer,
-                transfer,
-                vk::DependencyFlags::empty(),
-                // Order this copy's probe write after the previous submission's.
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(write)
-                    .dst_access_mask(write)],
-                &[],
-                &[barrier(
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    none,
-                    write,
-                )],
-            );
-            d.cmd_clear_color_image(
-                cmd,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &color,
-                &[range],
-            );
-            let mut last = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-            if let Some((_, buffer)) = probe {
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    transfer,
-                    transfer,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier(
-                        last,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        write,
-                        read,
-                    )],
-                );
-                last = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                d.cmd_copy_image_to_buffer(cmd, image, last, buffer, &[region]);
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    transfer,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &host,
-                    &[],
-                    &[],
-                );
+        let filled = (|| {
+            // SAFETY: the swapchain this loader just created.
+            let images = unsafe { loader.get_swapchain_images(raw) }?;
+            core.populate(&mut chain, &images, self.adapter.family)?;
+            Ok::<_, Error>(images)
+        })();
+        let images = match filled {
+            Ok(images) => images,
+            Err(e) => {
+                // SAFETY: never submitted, presented or acquired from.
+                unsafe { chain.destroy(&core.raw, loader) };
+                return Err(e);
             }
-            d.cmd_pipeline_barrier(
-                cmd,
-                transfer,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    last,
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    if probe.is_some() { read } else { write },
-                    none,
-                )],
-            );
-            d.end_command_buffer(cmd)?;
-            d.queue_submit(self.queue, &[submit], vk::Fence::null())?;
-        }
-        if let Some(slot) = self.slots.get_mut(at) {
-            slot.until = index;
-        }
-        self.submitted = index;
-        if let Some((id, _)) = probe
-            && let Some(b) = self.buffers.get_mut(&id)
-        {
-            b.last = index;
-        }
-        Ok(index)
-    }
-
-    /// The first texel of the last presented frame as stored in the swapchain format's
-    /// byte order. `None` without a probe. Waits for the submission.
-    pub fn frame_probe(&mut self) -> Result<Option<[u8; 4]>, Error> {
-        let Some(id) = self.present.probe else {
-            return Ok(None);
         };
-        if self.present.chain.as_ref().is_none_or(|c| !c.info.probe) {
-            return Ok(None);
+        queue.chains.push(chain);
+        let surfaces = queue.chains.len();
+        drop(queue);
+        let mut linked = Linked {
+            id,
+            raw,
+            textures: Vec::with_capacity(images.len()),
+        };
+        let spec = TextureSpec::new(
+            ImageKind::D2,
+            cfg.format,
+            [width, height, 1],
+            1,
+            1,
+            ImageUse {
+                attachment: true,
+                ..cfg.usage
+            },
+        );
+        let entered = (|| {
+            self.dispatch.textures.gates.reserve(surfaces)?;
+            for (image, raw) in images.into_iter().enumerate() {
+                let entry = self.adopt_image(raw, &spec, Swapped { chain: id, image })?;
+                linked.textures.push(entry);
+            }
+            Ok(())
+        })();
+        if let Err(e) = entered {
+            self.release_swapped(&linked.textures);
+            // Nothing used it, so only a failing driver keeps it, for the device's teardown.
+            let _ = core.retire_chain(id);
+            return Err(e);
         }
-        let bytes = self.read(id, 0, 4)?;
-        Ok(bytes.as_slice().try_into().ok())
+        Ok(linked)
     }
 
-    /// Destroy this device's swapchain and give the surface back. Drains the queue first.
-    /// Use it before a new device takes the surface over, or after the surface was lost.
+    /// Acquire the next image, waiting at most `timeout_ns`. Its contents are undefined until
+    /// written, and read as zero.
+    pub fn acquire_frame(&mut self, s: &mut Surface, timeout_ns: u64) -> Result<Frame, Error> {
+        self.run(|d| d.acquire(s, timeout_ns))
+    }
+
     #[allow(unsafe_code)]
-    pub fn release_surface(&mut self) -> Result<(), Error> {
-        // An acquired frame holds a pending acquire-semaphore signal that draining the queue
-        // does not cover: consume it first. A lost device has no pending work.
-        match self.settle_frame() {
-            Ok(()) | Err(Error::Lost) => {}
-            Err(e) => return Err(e),
+    fn acquire(&mut self, s: &mut Surface, timeout_ns: u64) -> Result<Frame, Error> {
+        let configured = s.of(self)?;
+        if configured.chain.is_none() {
+            let config = configured.config;
+            let chain = self.create_chain(s, &config, None)?;
+            s.of(self)?.chain = Some(chain);
         }
-        // SAFETY: only this device's single queue ever used the swapchain. Loss counts as
-        // drained; any other failure keeps the chain and reports it.
-        let drained = unsafe { self.raw.queue_wait_idle(self.queue) };
-        if !retired(drained) {
-            return Err(Error::from(drained.err().unwrap_or(vk::Result::SUCCESS)));
-        }
-        self.present.destroy(&self.raw);
-        Ok(())
+        let core = self.raw.clone();
+        let loader = core.swapchain.as_ref().ok_or(SurfaceFault::Unsupported)?;
+        let id = s
+            .of(self)?
+            .chain
+            .as_ref()
+            .ok_or(SurfaceFault::NotConfigured)?
+            .id;
+        let (raw, semaphore, busy, timeline, held) = {
+            let mut queue = core.queue();
+            let chain = queue.chain(id).map_err(|_| SurfaceFault::Outdated)?;
+            let (at, busy) = chain.track.reserve()?;
+            if chain.broken {
+                return Err(SurfaceFault::Outdated.into());
+            }
+            let semaphore = chain.semaphore(0, Pending::Acquire(at))?;
+            let held = chain.track.held.is_some();
+            (chain.raw, semaphore, busy, chain.timeline, held)
+        };
+        let (image, suboptimal) = if held {
+            // No acquire tells whether the window changed since the frame was discarded.
+            let size = s.of(self)?.config.size;
+            fits(&self.adapter.surface_caps(s)?, size)?;
+            let image = core.queue().chain(id)?.track.reacquire();
+            (image.ok_or(SurfaceFault::NoFrame)?, false)
+        } else {
+            match busy {
+                Busy::Queue(index) if index > self.completed => {
+                    self.poll(Some(index))?;
+                }
+                Busy::Fill(value) => core.wait_fill(timeline, value)?,
+                _ => {}
+            }
+            // SAFETY: the swapchain and an unsignaled semaphore without pending uses (waited
+            // above) of this device. `s` is borrowed exclusively, so nobody retires or
+            // acquires from the swapchain meanwhile, and the queue is not involved.
+            let got =
+                unsafe { loader.acquire_next_image(raw, timeout_ns, semaphore, vk::Fence::null()) };
+            let (image, suboptimal) = got.map_err(acquire_error)?;
+            let image = usize::try_from(image).map_err(|_| Error::Invalid)?;
+            core.queue().chain(id)?.track.acquired(image)?;
+            (image, suboptimal)
+        };
+        let (texture, view) = s
+            .of(self)?
+            .chain
+            .as_ref()
+            .and_then(|c| c.textures.get(image))
+            .copied()
+            .ok_or(Error::Invalid)?;
+        self.dispatch.textures.renew(texture);
+        Ok(Frame {
+            texture,
+            view,
+            suboptimal,
+        })
     }
 
-    /// Whether this device has a swapchain.
-    pub fn has_swapchain(&self) -> bool {
-        self.present.chain.is_some()
+    /// Return the acquired frame without presenting it. The image stays with the surface and
+    /// the next acquire returns it.
+    pub fn discard_frame(&mut self, s: &mut Surface) -> Result<(), Error> {
+        self.run(|d| {
+            let id = s.of(d)?.chain.as_ref().ok_or(SurfaceFault::NoFrame)?.id;
+            Ok(d.raw.queue().chain(id)?.track.discard()?)
+        })
     }
 
-    /// Chains parked after an inconclusive drain, for diagnostics.
-    pub fn parked_swapchains(&self) -> usize {
-        self.present.stuck.len()
+    /// Present the acquired frame after every submission that used it; an image none of them
+    /// wrote is shown as zero. Returns whether the swapchain still matches the window: a
+    /// window that changed or went away is no error here, and the next acquire reports it.
+    /// The frame ends in any case.
+    #[allow(unsafe_code)]
+    pub fn present_frame(&mut self, s: &mut Surface) -> Result<bool, Error> {
+        self.run(|d| {
+            let id = s.of(d)?.chain.as_ref().ok_or(SurfaceFault::NoFrame)?.id;
+            let core = d.raw.clone();
+            let loader = core.swapchain.as_ref().ok_or(SurfaceFault::Unsupported)?;
+            let mut queue = core.queue();
+            let raw = queue.raw;
+            let chain = queue.chain(id)?;
+            let current = chain.track.current.ok_or(SurfaceFault::NoFrame)?;
+            if !current.used
+                && let Err(e) = core.fill(raw, chain, current.image)
+            {
+                // The frame ends all the same; the next acquire returns its image.
+                chain.track.discard()?;
+                return Err(e);
+            }
+            let current = chain.track.current.take().ok_or(SurfaceFault::NoFrame)?;
+            let waits = [chain.semaphore(current.image, current.pending)?];
+            let chains = [chain.raw];
+            let indices = [u32::try_from(current.image).map_err(|_| Error::Invalid)?];
+            let info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&waits)
+                .swapchains(&chains)
+                .image_indices(&indices);
+            // SAFETY: the queue is locked. The last submission that used the image left it in
+            // the present layout and signals the semaphore, which nothing else waits for. The
+            // image was acquired from this swapchain and its ownership ends here.
+            match unsafe { loader.queue_present(raw, &info) } {
+                Ok(suboptimal) => Ok(!suboptimal),
+                // The semaphore wait and the release of the image happen all the same.
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                    Ok(false)
+                }
+                Err(e) => {
+                    chain.broken = true;
+                    Err(e.into())
+                }
+            }
+        })
+    }
+
+    /// Release the table entries of swapchain images. Uses still in flight keep the views.
+    fn release_swapped(&mut self, entries: &[(u64, u64)]) {
+        for (texture, _) in entries {
+            self.release_adopted(*texture);
+        }
+        self.retire_images();
     }
 }
 
@@ -1421,160 +1519,215 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_semaphore_reuse_and_retirement() -> Result<(), SurfaceFault> {
-        let mut t = Tracker::new(3, 0);
-        assert_eq!(t.reserve()?, (0, 0));
-        let a = t.acquired(1, 0)?;
+    fn semaphores_are_reused_only_when_free() -> Result<(), SurfaceFault> {
+        let mut t = Tracker::new(3);
+        assert_eq!(t.reserve()?, (0, Busy::Free));
+        t.acquired(1)?;
         // One acquired frame at a time.
         assert_eq!(t.reserve(), Err(SurfaceFault::FrameAcquired));
-        assert_eq!(t.acquired(2, 1), Err(SurfaceFault::FrameAcquired));
-        assert!(!t.can_retire(u64::MAX));
-        assert_eq!(t.check(a.serial + 1), Err(SurfaceFault::StaleFrame));
-        t.submitted(a.serial, 5, false)?;
-        assert_eq!(t.check(a.serial), Err(SurfaceFault::NoFrame));
-        // Semaphore 0 is busy until value 5, the others are free.
-        assert_eq!(t.reserve()?, (1, 0));
-        let b = t.acquired(0, 1)?;
-        t.submitted(b.serial, 6, false)?;
-        let c = t.acquired(2, 2)?;
-        t.submitted(c.serial, 7, false)?;
-        assert_eq!(t.reserve()?, (0, 5));
-        assert!(!t.can_retire(6));
-        assert!(t.can_retire(7));
+        assert_eq!(t.acquired(2), Err(SurfaceFault::FrameAcquired));
+        assert_eq!(t.unconsumed(), Some(0));
+        // Other images of the swapchain are not usable.
+        assert_eq!(t.step(0), Err(SurfaceFault::StaleFrame));
+        assert_eq!(t.step(1)?, (Pending::Acquire(0), 0));
+        t.stepped(0, Busy::Queue(5));
+        assert_eq!(t.unconsumed(), None);
+        // Several submissions of one frame alternate between two semaphores.
+        assert_eq!(t.step(1)?, (Pending::Done(0), 1));
+        t.stepped(1, Busy::Queue(6));
+        assert_eq!(t.step(1)?, (Pending::Done(1), 0));
+        t.stepped(0, Busy::Queue(7));
+        // Presented: the image is not usable any more.
+        t.current = None;
+        assert_eq!(t.step(1), Err(SurfaceFault::StaleFrame));
+        for (image, value) in [(0, 8), (2, 9)] {
+            assert_eq!(t.reserve()?.1, Busy::Free);
+            t.acquired(image)?;
+            t.stepped(0, Busy::Fill(value));
+            t.current = None;
+        }
+        // The first acquire semaphore waits for its first submission, not the last.
+        assert_eq!(t.reserve()?, (0, Busy::Queue(5)));
         // Out of range images are rejected.
-        assert_eq!(t.acquired(3, 0), Err(SurfaceFault::FrameAcquired));
+        assert_eq!(t.acquired(3), Err(SurfaceFault::FrameAcquired));
+        Ok(())
+    }
+
+    #[test]
+    fn discard_keeps_the_image_and_its_semaphore() -> Result<(), SurfaceFault> {
+        let mut t = Tracker::new(2);
+        assert_eq!(t.discard(), Err(SurfaceFault::NoFrame));
+        t.acquired(1)?;
+        t.discard()?;
+        assert_eq!(t.unconsumed(), Some(0));
+        assert_eq!(t.step(1), Err(SurfaceFault::StaleFrame));
+        assert_eq!(t.reacquire(), Some(1));
+        assert_eq!(t.step(1)?, (Pending::Acquire(0), 0));
+        t.stepped(0, Busy::Queue(1));
+        t.discard()?;
+        assert_eq!(t.reacquire(), Some(1));
+        // The contents are new, the order is not.
+        assert_eq!(t.current.map(|c| c.used), Some(false));
+        assert_eq!(t.step(1)?, (Pending::Done(0), 1));
+        assert_eq!(t.reacquire(), None);
         Ok(())
     }
 
     #[test]
     fn driver_results_map_to_typed_faults() {
-        let fault = |r: vk::Result| match Error::from(r) {
+        let fault = |e: Error| match e {
             Error::Surface(f) => Some(f),
             _ => None,
         };
-        // Timeout is an acquire-site mapping only.
-        assert_eq!(fault(vk::Result::NOT_READY), None);
-        assert_eq!(fault(vk::Result::TIMEOUT), None);
-        let at_acquire = |r: vk::Result| match acquire_error(r) {
-            Error::Surface(f) => Some(f),
-            _ => None,
-        };
+        use vk::Result as R;
+        // Timeouts and failed initializations are surface faults at their call sites only.
+        for r in [R::NOT_READY, R::TIMEOUT] {
+            assert_eq!(fault(r.into()), None);
+            assert_eq!(fault(acquire_error(r)), Some(SurfaceFault::Timeout));
+        }
+        assert_eq!(fault(R::ERROR_INITIALIZATION_FAILED.into()), None);
         assert_eq!(
-            at_acquire(vk::Result::NOT_READY),
-            Some(SurfaceFault::Timeout)
-        );
-        assert_eq!(at_acquire(vk::Result::TIMEOUT), Some(SurfaceFault::Timeout));
-        assert_eq!(
-            fault(vk::Result::ERROR_OUT_OF_DATE_KHR),
-            Some(SurfaceFault::Outdated)
-        );
-        assert_eq!(
-            fault(vk::Result::ERROR_SURFACE_LOST_KHR),
+            fault(create_error(R::ERROR_INITIALIZATION_FAILED)),
             Some(SurfaceFault::Lost)
         );
-        assert_eq!(
-            fault(vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR),
-            Some(SurfaceFault::InUse)
-        );
+        for (r, f) in [
+            (R::ERROR_OUT_OF_DATE_KHR, SurfaceFault::Outdated),
+            (R::ERROR_SURFACE_LOST_KHR, SurfaceFault::Lost),
+            (R::ERROR_NATIVE_WINDOW_IN_USE_KHR, SurfaceFault::InUse),
+        ] {
+            assert_eq!(fault(r.into()), Some(f));
+            assert_eq!(fault(acquire_error(r)), Some(f));
+            assert_eq!(fault(create_error(r)), Some(f));
+        }
         // Device loss and memory exhaustion keep their device level meaning.
+        assert!(matches!(acquire_error(R::ERROR_DEVICE_LOST), Error::Lost));
         assert!(matches!(
-            Error::from(vk::Result::ERROR_DEVICE_LOST),
-            Error::Lost
-        ));
-        assert!(matches!(
-            Error::from(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            create_error(R::ERROR_OUT_OF_DEVICE_MEMORY),
             Error::Memory(_)
         ));
     }
 
     #[test]
-    fn old_frame_is_stale_after_release_and_configure() -> Result<(), SurfaceFault> {
-        // Mirrors State::destroy (fold the serial) then configure (seed the new tracker).
-        let mut old = Tracker::new(2, 0);
-        let frame = old.acquired(0, 0)?;
-        let mut folded = 0u64;
-        folded = folded.max(old.serial());
-        let mut fresh = Tracker::new(2, folded);
-        let next = fresh.acquired(0, 0)?;
-        assert_ne!(next.serial, frame.serial);
-        assert_eq!(fresh.check(frame.serial), Err(SurfaceFault::StaleFrame));
-        assert!(fresh.check(next.serial).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn discard_keeps_the_image() -> Result<(), SurfaceFault> {
-        let mut t = Tracker::new(2, 10);
-        let a = t.acquired(1, 0)?;
-        assert!(a.serial > 10);
-        t.submitted(a.serial, 3, true)?;
-        assert_eq!(t.held(), Some(1));
-        let again = t.reacquire_held()?;
-        assert_eq!((again.image, again.sem), (1, None));
-        assert_ne!(again.serial, a.serial);
-        // The discarded serial is stale for the new frame.
-        assert_eq!(t.check(a.serial), Err(SurfaceFault::StaleFrame));
-        assert_eq!(t.reacquire_held(), Err(SurfaceFault::NoFrame));
-        Ok(())
-    }
-
-    #[test]
-    fn extent_format_and_mode_choice() {
+    fn sizes_and_image_counts() {
+        let side = |width, height| vk::Extent2D { width, height };
         let mut caps = vk::SurfaceCapabilitiesKHR {
-            current_extent: vk::Extent2D {
-                width: u32::MAX,
-                height: u32::MAX,
-            },
-            min_image_extent: vk::Extent2D {
-                width: 1,
-                height: 1,
-            },
-            max_image_extent: vk::Extent2D {
-                width: 100,
-                height: 50,
-            },
+            current_extent: side(u32::MAX, u32::MAX),
+            min_image_extent: side(1, 1),
+            max_image_extent: side(100, 50),
             min_image_count: 2,
-            max_image_count: 0,
             ..Default::default()
         };
-        assert_eq!(pick_extent(&caps, 200, 20), Ok((100, 20)));
-        assert_eq!(pick_extent(&caps, 0, 20), Ok((1, 20)));
-        caps.current_extent = vk::Extent2D {
-            width: 0,
-            height: 0,
-        };
-        assert_eq!(pick_extent(&caps, 10, 10), Err(SurfaceFault::ZeroExtent));
-        caps.current_extent = vk::Extent2D {
-            width: 64,
-            height: 32,
-        };
-        assert_eq!(pick_extent(&caps, 10, 10), Ok((64, 32)));
-        assert_eq!(pick_images(&caps, 1), Ok(2));
-        assert_eq!(pick_images(&caps, 99), Ok(MAX_IMAGES));
+        assert_eq!(fits(&caps, [100, 50]), Ok(()));
+        assert_eq!(fits(&caps, [101, 50]), Err(SurfaceFault::Configuration));
+        caps.current_extent = side(64, 32);
+        assert_eq!(fits(&caps, [64, 32]), Ok(()));
+        assert_eq!(fits(&caps, [64, 33]), Err(SurfaceFault::Outdated));
+        caps.current_extent = side(0, 0);
+        assert_eq!(fits(&caps, [64, 32]), Err(SurfaceFault::Occluded));
+        assert_eq!(image_count(&caps, 1), 2);
+        assert_eq!(image_count(&caps, 8), 9);
         caps.max_image_count = 3;
-        assert_eq!(pick_images(&caps, 99), Ok(3));
-        caps.min_image_count = 9;
-        caps.max_image_count = 0;
-        assert_eq!(pick_images(&caps, 2), Err(SurfaceFault::ImageCount));
-        let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE];
-        assert_eq!(
-            pick_mode(true, &modes).as_raw(),
-            vk::PresentModeKHR::FIFO.as_raw()
-        );
-        assert_eq!(
-            pick_mode(false, &modes).as_raw(),
-            vk::PresentModeKHR::IMMEDIATE.as_raw()
-        );
-        assert_eq!(
-            pick_mode(false, &[]).as_raw(),
-            vk::PresentModeKHR::FIFO.as_raw()
-        );
+        assert_eq!(image_count(&caps, 8), 3);
+        // The smallest count wins over inconsistent bounds.
+        caps.min_image_count = 5;
+        assert_eq!(image_count(&caps, 1), 5);
+    }
+
+    #[test]
+    fn formats_keep_the_drivers_order_behind_srgb() {
         let f = |format| vk::SurfaceFormatKHR {
             format,
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
         };
-        let picked = pick_format(&[f(vk::Format::R8G8B8A8_SRGB), f(vk::Format::B8G8R8A8_UNORM)]);
-        assert_eq!(picked.map(|p| p.0), Some(SurfaceFormat::Bgra8Unorm));
-        assert!(pick_format(&[f(vk::Format::R16G16B16A16_SFLOAT)]).is_none());
+        let offered = [
+            f(vk::Format::R8G8B8A8_UNORM),
+            f(vk::Format::A2B10G10R10_UNORM_PACK32),
+            f(vk::Format::B8G8R8A8_UNORM),
+            f(vk::Format::R8G8B8A8_SRGB),
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R16G16B16A16_SFLOAT,
+                color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+            },
+            f(vk::Format::B8G8R8A8_UNORM),
+        ];
+        use TexelFormat as F;
+        assert_eq!(
+            formats(&offered),
+            [F::Rgba8UnormSrgb, F::Rgba8Unorm, F::Bgra8Unorm]
+        );
+    }
+
+    fn entry() -> Result<Arc<ash::Entry>, Error> {
+        Ok(crate::Loader::load()?.entry)
+    }
+
+    /// What headless use needs is there without any surface extension.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn an_instance_without_surface_extensions_is_headless() -> Result<(), Error> {
+        let none = (Vec::new(), Platforms::default());
+        let instance = super::super::instance_with(entry()?, none)?;
+        let adapter = instance.adapters()?.into_iter().next();
+        let adapter = adapter.ok_or(Error::Unavailable)?;
+        assert!(!adapter.swapchain);
+        let mut device = adapter.open()?;
+        assert!(device.raw.swapchain.is_none());
+        let buffer = device.allocate(64)?;
+        device.write(buffer, 0, &[7; 64])?;
+        assert_eq!(device.read(buffer, 0, 64)?, [7; 64]);
+        Ok(())
+    }
+
+    /// A drain that proves nothing parks the swapchain, for the next configuration or, with
+    /// its device, surface and window, for good.
+    #[test]
+    #[ignore = "Vulkan hardware and a window"]
+    fn an_inconclusive_drain_parks_the_swapchain() -> Result<(), Error> {
+        use super::super::{FAILURE, Fault};
+        use crate::window::{Kind, Window};
+        let kind = Kind::available().into_iter().next();
+        let kind = kind.ok_or(Error::Unavailable)?;
+        let instance = super::super::instance(entry()?)?;
+        let window = Window::open(kind, 64, 64).ok_or(Error::Unavailable)?;
+        let mut surface = instance.create_surface(window.clone())?;
+        let adapters = instance.adapters()?;
+        let mut found = adapters.iter();
+        let adapter = found.find(|a| a.surface_support(&surface).is_ok());
+        let mut device = adapter.ok_or(Error::Unavailable)?.open()?;
+        let support = device.surface_support(&surface)?;
+        let format = support.formats.first().ok_or(Error::Unavailable)?;
+        let usage = ImageUse::new(false, false, false, false, true);
+        let config = SurfaceConfig::new(*format, usage, [64, 64]);
+        let frame = |d: &mut Device, s: &mut Surface| {
+            d.acquire_frame(s, 1_000_000_000)?;
+            d.present_frame(s)
+        };
+        device.configure_surface(&mut surface, &config)?;
+        frame(&mut device, &mut surface)?;
+        FAILURE.set(Some(Fault::ChainDrain));
+        surface.unconfigure();
+        assert_eq!(surface.parked_swapchains(), 1);
+        assert!(!surface.is_configured() && !surface.has_swapchain());
+        assert!(matches!(
+            device.acquire_frame(&mut surface, 0),
+            Err(Error::Surface(SurfaceFault::NotConfigured))
+        ));
+        device.configure_surface(&mut surface, &config)?;
+        assert_eq!(surface.parked_swapchains(), 0);
+        // With an acquired frame: its semaphore is consumed once, however often this repeats.
+        device.acquire_frame(&mut surface, 1_000_000_000)?;
+        FAILURE.set(Some(Fault::ChainDrain));
+        surface.unconfigure();
+        assert_eq!(surface.parked_swapchains(), 1);
+        device.configure_surface(&mut surface, &config)?;
+        assert_eq!(surface.parked_swapchains(), 0);
+        frame(&mut device, &mut surface)?;
+        // The device takes its parked swapchains along.
+        FAILURE.set(Some(Fault::ChainDrain));
+        surface.unconfigure();
+        drop(device);
+        drop(surface);
+        assert_eq!(Arc::strong_count(&window), 1, "nothing was leaked");
+        Ok(())
     }
 }
