@@ -54,7 +54,7 @@ impl Default for Backends {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
-    /// Vulkan, through wgpu.
+    /// Vulkan, through wgpu or directly: see [`Instance::provider`].
     Vulkan,
     /// Direct3D 12, through wgpu.
     Dx12,
@@ -261,6 +261,30 @@ fn native_startup_diagnostics() {
     ));
 }
 
+/// The loaded library and the one Vulkan instance of the adapters and surfaces. A driver that
+/// is missing is an enumeration error, so the instance is created when it is first needed.
+#[cfg(feature = "native")]
+struct NativeInstance {
+    loader: pragma_rhi_vk::Loader,
+    instance: std::sync::Mutex<Option<pragma_rhi_vk::Instance>>,
+}
+
+#[cfg(feature = "native")]
+impl NativeInstance {
+    fn get(&self) -> Result<pragma_rhi_vk::Instance, pragma_rhi_vk::Error> {
+        let mut slot = self
+            .instance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(instance) = &*slot {
+            return Ok(instance.clone());
+        }
+        let instance = self.loader.instance()?;
+        *slot = Some(instance.clone());
+        Ok(instance)
+    }
+}
+
 /// The entry point: enumerates adapters.
 ///
 /// ```
@@ -274,7 +298,7 @@ fn native_startup_diagnostics() {
 /// ```
 pub struct Instance {
     #[cfg(feature = "native")]
-    native: Option<pragma_rhi_vk::Loader>,
+    native: Option<NativeInstance>,
     #[cfg(feature = "wgpu")]
     pub(crate) wgpu: Option<wgpu::Instance>,
     pub(crate) null: Option<NullConfig>,
@@ -348,7 +372,10 @@ impl Instance {
             Provider::Wgpu => Ok(Self::new(desc)),
             #[cfg(feature = "native")]
             Provider::Native => Ok(Self {
-                native: Some(pragma_rhi_vk::Loader::load().map_err(native_error)?),
+                native: Some(NativeInstance {
+                    loader: pragma_rhi_vk::Loader::load().map_err(native_error)?,
+                    instance: std::sync::Mutex::new(None),
+                }),
                 #[cfg(feature = "wgpu")]
                 wgpu: None,
                 null: desc.backends.contains(Backends::NULL).then_some(desc.null),
@@ -358,6 +385,14 @@ impl Instance {
             #[cfg(not(feature = "wgpu"))]
             Provider::Wgpu => Err(ProviderError::NotCompiled(provider)),
         }
+    }
+
+    /// The Vulkan instance of the native provider, if that is the selected one.
+    #[cfg(feature = "native")]
+    pub(crate) fn native_instance(
+        &self,
+    ) -> Option<Result<pragma_rhi_vk::Instance, pragma_rhi_vk::Error>> {
+        self.native.as_ref().map(NativeInstance::get)
     }
 
     /// Selected implementation. Legacy construction only uses wgpu or Null.
@@ -380,8 +415,9 @@ impl Instance {
     /// Reports unavailable operations and empty hardware searches.
     pub fn try_adapters(&self) -> Result<Vec<Adapter>, ProviderError> {
         #[cfg(feature = "native")]
-        if let Some(loader) = &self.native {
-            return loader.try_adapters().map_err(native_error).map(|adapters| {
+        if let Some(instance) = self.native_instance() {
+            let adapters = instance.and_then(|i| i.adapters());
+            return adapters.map_err(native_error).map(|adapters| {
                 adapters
                     .into_iter()
                     .map(|a| {

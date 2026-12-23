@@ -60,12 +60,15 @@ the [architecture](docs/architecture.md).
 ## Provider selection during migration
 
 `pragma_rhi` defaults to the `wgpu` feature. Disable defaults for Null alone.
-The optional `native` feature enables headless Vulkan 1.2 buffer transfers.
+The optional `native` feature adds the project's own Vulkan 1.2 provider: buffers, textures,
+compute, render passes and surfaces, from SPIR-V.
 Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
 `try_adapters()` and request a device. Native requires timeline semaphores.
-It also supports the checked Slang integer tile and a bounded headless
+A program that presents through wgpu presents through native with the same code; what differs is
+in [the architecture](docs/architecture.md#surfaces-of-the-native-provider). To see it:
+`cargo run -p pragma_rhi --all-features --example rhi_window -- native 10`.
+It also has the checked Slang integer tile and a bounded headless
 [scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile).
-General texture, shader, graphics and presentation APIs remain unavailable.
 Stage the verified Slang distribution with `python tools/package_slang.py`
 before running the standalone scan oracle on a Vulkan host with
 `cargo test -p pragma_rhi --no-default-features --features native --test scan -- --include-ignored --nocapture`.

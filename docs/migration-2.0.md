@@ -20,7 +20,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 | L-04 timing source | profiler P3 | Read GPU timing through `PassTimes`. | profiler P3 | open |
 | L-05 audio | audio A6/A7 | Devices and `CommandGraph` surfaces; compute through the native translator when V5 lands. | audio A6/A7 | open |
 | L-06 physics | physics M9 | Tick N to N+1 coupling harness on the compute API. | M9 harness | open |
-| L-07 platform and runtime | platform, runtime | Window contract of #49; surfaces. | platform and runtime presentation tests | open |
+| L-07 platform and runtime | platform, runtime | Window contract of #18; surfaces work on native (#69, L-33). Check the size rule of L-33. | platform and runtime presentation tests | open |
 | L-08 pins | engine, editor | Move the 1.x pins to 2.0 after the consumer migrations. | workspace build with one resolved RHI | open |
 
 ## V5a entries (native resources, bindings, compute translator)
@@ -402,4 +402,32 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `write_buffer` for small data and stream through `upload_buffer`.
 - **Verify.** `cargo test -p pragma_rhi_vk --lib staging -- --ignored --nocapture` on the target
   device prints where each kind of buffer lives.
+- **Status.** open.
+
+### L-33 Surfaces on the native provider
+
+- **Change.** `create_surface` on a native instance succeeds and the frame loop runs unchanged
+  (DECISIONS #69, #70); it returned `Unsupported`. No facade signature changes. What a program
+  can notice against wgpu is listed in `docs/architecture.md`, "Surfaces of the native
+  provider". The first row matters most: a configuration whose size is not the window's gives
+  `Outdated` from every `acquire_frame` until the two agree, where wgpu showed a scaled picture.
+- **Affects.** Engine (`clear` example), renderer and platform once they request
+  `Provider::Native`. Direct users of the leaf's presentation profile, which is replaced.
+- **Rework.** Facade: configure with the window's size in physical pixels, and skip the frame on
+  `Occluded` and `Timeout`. Leaf:
+
+  | Removed | Instead |
+  |---|---|
+  | `Loader::try_presentation_adapters` | `Loader::instance()?.adapters()?`; `try_adapters` for headless use alone |
+  | `Adapter::create_surface(Arc<W>)` | `Instance::create_surface(window)`, by value; pass the `Arc` to share it |
+  | `Adapter::open_presenting(&surface)` | `Adapter::open()`, `open_with_tiles` or `open_with_features`; every device presents where it can |
+  | `PresentConfig`, `SurfaceInfo`, `SurfaceFormat` | `SurfaceConfig`, `SurfaceSupport`, `TexelFormat` |
+  | `Device::acquire_frame(timeout)`, `discard_frame(frame)` | the same with `&mut Surface`; `Frame` has a texture and a view of the device |
+  | `Device::present_clear(frame, color)` | `dispatch` a stream with a pass that clears `frame.view`, then `present_frame(&mut surface)` |
+  | `Device::frame_probe` | copy `frame.texture` to a buffer |
+  | `Device::release_surface`, `Surface::in_use` | `Surface::unconfigure`, or configure it on the new device; `Surface::has_swapchain` |
+  | `Device::surface_extent` | `SurfaceSupport::extent` |
+  | `SurfaceFault::{ZeroExtent, Format, ImageCount}` | `Occluded`; `Configuration`; none, the image count is chosen within the surface's bounds |
+- **Verify.** `cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture
+  --test-threads=1` in a desktop session.
 - **Status.** open.

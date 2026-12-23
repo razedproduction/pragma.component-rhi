@@ -651,7 +651,7 @@ impl Device {
             #[cfg(test)]
             super::fault(super::Fault::Lane)?;
             self.raw
-                .queue_submit(self.queue, &[info], vk::Fence::null())?;
+                .queue_submit(self.raw.queue().raw, &[info], vk::Fence::null())?;
         }
         if let Some(lane) = &mut self.staging.lane {
             lane.value = value;

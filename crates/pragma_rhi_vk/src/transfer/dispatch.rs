@@ -1209,6 +1209,9 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_bind_group(&mut self, layout: u64, entries: &[GroupEntry]) -> Result<u64, Error> {
         self.run(|d| {
+            // Held until the set is written: a surface may be ending a frame it names.
+            let queue = d.raw.queue();
+            d.dispatch.textures.purge(&d.raw, &queue);
             let set_layout = d
                 .dispatch
                 .set_layouts
@@ -1880,6 +1883,7 @@ impl Device {
         index: u64,
         plan: &mut render::Plan,
     ) -> Result<(), Error> {
+        self.dispatch.textures.purge(&self.raw, &self.raw.queue());
         let mut written = timestamps::Written::default();
         let indirect = self.validate_commands(commands, offsets, plan, &mut written)?;
         let draw_clamp = if plan.draws() > 0 {
@@ -1935,6 +1939,10 @@ impl Device {
         let mut textures = std::mem::take(&mut self.dispatch.textures);
         textures.begin();
         let record = |textures: &mut texture::State| -> Result<(), Error> {
+            // Held until the swapchains know of the submission: a surface on another thread
+            // may be retiring one of them.
+            let mut queue = self.raw.queue();
+            textures.purge(&self.raw, &queue);
             let zero = match textures.zero {
                 Some(id) => Some(self.get(id)?.raw),
                 None => None,
@@ -1965,6 +1973,11 @@ impl Device {
             // Timestamps: each query was checked (enabled slot, in range, written once), the
             // pools the stream writes are idle (waited above) and each written slot is reset
             // here, ahead of the first pass, before its queries are written outside a pass.
+            //
+            // Swapchain images: the locked queue keeps those that `purge` found, and `touch`
+            // refuses the others before they are recorded. `gate` refuses one that is not acquired now, and otherwise adds
+            // its pending semaphore, waited for at a stage every barrier starts from, and a
+            // semaphore of the image that is free to be signaled.
             //
             // Staged writes are copied first; `staged_sent` below learns of an accepted stream.
             unsafe {
@@ -2166,6 +2179,13 @@ impl Device {
                         _ => return Err(Error::Interface("a render command outside a pass")),
                     }
                 }
+                // Each stream leaves the acquired images it used as presentation wants them.
+                let mut frame = 0usize;
+                while let Some(id) = textures.gates.images.get(frame).copied() {
+                    frame = frame.saturating_add(1);
+                    let present = vk::ImageLayout::PRESENT_SRC_KHR;
+                    recorder.prepare(textures, zero, id, 0..1, 0..1, present, false)?;
+                }
                 self.raw.cmd_pipeline_barrier(
                     cmd,
                     stages,
@@ -2178,17 +2198,21 @@ impl Device {
                 self.raw.end_command_buffer(cmd)?;
                 #[cfg(test)]
                 super::fault(super::Fault::Submit)?;
-                let values = [index];
-                let signals = [self.semaphore];
                 let buffers = [cmd];
-                let mut timeline =
-                    vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+                textures.gate(&mut queue, self.semaphore, index)?;
+                let gates = &textures.gates;
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&gates.wait_values)
+                    .signal_semaphore_values(&gates.signal_values);
                 let info = vk::SubmitInfo::default()
                     .command_buffers(&buffers)
-                    .signal_semaphores(&signals)
+                    .wait_semaphores(&gates.waits)
+                    .wait_dst_stage_mask(&gates.stages)
+                    .signal_semaphores(&gates.signals)
                     .push_next(&mut timeline);
                 self.raw
-                    .queue_submit(self.queue, &[info], vk::Fence::null())?;
+                    .queue_submit(queue.raw, &[info], vk::Fence::null())?;
+                textures.gates.passed(&mut queue, index);
             }
             Ok(())
         };

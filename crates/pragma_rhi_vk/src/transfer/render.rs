@@ -1749,6 +1749,8 @@ impl Device {
             return Ok(());
         }
         self.make_room(true)?;
+        let queue = self.raw.queue();
+        self.dispatch.textures.purge(&self.raw, &queue);
         let mut views = Vec::new();
         views
             .try_reserve_exact(planned.frame.views.len())
@@ -1764,7 +1766,8 @@ impl Device {
             .map_err(|_| Error::Memory(0))?;
         let [width, height] = planned.extent;
         // SAFETY: the render pass is compatible with these live views, listed in its
-        // attachment order (colors, resolves, depth), all of one extent.
+        // attachment order (colors, resolves, depth), all of one extent. The locked queue
+        // keeps the images of swapchains among them.
         let raw = unsafe {
             self.raw.create_framebuffer(
                 &vk::FramebufferCreateInfo::default()
@@ -1776,6 +1779,7 @@ impl Device {
                 None,
             )
         }?;
+        drop(queue);
         self.dispatch.render.frames.insert(
             planned.frame,
             Cached {

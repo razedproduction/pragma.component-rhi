@@ -18,7 +18,7 @@ mod gpu;
 )]
 mod mutants;
 #[cfg(feature = "native")]
-mod native;
+pub(crate) mod native;
 #[cfg(feature = "native")]
 mod native_render;
 mod null;
@@ -1131,6 +1131,7 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
             requested,
             max,
         } => RhiError::limit(limit, requested, max),
+        Error::Surface(fault) => native::surface_error(fault),
         other => RhiError::backend(other.to_string()),
     }
 }

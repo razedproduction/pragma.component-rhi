@@ -4,7 +4,8 @@ use pragma_rhi_vk as vk;
 
 use crate::binding::{BindingType, BufferBindingType, SamplerBindingType, TextureSampleType};
 use crate::{
-    AddressMode, CompareFunction, Extent3d, FilterMode, RhiError, SamplerInfo, TextureAspect,
+    AddressMode, CompareFunction, CompositeAlphaMode, Extent3d, FilterMode, PresentMode, RhiError,
+    SamplerInfo, SurfaceCapabilities, SurfaceConfiguration, SurfaceError, TextureAspect,
     TextureDimension, TextureFormat, TextureInfo, TextureUsages, TextureViewDimension,
     TextureViewInfo,
 };
@@ -47,13 +48,119 @@ pub(super) const fn format(format: TextureFormat) -> vk::TexelFormat {
     }
 }
 
+/// The formats of ours a surface may report; `None` for the rest.
+const fn format_from_native(format: vk::TexelFormat) -> Option<TextureFormat> {
+    use TextureFormat as F;
+    use vk::TexelFormat as N;
+    match format {
+        N::Rgba8Unorm => Some(F::Rgba8Unorm),
+        N::Rgba8UnormSrgb => Some(F::Rgba8UnormSrgb),
+        N::Bgra8Unorm => Some(F::Bgra8Unorm),
+        N::Bgra8UnormSrgb => Some(F::Bgra8UnormSrgb),
+        N::Rgba16Float => Some(F::Rgba16Float),
+        _ => None,
+    }
+}
+
+fn image_use(usage: TextureUsages) -> vk::ImageUse {
+    let has = |flag| usage.contains(flag);
+    vk::ImageUse::new(
+        has(TextureUsages::COPY_SRC),
+        has(TextureUsages::COPY_DST),
+        has(TextureUsages::TEXTURE_BINDING),
+        has(TextureUsages::STORAGE_BINDING),
+        has(TextureUsages::RENDER_ATTACHMENT),
+    )
+}
+
+pub(crate) fn surface_capabilities(support: &vk::SurfaceSupport) -> SurfaceCapabilities {
+    let mut usages = TextureUsages::empty();
+    for (has, flag) in [
+        (support.usage.copy_src, TextureUsages::COPY_SRC),
+        (support.usage.copy_dst, TextureUsages::COPY_DST),
+        (support.usage.sampled, TextureUsages::TEXTURE_BINDING),
+        (support.usage.storage, TextureUsages::STORAGE_BINDING),
+        (support.usage.attachment, TextureUsages::RENDER_ATTACHMENT),
+    ] {
+        usages.set(flag, has);
+    }
+    let mode = |mode: &vk::PresentModeKind| match mode {
+        vk::PresentModeKind::Fifo => Some(PresentMode::Fifo),
+        vk::PresentModeKind::FifoRelaxed => Some(PresentMode::FifoRelaxed),
+        vk::PresentModeKind::Mailbox => Some(PresentMode::Mailbox),
+        vk::PresentModeKind::Immediate => Some(PresentMode::Immediate),
+        _ => None,
+    };
+    let alpha = |alpha: &vk::AlphaKind| match alpha {
+        vk::AlphaKind::Opaque => Some(CompositeAlphaMode::Opaque),
+        vk::AlphaKind::PreMultiplied => Some(CompositeAlphaMode::PreMultiplied),
+        vk::AlphaKind::PostMultiplied => Some(CompositeAlphaMode::PostMultiplied),
+        vk::AlphaKind::Inherit => Some(CompositeAlphaMode::Inherit),
+        _ => None,
+    };
+    SurfaceCapabilities {
+        formats: support
+            .formats
+            .iter()
+            .filter_map(|f| format_from_native(*f))
+            .collect(),
+        present_modes: support.modes.iter().filter_map(mode).collect(),
+        alpha_modes: support.alphas.iter().filter_map(alpha).collect(),
+        usages,
+    }
+}
+
+/// A configuration whose `Auto` modes are resolved.
+pub(crate) fn surface_config(config: &SurfaceConfiguration) -> vk::SurfaceConfig {
+    let mut native = vk::SurfaceConfig::new(
+        format(config.format),
+        image_use(config.usage),
+        [config.width, config.height],
+    );
+    native.mode = match config.present_mode {
+        PresentMode::Fifo | PresentMode::AutoVsync | PresentMode::AutoNoVsync => {
+            vk::PresentModeKind::Fifo
+        }
+        PresentMode::FifoRelaxed => vk::PresentModeKind::FifoRelaxed,
+        PresentMode::Immediate => vk::PresentModeKind::Immediate,
+        PresentMode::Mailbox => vk::PresentModeKind::Mailbox,
+    };
+    native.alpha = match config.alpha_mode {
+        CompositeAlphaMode::Opaque | CompositeAlphaMode::Auto => vk::AlphaKind::Opaque,
+        CompositeAlphaMode::PreMultiplied => vk::AlphaKind::PreMultiplied,
+        CompositeAlphaMode::PostMultiplied => vk::AlphaKind::PostMultiplied,
+        CompositeAlphaMode::Inherit => vk::AlphaKind::Inherit,
+    };
+    native.latency = config.desired_maximum_frame_latency;
+    native
+}
+
+pub(super) fn surface_error(fault: vk::SurfaceFault) -> RhiError {
+    use vk::SurfaceFault as F;
+    RhiError::Surface(match fault {
+        F::Unsupported | F::QueueFamily => SurfaceError::Unsupported,
+        F::Occluded => SurfaceError::Occluded,
+        F::Outdated => SurfaceError::Outdated,
+        F::Lost => SurfaceError::Lost,
+        F::Timeout => SurfaceError::Timeout,
+        F::OtherDevice => SurfaceError::OtherDevice,
+        F::NotConfigured => SurfaceError::NotConfigured,
+        F::FrameAcquired => SurfaceError::FrameAcquired,
+        F::NoFrame | F::StaleFrame => SurfaceError::NoFrame,
+        F::Configuration => SurfaceError::InvalidConfiguration(
+            "the surface does not support the size, or the format with these usages",
+        ),
+        // The window's handles, a window others present to, a driver that never drains.
+        other => return RhiError::backend(other.to_string()),
+    })
+}
+
 pub(super) fn texture(info: &TextureInfo) -> vk::TextureSpec {
     let Extent3d {
         width,
         height,
         depth_or_array_layers,
     } = info.size;
-    let has = |usage| info.usage.contains(usage);
     vk::TextureSpec::new(
         match info.dimension {
             TextureDimension::D1 => vk::ImageKind::D1,
@@ -64,13 +171,7 @@ pub(super) fn texture(info: &TextureInfo) -> vk::TextureSpec {
         [width, height, depth_or_array_layers],
         info.mip_level_count,
         info.sample_count,
-        vk::ImageUse::new(
-            has(TextureUsages::COPY_SRC),
-            has(TextureUsages::COPY_DST),
-            has(TextureUsages::TEXTURE_BINDING),
-            has(TextureUsages::STORAGE_BINDING),
-            has(TextureUsages::RENDER_ATTACHMENT),
-        ),
+        image_use(info.usage),
     )
 }
 

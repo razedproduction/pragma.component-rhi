@@ -6,10 +6,11 @@
 //! replaces the committed one only after the queue accepted it, so a rejected or failed
 //! submission changes nothing. A subresource in `UNDEFINED` has never been written: it is
 //! zeroed before its first use, unless a copy overwrites all of it.
+use super::present::{Gates, Queue, Swapped};
 use super::staging::Place;
-use super::{BUDGET, Device, Error, IdMap, NEXT, next_id, select_memory};
+use super::{Adapter, BUDGET, Core, Device, Error, IdMap, NEXT, next_id, select_memory};
 use ash::vk;
-use std::ops::Range;
+use std::{ops::Range, sync::atomic::Ordering};
 
 /// Most live texture views per device.
 pub const MAX_VIEWS: usize = 16384;
@@ -488,6 +489,9 @@ pub(super) enum ImageCopy {
     Between(TexturePoint, TexturePoint, [u32; 3]),
 }
 
+/// The view a frame of a surface comes with.
+const DEFAULT_VIEW: ViewSpec = ViewSpec::new(ViewKind::D2, ViewAspect::All, [0, 1], [0, 1]);
+
 struct Image {
     raw: vk::Image,
     memory: vk::DeviceMemory,
@@ -495,6 +499,9 @@ struct Image {
     spec: TextureSpec,
     format: vk::Format,
     cube: bool,
+    /// Its place in a swapchain, which owns the image, and its default view.
+    swapped: Option<Swapped>,
+    default_view: Option<u64>,
     /// Whether the device filters this format linearly.
     filterable: bool,
     /// Layout of every subresource after the last accepted submission, layer by layer.
@@ -576,6 +583,11 @@ pub(super) struct State {
     /// Textures the current stream touched; capacity covers every live texture.
     touched: Vec<u64>,
     stream: u64,
+    /// Live textures that belong to swapchains.
+    swapped: Vec<(u64, Swapped)>,
+    /// The device's count of retired swapchains when `swapped` was last checked.
+    seen: u64,
+    pub(super) gates: Gates,
 }
 
 impl State {
@@ -586,7 +598,7 @@ impl State {
     }
 
     pub(super) fn images(&self) -> usize {
-        self.images.len()
+        self.images.len().saturating_sub(self.swapped.len())
     }
 
     /// A live view.
@@ -678,6 +690,7 @@ impl State {
     pub(super) fn begin(&mut self) {
         self.stream = self.stream.wrapping_add(1);
         self.touched.clear();
+        self.gates.images.clear();
     }
 
     /// The queue accepted the stream as submission `index`: the tentative layouts hold.
@@ -693,13 +706,82 @@ impl State {
     fn touch(&mut self, id: u64) -> Result<&mut Image, Error> {
         let stream = self.stream;
         let image = self.images.get_mut(&id).ok_or(Error::ForeignOwner)?;
+        if image.dead {
+            // Live when the stream was validated: only a surface can end one meanwhile.
+            return Err(super::present::SurfaceFault::StaleFrame.into());
+        }
         if image.stamp != stream {
             image.pending.copy_from_slice(&image.layouts);
             image.stamp = stream;
             // Never grows past the capacity reserved at creation.
             self.touched.push(id);
+            if image.swapped.is_some() {
+                self.gates.images.push(id);
+            }
         }
         Ok(image)
+    }
+
+    /// The semaphores of the stream's submission: the device's timeline, and those of every
+    /// acquired image it used. Refused when such an image's frame has ended.
+    pub(super) fn gate(
+        &mut self,
+        queue: &mut Queue,
+        timeline: vk::Semaphore,
+        index: u64,
+    ) -> Result<(), Error> {
+        self.gates.open(timeline, index);
+        let mut at = 0usize;
+        while let Some(id) = self.gates.images.get(at).copied() {
+            at = at.saturating_add(1);
+            let place = self.swapped(id).ok_or(Error::Invalid)?;
+            self.gates.pass(queue, place)?;
+        }
+        Ok(())
+    }
+
+    /// The place of a texture in a swapchain.
+    pub(super) fn swapped(&self, id: u64) -> Option<Swapped> {
+        self.images.get(&id).and_then(|i| i.swapped)
+    }
+
+    /// The texture is a newly acquired image: nobody wrote it.
+    pub(super) fn renew(&mut self, id: u64) {
+        if let Some(image) = self.images.get_mut(&id) {
+            image.layouts.fill(vk::ImageLayout::UNDEFINED);
+        }
+    }
+
+    /// Release the entries of swapchains that surfaces retired since the last call. A surface
+    /// can do that at any time and on any thread, but not while `queue` is locked: until then
+    /// every image that is not dead after this call exists.
+    pub(super) fn purge(&mut self, core: &Core, queue: &Queue) {
+        if self.swapped.is_empty() {
+            return;
+        }
+        let retired = core.retired.load(Ordering::Acquire);
+        if std::mem::replace(&mut self.seen, retired) == retired {
+            return;
+        }
+        let mut list = std::mem::take(&mut self.swapped);
+        list.retain(|(id, at)| {
+            let there = queue.has(*at);
+            if !there {
+                self.kill(*id);
+            }
+            there
+        });
+        self.swapped = list;
+    }
+
+    /// Invalidate a texture and its views.
+    fn kill(&mut self, id: u64) {
+        if let Some(image) = self.images.get_mut(&id) {
+            image.dead = true;
+            for view in self.views.values_mut().filter(|v| v.texture == id) {
+                view.dead = true;
+            }
+        }
     }
 
     /// Free released objects whose last submission completed. Returns the freed bytes.
@@ -710,7 +792,8 @@ impl State {
         // SAFETY: a released object is unreachable and every submission that used it has
         // completed (or the device drained). Each handle was created by this device and is
         // removed from its table as it is destroyed. Views go before their images: a view's
-        // last use also marks its image, so an image never retires before its views.
+        // last use also marks its image, so an image never retires before its views. An image
+        // of a swapchain belongs to the swapchain, which destroys it.
         unsafe {
             self.views.retain(|_, v| {
                 let go = idle(v.dead, v.last);
@@ -730,8 +813,10 @@ impl State {
                 let go = idle(i.dead, i.last);
                 if go {
                     freed = freed.saturating_add(i.bytes);
-                    r.destroy_image(i.raw, None);
-                    r.free_memory(i.memory, None);
+                    if i.swapped.is_none() {
+                        r.destroy_image(i.raw, None);
+                        r.free_memory(i.memory, None);
+                    }
                 }
                 !go
             });
@@ -1299,6 +1384,22 @@ fn buffer_end(spec: &TextureSpec, layout: BufferLayout, size: [u32; 3]) -> Optio
         .checked_add(layout.offset)
 }
 
+impl Adapter {
+    /// Whether images of the format can be filtered linearly.
+    #[allow(unsafe_code)]
+    fn filters(&self, format: vk::Format) -> bool {
+        // SAFETY: a live adapter of this instance and a core format.
+        let properties = unsafe {
+            self.runtime
+                .instance
+                .get_physical_device_format_properties(self.physical, format)
+        };
+        properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }
+}
+
 impl Device {
     /// Validate a copy against the live textures and buffers before recording.
     pub(super) fn check_image_copy(&self, copy: &ImageCopy) -> Result<(), Error> {
@@ -1540,16 +1641,7 @@ impl Device {
                     }
                 }
             };
-            // SAFETY: a live adapter of this instance and a core format.
-            let properties = unsafe {
-                d.adapter
-                    .runtime
-                    .instance
-                    .get_physical_device_format_properties(d.adapter.physical, raw_format)
-            };
-            let filterable = properties
-                .optimal_tiling_features
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+            let filterable = d.adapter.filters(raw_format);
             d.allocated = d.allocated.saturating_add(bytes);
             d.dispatch.textures.images.insert(
                 id,
@@ -1560,6 +1652,8 @@ impl Device {
                     spec,
                     format: raw_format,
                     cube,
+                    swapped: None,
+                    default_view: None,
                     filterable,
                     layouts,
                     pending,
@@ -1575,13 +1669,73 @@ impl Device {
     /// Invalidate a texture and its views now and free them after their last submission.
     pub fn release_texture(&mut self, id: u64) {
         let state = &mut self.dispatch.textures;
-        if let Some(image) = state.images.get_mut(&id) {
-            image.dead = true;
-            for view in state.views.values_mut().filter(|v| v.texture == id) {
-                view.dead = true;
-            }
+        if state.swapped(id).is_some() {
+            // It ends with its swapchain.
+            return;
         }
+        state.kill(id);
         self.retire_images();
+    }
+
+    /// Enter an image of a swapchain and its default view into the table. The swapchain keeps
+    /// the image; the entry lasts until [`Self::release_adopted`] or until the device learns
+    /// that a surface retired the swapchain. Returns the ids of both.
+    pub(super) fn adopt_image(
+        &mut self,
+        raw: vk::Image,
+        spec: &TextureSpec,
+        at: Swapped,
+    ) -> Result<(u64, u64), Error> {
+        let format = spec.format.vk();
+        let filterable = self.adapter.filters(format);
+        let state = &mut self.dispatch.textures;
+        let gone = |_| Error::Memory(0);
+        state.images.try_reserve(1).map_err(gone)?;
+        state.swapped.try_reserve(1).map_err(gone)?;
+        // A stream touches each live texture at most once.
+        let room = state.images.len().saturating_add(1);
+        state
+            .touched
+            .try_reserve(room.saturating_sub(state.touched.len()))
+            .map_err(gone)?;
+        let id = next_id(&NEXT)?;
+        state.images.insert(
+            id,
+            Image {
+                raw,
+                memory: vk::DeviceMemory::null(),
+                bytes: 0,
+                spec: *spec,
+                format,
+                cube: false,
+                swapped: Some(at),
+                default_view: None,
+                filterable,
+                layouts: vec![vk::ImageLayout::UNDEFINED],
+                pending: vec![vk::ImageLayout::UNDEFINED],
+                stamp: 0,
+                last: 0,
+                dead: false,
+            },
+        );
+        state.swapped.push((id, at));
+        let view = self.create_texture_view(id, &DEFAULT_VIEW);
+        if let Err(e) = view {
+            self.release_adopted(id);
+            return Err(e);
+        }
+        let view = view?;
+        if let Some(image) = self.dispatch.textures.images.get_mut(&id) {
+            image.default_view = Some(view);
+        }
+        Ok((id, view))
+    }
+
+    /// Release the entry of a swapchain's image. The caller retires.
+    pub(super) fn release_adopted(&mut self, id: u64) {
+        let state = &mut self.dispatch.textures;
+        state.swapped.retain(|(i, _)| *i != id);
+        state.kill(id);
     }
 
     /// Create a view of a live texture.
@@ -1591,11 +1745,18 @@ impl Device {
         let spec = *spec;
         self.run(|d| {
             let state = &mut d.dispatch.textures;
+            let queue = d.raw.queue();
+            state.purge(&d.raw, &queue);
             let image = state
                 .images
                 .get(&texture)
                 .filter(|i| !i.dead)
                 .ok_or(Error::ForeignOwner)?;
+            if let Some(view) = image.default_view
+                && spec == DEFAULT_VIEW
+            {
+                return Ok(view);
+            }
             let usage = image.spec.usage;
             if !(usage.sampled || usage.storage || usage.attachment) {
                 return Err(Error::Texture("a view of a texture that is only copied"));
@@ -1650,8 +1811,9 @@ impl Device {
                 });
             state.views.try_reserve(1).map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
-            // SAFETY: a live image of this device; the view type, format, aspect and ranges
-            // were checked against it above.
+            // SAFETY: a live image of this device, which the locked queue keeps if it is a
+            // swapchain's; the view type, format, aspect and ranges were checked against it
+            // above.
             let raw = unsafe { d.raw.create_image_view(&info, None) }?;
             state.views.insert(
                 id,
@@ -1669,7 +1831,13 @@ impl Device {
 
     /// Invalidate a view now and free it after its last submission.
     pub fn release_texture_view(&mut self, id: u64) {
-        if let Some(view) = self.dispatch.textures.views.get_mut(&id) {
+        let state = &mut self.dispatch.textures;
+        if let Some(view) = state.views.get_mut(&id) {
+            let image = state.images.get(&view.texture);
+            if image.is_some_and(|i| i.default_view == Some(id)) {
+                // The default view of a swapchain's image serves the next frame, too.
+                return;
+            }
             view.dead = true;
         }
         self.retire_images();
@@ -1770,6 +1938,7 @@ impl Device {
         if self.lost {
             return;
         }
+        self.dispatch.textures.purge(&self.raw, &self.raw.queue());
         // Framebuffers go before the views they hold.
         self.dispatch
             .render
