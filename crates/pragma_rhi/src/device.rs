@@ -742,11 +742,16 @@ impl Device {
 
     // -- bind group layouts ---------------------------------------------------------------
 
-    /// Creates a bind group layout.
+    /// Creates a bind group layout. It may have no entries: such a layout, and a group over it,
+    /// fill a gap between two groups of a pipeline layout.
     ///
     /// # Errors
     ///
-    /// As [`Self::create_buffer`].
+    /// As [`Self::create_buffer`]. The native provider also returns
+    /// [`RhiError::LimitExceeded`] when too many distinct objects are alive: 8192 bind group
+    /// layouts, pipeline layouts, render pipelines and compute pipelines each, 16384 bind
+    /// groups. Destroying some makes room once the GPU is done with them; a creation at the
+    /// limit waits for those that are only waiting for the GPU.
     pub fn create_bind_group_layout(
         &mut self,
         desc: &BindGroupLayoutDescriptor<'_>,
@@ -977,7 +982,7 @@ impl Device {
     /// # Errors
     ///
     /// The handles' errors; [`RhiError::LimitExceeded`] for too many groups or bindings per
-    /// stage; otherwise as [`Self::create_buffer`].
+    /// stage; otherwise as [`Self::create_bind_group_layout`].
     pub fn create_pipeline_layout(
         &mut self,
         desc: &PipelineLayoutDescriptor<'_>,
@@ -1272,7 +1277,9 @@ impl Device {
         Ok(self.render_pipelines.get(pipeline)?.info.clone())
     }
 
-    /// Destroys a render pipeline, releasing its layout. A cached copy stays in the cache.
+    /// Destroys a render pipeline, releasing its layout. A cached copy stays in the cache until
+    /// its shader module or pipeline layout is destroyed, or, on the native provider, until a
+    /// new pipeline needs its place.
     ///
     /// # Errors
     ///
