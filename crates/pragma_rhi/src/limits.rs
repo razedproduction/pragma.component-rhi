@@ -9,6 +9,12 @@ use crate::RhiError;
 /// descriptor against the limits it was created with, not the adapter's, so a program tested
 /// with the defaults behaves the same on a stronger GPU. The defaults are WebGPU's.
 ///
+/// A GPU may offer less than the defaults: Vulkan guarantees only 4096 texels for a 2D texture
+/// and 4 color attachments, for example. Requesting the defaults there is
+/// [`RhiError::LimitExceeded`]. A program for such devices requests [`Adapter::limits`] or less.
+///
+/// [`Adapter::limits`]: crate::Adapter::limits
+///
 /// Every `max_*` limit is an upper bound (a device may request at most the adapter's value);
 /// the two `min_*_offset_alignment` limits are lower bounds (a device may request at least the
 /// adapter's value, and only a power of two).
@@ -162,6 +168,12 @@ macro_rules! limit_entries {
     ($(($field:ident, $upper:expr)),* $(,)?) => {
         fn entries(&self) -> Vec<(&'static str, u64, bool)> {
             vec![$((stringify!($field), u64::from(self.$field), $upper)),*]
+        }
+
+        /// The leaf has already combined the driver's limits with its own bounds.
+        #[cfg(feature = "native")]
+        pub(crate) fn from_native(limits: &pragma_rhi_vk::DeviceLimits) -> Self {
+            Self { $($field: limits.$field),* }
         }
 
         #[cfg(feature = "wgpu")]

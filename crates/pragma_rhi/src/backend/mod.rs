@@ -1123,6 +1123,11 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
         Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
         Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
+        Error::Limit {
+            limit,
+            requested,
+            max,
+        } => RhiError::limit(limit, requested, max),
         other => RhiError::backend(other.to_string()),
     }
 }

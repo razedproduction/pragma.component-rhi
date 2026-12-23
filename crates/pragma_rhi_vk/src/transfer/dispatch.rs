@@ -32,8 +32,8 @@ pub const MAX_INDIRECT: usize = 256;
 /// Indirect counts above this in any dimension dispatch nothing: the Vulkan-guaranteed
 /// minimum of `maxComputeWorkGroupCount`, equal to the facade's limit.
 pub const INDIRECT_LIMIT: u32 = 65_535;
-/// Most bindings in one descriptor set layout.
-pub const MAX_BINDINGS: usize = 32;
+/// Most bindings in one descriptor set layout (the device may allow fewer).
+pub const MAX_BINDINGS: usize = 1000;
 
 /// What a buffer binding holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -461,7 +461,7 @@ pub struct ComputeLimits {
 }
 
 impl ComputeLimits {
-    fn from_vk(l: &vk::PhysicalDeviceLimits) -> Self {
+    pub(super) fn from_vk(l: &vk::PhysicalDeviceLimits) -> Self {
         Self {
             bound_sets: l.max_bound_descriptor_sets,
             stage_uniform: l.max_per_stage_descriptor_uniform_buffers,
@@ -576,9 +576,20 @@ struct Group {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     layout: u64,
+    /// One for each binding of the layout, in its order: by binding number.
     entries: Vec<GroupEntry>,
     last: u64,
     dead: bool,
+}
+
+impl Group {
+    /// The entry at `binding`.
+    fn entry(&self, binding: u32) -> Option<&GroupEntry> {
+        self.entries
+            .binary_search_by_key(&binding, |e| e.binding)
+            .ok()
+            .and_then(|at| self.entries.get(at))
+    }
 }
 
 /// Bytes of the private indirect scratch: MAX_INDIRECT triples of three words.
@@ -682,7 +693,7 @@ impl State {
             .filter(|i| *i < sets)
             .and_then(|i| bound.get(i).copied().flatten())
             .and_then(|(id, _)| self.groups.get(&id))
-            .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
+            .and_then(|g| g.entry(slot.binding))
             .and_then(|e| match e.resource {
                 GroupResource::View(view) => Some(view),
                 _ => None,
@@ -793,8 +804,13 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
-            if bindings.is_empty() || bindings.len() > MAX_BINDINGS {
-                return Err(Error::Layout("a set layout needs 1 to 32 bindings"));
+            let most = usize::try_from(d.adapter.max_set)
+                .unwrap_or(usize::MAX)
+                .min(MAX_BINDINGS);
+            if bindings.is_empty() || bindings.len() > most {
+                return Err(Error::Layout(
+                    "a set layout needs 1 to 1000 bindings, within what the device takes",
+                ));
             }
             let mut key = Vec::new();
             key.try_reserve_exact(bindings.len())
@@ -1072,9 +1088,15 @@ impl Device {
                 || x > limits.max_compute_work_group_size[0]
                 || y > limits.max_compute_work_group_size[1]
                 || z > limits.max_compute_work_group_size[2]
-                || interface.shared > limits.max_compute_shared_memory_size
             {
                 return Err(Error::Unavailable);
+            }
+            if interface.shared > limits.max_compute_shared_memory_size {
+                return Err(Error::Limit {
+                    limit: "max_compute_workgroup_storage_size",
+                    requested: interface.shared.into(),
+                    max: limits.max_compute_shared_memory_size.into(),
+                });
             }
             d.check_interface(layout, interface, |stages| stages.compute)?;
             let key = (layout, module);
@@ -1442,12 +1464,10 @@ impl Device {
                 return Err(Error::Interface("wrong number of dynamic offsets"));
             }
             let mut next = offsets.iter();
-            for binding in &set_layout.bindings {
-                let entry = group
-                    .entries
-                    .iter()
-                    .find(|e| e.binding == binding.binding)
-                    .ok_or(Error::Interface("a group lacks an entry of its layout"))?;
+            if group.entries.len() != set_layout.bindings.len() {
+                return Err(Error::Interface("a group lacks an entry of its layout"));
+            }
+            for (binding, entry) in set_layout.bindings.iter().zip(&group.entries) {
                 let extra = if binding.dynamic {
                     u64::from(
                         *next
@@ -1493,7 +1513,7 @@ impl Device {
                 .ok()
                 .and_then(|i| bound.get(i).copied().flatten())
                 .and_then(|(id, _)| state.groups.get(&id))
-                .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
+                .and_then(|g| g.entry(slot.binding))
                 .map_or(0, |e| match e.resource {
                     GroupResource::Buffer { size, .. } => size,
                     GroupResource::View(_) | GroupResource::Sampler(_) => 0,
@@ -1525,21 +1545,22 @@ impl Device {
                     .set_layouts
                     .get(&group.layout)
                     .map_or(&[][..], |l| l.bindings.as_slice());
-                group.entries.iter().filter_map(move |entry| {
-                    let GroupResource::View(view) = entry.resource else {
-                        return None;
-                    };
-                    let storage = bindings.iter().any(|b| {
-                        b.binding == entry.binding
-                            && matches!(b.kind, BindingKind::StorageTexture { .. })
-                    });
-                    let layout = if storage {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    };
-                    Some((view, layout))
-                })
+                group
+                    .entries
+                    .iter()
+                    .zip(bindings)
+                    .filter_map(|(entry, binding)| {
+                        let GroupResource::View(view) = entry.resource else {
+                            return None;
+                        };
+                        let storage = matches!(binding.kind, BindingKind::StorageTexture { .. });
+                        let layout = if storage {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        };
+                        Some((view, layout))
+                    })
             })
     }
 

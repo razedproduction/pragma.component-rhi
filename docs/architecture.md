@@ -538,6 +538,48 @@ driver (`tests/admission.rs`), renderer shaders drawn natively and on wgpu, a fu
 `backend/mutants.rs`, which checks with `spirv-val` every module written for an admitted mutant.
 A hash of one module pins naga's output.
 
+## Limits of a native adapter
+
+**Decision #66.** `Adapter::limits` on native is `pragma_rhi_vk::DeviceLimits`: the Vulkan
+limits within the leaf's fixed bounds. "Set total" is a `maxDescriptorSet*` limit, which counts a
+whole pipeline layout.
+
+| `Limits` | Native value |
+|---|---|
+| `max_texture_dimension_1d`, `_3d`, `max_texture_array_layers` | the device's |
+| `max_texture_dimension_2d` | smallest of 2D image, cube image, framebuffer and viewport sides, and half the viewport bounds |
+| `max_buffer_size` | 256 MiB; `maxMemoryAllocationSize` less 64 KiB when that is smaller |
+| `max_bind_groups` | device, at most 8 |
+| `max_bind_groups_plus_vertex_buffers` | 24, the leaf's 8 and 16; Vulkan has no such limit |
+| `max_bindings_per_bind_group` | `maxPerSetDescriptors`, at most 1000 |
+| `max_dynamic_*_per_pipeline_layout` | smaller of the dynamic and the plain set total, at most 8000 |
+| `max_*_per_shader_stage` | smaller of the stage limit and a third of the set total, at most 8000; uniform and storage buffers, sampled and storage images then share `maxPerStageResources` less the color attachments |
+| `max_*_buffer_binding_size` | the device's range in whole words, at most `max_buffer_size` |
+| `min_*_buffer_offset_alignment` | the device's, at least 4 |
+| `max_vertex_buffers`, `max_vertex_attributes` | device, at most 16 and 32 |
+| `max_vertex_buffer_array_stride` | smallest of the stride, `maxVertexInputAttributeOffset` + 1 and 2048 |
+| `max_color_attachments` | smallest of color attachments, fragment outputs and combined fragment outputs, at most 8 |
+| `max_compute_workgroup_size_*` | smallest of the side, the invocations and 16384 (naga's bound) |
+| `max_compute_invocations_per_workgroup` | the device's, at most the product of the three sides |
+| `max_compute_workgroups_per_dimension` | smallest of the three counts, at most 65535, above which an indirect dispatch is dropped |
+
+Where this differs from the reference provider (wgpu-hal 30.0.1) on the same device:
+
+- wgpu divides set totals by two stages, native by three, because the leaf adds the vertex,
+  fragment and compute stages. wgpu also bounds the per-stage sums by `maxPerSetDescriptors`.
+- wgpu lowers the resources of a stage for `maxFragmentCombinedOutputResources` and ignores that
+  limit on vendors known to misreport it. Native bounds only the color attachments by it, and
+  refuses a pipeline over it with `LimitExceeded`.
+- wgpu reports alignments of at least 32; native reports the device's.
+- wgpu lowers the dynamic counts to the per-stage counts; native does not.
+- wgpu allows larger buffers, and does not bound a 2D side by the viewport, workgroup counts by
+  65535 or sides by 16384.
+- wgpu reports at least 1000 bindings in a group; native never more than `maxPerSetDescriptors`.
+
+No field of `Limits` covers the leaf's budget of 512 MiB of memory for each device, its object
+counts, workgroup memory, or fragment outputs together with storage buffers. The first two are
+`OutOfMemory` when reached, the last two `LimitExceeded` when a pipeline is created.
+
 ## V5b native textures and layout tracking
 
 **Decision #57.** `transfer/texture.rs` holds textures, views, samplers and the tracked
@@ -745,6 +787,7 @@ A slot whose generation would wrap is retired. A texture with live views cannot 
 Descriptors are validated against the **device's** limits (requested at creation, at most the
 adapter's) before they reach the backend, so a wrong size or format is a typed error, not a
 backend panic, and a program tested with the default limits behaves the same on a stronger GPU.
+A native device may offer less than the defaults ("Limits of a native adapter").
 Table growth uses `try_reserve` → `RhiError::OutOfMemory`; the table slot is reserved before the
 backend object is created, so a failure never has to roll a backend object back.
 

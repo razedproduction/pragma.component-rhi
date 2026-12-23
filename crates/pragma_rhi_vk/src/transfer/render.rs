@@ -16,9 +16,11 @@ pub const MAX_COLOR: usize = 8;
 /// Most indirect draws in one submission.
 pub const MAX_INDIRECT_DRAWS: usize = 256;
 /// Most vertex buffer slots of a pipeline.
-const MAX_SLOTS: usize = 16;
+pub(super) const MAX_SLOTS: usize = 16;
 /// Most attributes of a pipeline.
-const MAX_ATTRIBUTES: usize = 32;
+pub(super) const MAX_ATTRIBUTES: usize = 32;
+/// Largest stride of a vertex buffer, and the room of attributes that do not advance.
+pub(super) const MAX_STRIDE: u32 = 2048;
 /// Most cached render passes, and most cached framebuffers.
 const MAX_CACHED: usize = 256;
 /// Words of one private indirect-draw slot, as `drawclamp` reads it.
@@ -749,12 +751,12 @@ impl Device {
         let mut locations = 0u64;
         for buffer in spec.buffers {
             if !buffer.stride.is_multiple_of(4)
-                || buffer.stride > limits.max_vertex_input_binding_stride.min(2048)
+                || buffer.stride > limits.max_vertex_input_binding_stride.min(MAX_STRIDE)
             {
                 return Err(BAD);
             }
             let room = if buffer.stride == 0 {
-                2048
+                MAX_STRIDE
             } else {
                 buffer.stride
             };
@@ -832,13 +834,19 @@ impl Device {
             if outputs
                 .iter()
                 .any(|(at, _)| *at >= limits.max_fragment_output_attachments)
-                || outputs.len().saturating_add(storage.count())
-                    > usize::try_from(limits.max_fragment_combined_output_resources)
-                        .unwrap_or(usize::MAX)
             {
                 return Err(Error::Interface(
-                    "more fragment outputs and storage buffers than the device allows",
+                    "a fragment output beyond the device's attachments",
                 ));
+            }
+            let used = outputs.len().saturating_add(storage.count()) as u64;
+            let max = u64::from(limits.max_fragment_combined_output_resources);
+            if used > max {
+                return Err(Error::Limit {
+                    limit: "max_fragment_combined_output_resources",
+                    requested: used,
+                    max,
+                });
             }
         }
         let mut signature = Signature {

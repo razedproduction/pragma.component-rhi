@@ -4,6 +4,7 @@ pub mod cache;
 pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
+pub(crate) mod limits;
 pub mod present;
 pub mod render;
 pub mod scan;
@@ -94,6 +95,8 @@ pub struct Adapter {
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
     max_alloc: u64,
+    /// Descriptors one set layout may hold.
+    max_set: u32,
     driver_cache: Option<cache::DriverCache>,
 }
 impl std::fmt::Debug for Adapter {
@@ -198,6 +201,7 @@ pub(super) fn discover(entry: Arc<ash::Entry>, presenting: bool) -> Result<Vec<A
                 props,
                 memory,
                 max_alloc: maintenance.max_memory_allocation_size,
+                max_set: maintenance.max_per_set_descriptors,
                 driver_cache: None,
             });
         }
@@ -223,6 +227,10 @@ impl Adapter {
             self.props.device_id,
             self.props.device_type.as_raw(),
         )
+    }
+    /// What a device of this adapter accepts: the driver's limits within the leaf's bounds.
+    pub fn limits(&self) -> limits::DeviceLimits {
+        limits::DeviceLimits::from_vk(&self.props.limits, self.max_alloc, self.max_set)
     }
     /// Nanoseconds per timestamp tick, or `None` when the queue family writes no timestamps.
     pub fn timestamp_period_ns(&self) -> Option<f32> {

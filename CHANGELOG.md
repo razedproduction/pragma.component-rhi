@@ -4,6 +4,19 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed (native limits, breaking toward 2.0)
+
+- `Adapter::limits` on the native provider reports what the device and the Vulkan leaf accept,
+  not `Limits::default()`. A device below the defaults refuses `DeviceDescriptor::default()` with
+  `RhiError::LimitExceeded`; ask for `adapter.limits()` or less (DECISIONS #66, ledger L-31).
+- On native, workgroup memory over the device, and fragment outputs with storage buffers over the
+  device, are `LimitExceeded` instead of `Backend`.
+
+### Added (native limits)
+
+- Leaf: `Adapter::limits`, `DeviceLimits`, `Error::Limit`. A descriptor set layout takes up to
+  1000 bindings, was 32.
+
 ### Fixed (V5 shader admission)
 
 - `create_shader_module` no longer panics on malformed SPIR-V on the null and wgpu providers:

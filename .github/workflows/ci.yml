@@ -129,9 +129,10 @@ jobs:
           # That one wgpu test runs in the next step, without the layer.
           cargo test -p pragma_rhi --all-features --test admission -- --include-ignored --nocapture --test-threads=1 --skip wgpu_keeps_what_memory_holds 2>&1 | tee target/admission.log
           grep -F 'native against wgpu' target/admission.log
+          cargo test -p pragma_rhi --all-features --test limits -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/limits.log
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/parity.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: |
@@ -150,6 +151,7 @@ jobs:
             target/compute.log
             target/textures.log
             target/admission.log
+            target/limits.log
             target/parity.log
           if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})
