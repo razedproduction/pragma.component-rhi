@@ -1703,14 +1703,53 @@ In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275.
 - Null bench gate against `e294d60`: 3 rounds, all nine within the
   threshold, ratios 0.951 to 1.005.
 
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `448ea05`.
+
+- Both crates, all features, hardware tests included: 520 passed, 0 failed, none ignored; the
+  mutation sample was left out. 18 test binaries under synchronization validation: every test
+  passes and `check_validation.py` is clean.
+- Every kind of buffer the host does not map lands in `Device` memory, mapped ones in `Host`.
+- `tools/object_cost.py`, 3 alternating runs of 3 rounds against each base. No unequal pixel.
+  Medians in ms; first is `9d69ef7`, wgpu is from the same runs as the last column:
+
+| Objects | Variant | frame first | frame now | frame wgpu | submit first | submit now | submit wgpu | GPU first | GPU now | GPU wgpu |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1000 | `change` | 6.27 | 3.47 | 3.54 | 3.16 | 1.86 | 1.88 | 2.88 | 1.19 | 1.16 |
+| 1000 | `sorted` | 3.87 | 1.49 | 1.54 | 1.79 | 0.245 | 0.349 | 1.73 | 0.813 | 0.815 |
+| 1000 | `update` | 3.86 | 1.52 | 1.59 | 1.79 | 0.245 | 0.349 | 1.73 | 0.818 | 0.817 |
+| 1000 | `instanced` | 0.811 | 0.798 | 0.849 | 0.076 | 0.071 | 0.117 | 0.678 | 0.657 | 0.645 |
+| 10000 | `change` | 59.5 | 32.4 | 33.8 | 32.7 | 20.3 | 21.0 | 27.1 | 10.4 | 10.3 |
+| 10000 | `sorted` | 29.3 | 9.57 | 10.7 | 17.4 | 1.80 | 2.95 | 11.3 | 7.11 | 7.37 |
+| 10000 | `update` | 29.5 | 9.86 | 10.9 | 17.4 | 1.79 | 2.83 | 11.3 | 7.12 | 7.37 |
+| 10000 | `instanced` | 6.22 | 5.92 | 5.99 | 0.081 | 0.079 | 0.123 | 6.08 | 5.77 | 5.78 |
+
+- The memory change alone, against `445921d`: GPU pass 0.45 to 0.51 of the old time for `change`
+  and for all of 1000 objects but `instanced`, 0.78 for `sorted` and `update` at 10000, 0.95 to
+  0.97 for `instanced`. Host submit is unchanged within the spread.
+- `tools/compute_cost.py`, 3 runs of each commit one after the other, not alternating, ms:
+
+| Work, words | GPU old | GPU new | readback old | readback new | total old | total new |
+|---|---|---|---|---|---|---|
+| `reduce` 2^8 | 0.018 | 0.017 | 0.001 | 0.076 | 0.099 | 0.181 |
+| `reduce` 2^22 | 3.33 | 2.76 | 0.004 | 0.100 | 8.41 | 9.95 |
+| `scan` 2^22 | 7.28 | 4.44 | 7.91 | 10.6 | 20.5 | 23.0 |
+| `particle1` 2^22 | 3.03 | 0.569 | 7.59 | 9.46 | 15.6 | 18.1 |
+| `particle64` 2^22 | 197 | 35.9 | 7.57 | 10.3 | 210 | 54.3 |
+
+- The price is the blocking `read_buffer`: about 0.08 ms more for a small one, and 25 to 35%
+  more for 16 MiB. Work that reads everything back at once and computes little is slower overall.
+  A frame that keeps its data on the GPU gains: `particle1` 2^22 with a draw 4.16 to 1.25 ms.
+  The compute tables of V5c above describe the old memory path.
+
 #### Gaps
 
-- No discrete GPU was available. That buffers land in device memory there, the fallback on a full
-  card, and any gain are for the GTX 650 run. The choice itself is tested with invented memory
-  tables, the fallback with an injected failure.
+- The fallback on a full card was tested with an injected failure only, and one discrete GPU was
+  tried.
 - Non-coherent staging memory was not exercised; it uses the one mapping function of #36.
 - `spirv-val` was not rebuilt from the pinned commit; the packaged version accepts the new shaders.
-- Hosted CI has not run on this branch.
+- Hosted CI had not run on this branch when this was written.
 - A failed `write_buffer` longer than 4 MiB may have written a prefix.
 
 #### Open questions
@@ -1718,7 +1757,9 @@ In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275.
 1. The fallback to host memory is silent in the facade. Should `memory_report` cover native, so a
    program can see it?
 2. Staging blocks stay allocated until the device is dropped, 36 MiB at most. Is trimming wanted?
-3. Do the GTX 650 numbers justify shared blocks or a transfer queue next?
+3. Do the GTX 650 numbers justify shared blocks or a transfer queue next? Not for speed: with
+   10000 group changes the host spends 20 ms of a 32 ms frame in submit, so the cost per group
+   command comes first.
 
 ## V6 — Vulkan-only release
 
