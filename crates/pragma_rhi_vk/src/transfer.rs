@@ -7,6 +7,7 @@ pub mod dispatch;
 pub mod graphics;
 mod lifetime;
 pub(crate) mod limits;
+mod pools;
 pub mod present;
 pub mod render;
 pub mod scan;
@@ -1174,6 +1175,10 @@ enum Fault {
     Staging,
     Lane,
     LaneWait,
+    /// The driver has no memory for another descriptor pool.
+    Descriptors,
+    /// Nor for another set in one.
+    DescriptorSet,
     /// The queue of a retired swapchain cannot be drained.
     ChainDrain,
 }

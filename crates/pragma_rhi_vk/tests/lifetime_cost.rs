@@ -1,4 +1,4 @@
-//! What live objects cost (DECISIONS.md #72, #74): memory, creation, lookup in a stream and
+//! What live objects cost (DECISIONS.md #72, #76): memory, creation, lookup in a stream and
 //! release, with more and more of them alive. Nothing is asserted about the numbers.
 //!
 //! ```text
@@ -6,7 +6,8 @@
 //! ```
 //!
 //! `rss` is the growth of the process's resident memory per object, where `/proc` tells it. A
-//! driver of a GPU may keep descriptor pools in memory of the device, which it leaves out.
+//! driver of a GPU may keep descriptor pools in memory of the device, which it leaves out. On
+//! Windows it is NaN, because asking needs `unsafe`: watch the process from outside.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::arithmetic_side_effects,
@@ -121,6 +122,83 @@ fn groups() -> T {
         );
         target *= 2;
     }
+    Ok(())
+}
+
+/// The other end from `groups`: every layout has one group, so none shares a pool.
+#[test]
+#[ignore = "measurement"]
+fn layouts_with_one_group() -> T {
+    let mut d = device()?;
+    let storage = d.allocate_buffer(64, BufferUse::new(true, false, false))?;
+    let params = d.allocate_buffer(256, BufferUse::new(false, true, false))?;
+    let mut entries = vec![GroupEntry::new(0, storage, 0, 64)];
+    entries.extend((1..6).map(|binding| GroupEntry::new(binding, params, 0, 16)));
+    // One storage and five uniform buffers whose stages spell the number in base 7.
+    let bindings = |n: usize| -> Vec<LayoutBinding> {
+        let kind = |b| {
+            if b == 0 {
+                BufferKind::Storage
+            } else {
+                BufferKind::Uniform
+            }
+        };
+        (0..6u32)
+            .map(|b| {
+                let bits = if b == 0 {
+                    1
+                } else {
+                    n / 7usize.pow(b - 1) % 7 + 1
+                };
+                let stages = Stages::new(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                LayoutBinding::new(b, kind(b), false, stages)
+            })
+            .collect()
+    };
+    let mut target = 1024;
+    let mut sets = Vec::with_capacity(MAX_OBJECTS);
+    let mut groups = Vec::with_capacity(MAX_OBJECTS);
+    let (mut layout_bytes, mut group_bytes) = (0.0, 0.0);
+    let grown = |from: Option<f64>| from.zip(resident()).map_or(f64::NAN, |(a, b)| b - a);
+    while target <= MAX_OBJECTS {
+        let made = target - sets.len();
+        let before = resident();
+        let layout = each(made, || {
+            for n in sets.len()..target {
+                sets.push(d.create_set_layout(&bindings(n))?);
+            }
+            Ok(())
+        })?;
+        layout_bytes += grown(before);
+        let before = resident();
+        let create = each(made, || {
+            for set in &sets[groups.len()..] {
+                groups.push(d.create_bind_group(*set, &entries)?);
+            }
+            Ok(())
+        })?;
+        group_bytes += grown(before);
+        // A group replaced by the next one of its layout, as when a material changes.
+        let replace = each(1000, || {
+            for (set, group) in sets.iter().zip(&mut groups).take(1000) {
+                let next = d.create_bind_group(*set, &entries)?;
+                d.release_group(std::mem::replace(group, next));
+            }
+            Ok(())
+        })?;
+        eprintln!(
+            "layouts live={target} layout_rss={:.0}B group_rss={:.0}B layout={layout:.0}ns \
+             group={create:.0}ns replace={replace:.0}ns",
+            layout_bytes / target as f64,
+            group_bytes / target as f64,
+        );
+        target *= 2;
+    }
+    let release = each(groups.len(), || {
+        groups.iter().for_each(|group| d.release_group(*group));
+        Ok(())
+    })?;
+    eprintln!("layouts release={release:.0}ns");
     Ok(())
 }
 

@@ -146,6 +146,7 @@ impl Retiring {
 #[cfg(test)]
 mod tests {
     use super::super::dispatch::{MAX_GROUPS, MAX_OBJECTS};
+    use super::super::pools::MAX_SPARE;
     use super::super::render::{ColorTargetSpec, DepthStateSpec, RenderPipelineSpec};
     use super::super::texture::TexelFormat;
     use super::*;
@@ -497,7 +498,179 @@ mod tests {
             "{full:?}"
         );
         d.release_group(groups[9]);
-        d.create_bind_group(set, &entry)?;
+        groups[9] = d.create_bind_group(set, &entry)?;
+        let (pools, _) = d.dispatch.pools();
+        assert!(pools <= MAX_GROUPS / 128 + 8, "{pools}");
+        // A burst of releases gives the memory back, and the table fills again.
+        for group in groups.drain(..) {
+            d.release_group(group);
+        }
+        let (pools, free) = d.dispatch.pools();
+        assert!(pools <= MAX_SPARE && free <= pools * 128, "{pools} {free}");
+        for _ in 0..MAX_GROUPS {
+            d.create_bind_group(set, &entry)?;
+        }
+        assert_eq!(live(&d)[4], MAX_GROUPS);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn groups_of_a_layout_share_pools() -> T {
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        let set = d.create_set_layout(&bindings(1))?;
+        let mut groups = Vec::new();
+        let mut sets = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let made = group(&mut d, set, &b)?;
+            assert!(sets.insert(d.dispatch.set_of(made)), "two groups, one set");
+            groups.push(made);
+        }
+        // 4, 4, 8, 16, 32, 64 and seven of 128.
+        assert_eq!(d.dispatch.pools(), (13, 24));
+        for made in groups {
+            d.release_group(made);
+        }
+        d.release_set_layout(set);
+        assert_eq!(live(&d), [0; 5]);
+        assert_eq!(d.dispatch.pools(), (0, 0), "blocks go before their layout");
+        // The gap between sets of a pipeline layout has sets too.
+        let set = d.create_set_layout(&[])?;
+        let first = d.create_bind_group(set, &[])?;
+        let second = d.create_bind_group(set, &[])?;
+        assert_ne!(d.dispatch.set_of(first), d.dispatch.set_of(second));
+        assert_eq!(d.dispatch.pools(), (1, 2));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn many_layouts_with_one_group_stay_small() -> T {
+        const LAYOUTS: usize = 500;
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        let mut made = Vec::new();
+        for n in 0..LAYOUTS {
+            let set = d.create_set_layout(&bindings(n))?;
+            made.push((set, group(&mut d, set, &b)?));
+        }
+        assert_eq!(d.dispatch.pools(), (LAYOUTS, LAYOUTS * 3));
+        // Layouts whose groups are gone keep a bounded number of pools among them.
+        for (_, group) in &made {
+            d.release_group(*group);
+        }
+        assert_eq!(d.dispatch.pools(), (MAX_SPARE, MAX_SPARE * 4));
+        for (set, _) in &made {
+            d.release_set_layout(*set);
+        }
+        assert_eq!(live(&d), [0; 5]);
+        assert_eq!(d.dispatch.pools(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn a_set_is_written_again_only_after_its_submission() -> T {
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        let made = kernel(&mut d, 1)?;
+        let bound = group(&mut d, made[0], &b)?;
+        let set = d.dispatch.set_of(bound);
+        let used = dispatch(&mut d, made[2], bound)?;
+        d.release_group(bound);
+        // Completion is only learned by polling: until then every new group gets another set,
+        // also beyond the first block.
+        let mut others = Vec::new();
+        for _ in 0..9 {
+            let other = group(&mut d, made[0], &b)?;
+            assert_ne!(d.dispatch.set_of(other), set);
+            others.push(other);
+        }
+        d.poll(Some(used))?;
+        // Now it is free, and used while the others are.
+        let mut last = 0;
+        let mut reused = false;
+        let (_, free) = d.dispatch.pools();
+        for _ in 0..free {
+            let next = group(&mut d, made[0], &b)?;
+            reused |= d.dispatch.set_of(next) == set;
+            last = dispatch(&mut d, made[2], next)?;
+        }
+        assert!(reused);
+        d.poll(Some(last))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn the_edge_of_a_block_makes_no_pools() -> T {
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        let set = d.create_set_layout(&bindings(1))?;
+        for _ in 0..4 {
+            group(&mut d, set, &b)?;
+        }
+        let fifth = group(&mut d, set, &b)?;
+        let known = d.dispatch.set_of(fifth);
+        d.release_group(fifth);
+        assert_eq!(d.dispatch.pools(), (2, 4));
+        // A set of the same pool each time: no pool is made while one is spare.
+        FAILURE.set(Some(Fault::Descriptors));
+        for _ in 0..100 {
+            let again = group(&mut d, set, &b)?;
+            assert_eq!(d.dispatch.set_of(again), known);
+            d.release_group(again);
+        }
+        assert!(FAILURE.take().is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn failed_groups_leave_a_bounded_number_of_pools() -> T {
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        for n in 0..MAX_SPARE + 20 {
+            let set = d.create_set_layout(&bindings(n))?;
+            FAILURE.set(Some(Fault::DescriptorSet));
+            assert!(group(&mut d, set, &b).is_err());
+        }
+        assert_eq!(d.dispatch.pools(), (MAX_SPARE, MAX_SPARE * 4));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn a_failed_group_costs_no_set() -> T {
+        let mut d = device()?;
+        let b = buffers(&mut d)?;
+        let set = d.create_set_layout(&bindings(1))?;
+        FAILURE.set(Some(Fault::Descriptors));
+        assert!(group(&mut d, set, &b).is_err());
+        assert_eq!(d.dispatch.pools(), (0, 0));
+        let mut held = vec![group(&mut d, set, &b)?];
+        assert_eq!(d.dispatch.pools(), (1, 3));
+        let wrong = Buffers {
+            particles: b.params,
+            params: b.particles,
+        };
+        for _ in 0..10 {
+            assert!(group(&mut d, set, &wrong).is_err());
+            assert!(d.create_bind_group(set, &[]).is_err());
+        }
+        FAILURE.set(Some(Fault::DescriptorSet));
+        assert!(group(&mut d, set, &b).is_err());
+        assert_eq!(d.dispatch.pools(), (1, 3));
+        for _ in 0..3 {
+            held.push(group(&mut d, set, &b)?);
+        }
+        FAILURE.set(Some(Fault::Descriptors));
+        assert!(group(&mut d, set, &b).is_err());
+        assert_eq!(d.dispatch.pools(), (1, 0));
+        group(&mut d, set, &b)?;
+        assert_eq!(d.dispatch.pools(), (2, 3));
+        assert_eq!(live(&d)[4], 5);
         Ok(())
     }
 
@@ -513,8 +686,11 @@ mod tests {
         d.lose();
         release(&mut d, made);
         release(&mut d, spare);
+        let pools = d.dispatch.pools();
         d.release_group(bound);
         assert_eq!(live(&d), [2, 2, 2, 0, 1]);
+        assert!(group(&mut d, made[0], &b).is_err());
+        assert_eq!(d.dispatch.pools(), pools, "no set came back");
         assert!(matches!(kernel(&mut d, 1), Err(Error::Lost)));
         Ok(())
     }

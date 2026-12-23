@@ -8,6 +8,7 @@
 //! named by an id that is never reused, so a foreign or destroyed id is rejected here even
 //! without the facade.
 use super::lifetime::{Kind, Life, Retiring, Turn};
+use super::pools;
 use super::render::{self, PassRecording};
 use super::staging::Place;
 use super::texture::{
@@ -580,6 +581,16 @@ struct SetLayout {
     life: Life,
 }
 
+impl SetLayout {
+    /// The descriptors of one set by type.
+    fn descriptors(&self) -> impl Iterator<Item = (vk::DescriptorType, u32)> + '_ {
+        DESCRIPTOR_TYPES.into_iter().map(|ty| {
+            let of_type = self.bindings.iter().filter(|b| b.descriptor() == ty);
+            (ty, u32::try_from(of_type.count()).unwrap_or(u32::MAX))
+        })
+    }
+}
+
 struct PipelineLayout {
     raw: vk::PipelineLayout,
     sets: Arc<[u64]>,
@@ -594,7 +605,8 @@ struct Pipeline {
 }
 
 struct Group {
-    pool: vk::DescriptorPool,
+    /// The block of [`pools::Pools`] its set belongs to.
+    block: u64,
     set: vk::DescriptorSet,
     layout: u64,
     /// One for each binding of the layout, in its order: by binding number.
@@ -625,6 +637,8 @@ pub(super) struct State {
     pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<(u64, StageModule), u64>,
     groups: IdMap<Group>,
+    /// The descriptor sets of groups.
+    pools: pools::Pools,
     /// Unused pipelines and groups by the submission they wait for.
     retiring: Retiring,
     /// The scratch of indirect dispatches, created at the first one.
@@ -688,7 +702,7 @@ enum Idle {
     SetLayout(vk::DescriptorSetLayout),
     PipelineLayout(vk::PipelineLayout),
     Pipeline(vk::Pipeline),
-    /// A bind group's pool with its set.
+    /// A pool whose sets no group has.
     Pool(vk::DescriptorPool),
 }
 
@@ -759,7 +773,9 @@ impl State {
                 Some(Turn::Free) => match kind {
                     Kind::Group => {
                         if let Some(group) = self.groups.remove(&id) {
-                            Idle::Pool(group.pool).destroy(r);
+                            if let Some(pool) = self.pools.give(group.block, group.set) {
+                                Idle::Pool(pool).destroy(r);
+                            }
                             self.leave_set_layout(r, group.layout);
                         }
                     }
@@ -827,13 +843,17 @@ impl State {
         }
         if let Some(layout) = self.set_layouts.remove(&id) {
             self.set_keys.remove(&layout.bindings);
+            // Without groups all its sets are free.
+            while let Some(pool) = self.pools.strip(id) {
+                Idle::Pool(pool).destroy(r);
+            }
             Idle::SetLayout(layout.raw).destroy(r);
         }
     }
 
     /// A set layout the caller holds a handle to.
-    fn named_set_layout(&self, id: u64) -> Result<&SetLayout, Error> {
-        self.set_layouts
+    fn named_set_layout(layouts: &IdMap<SetLayout>, id: u64) -> Result<&SetLayout, Error> {
+        layouts
             .get(&id)
             .filter(|l| l.life.named())
             .ok_or(Error::ForeignOwner)
@@ -881,6 +901,16 @@ impl State {
             Table::Groups,
         ]
         .map(|table| self.len(table))
+    }
+
+    /// Descriptor pools, and the sets in them no group has.
+    pub(super) fn pools(&self) -> (usize, usize) {
+        self.pools.count()
+    }
+
+    /// The descriptor set of a group.
+    pub(super) fn set_of(&self, group: u64) -> Option<vk::DescriptorSet> {
+        self.groups.get(&group).map(|g| g.set)
     }
 
     pub(super) fn group_ids(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1021,8 +1051,8 @@ impl State {
         // submission uses these handles. Each handle was created by this device and is
         // removed from its table here, so it is destroyed exactly once.
         unsafe {
-            for (_, group) in self.groups.drain() {
-                r.destroy_descriptor_pool(group.pool, None);
+            for pool in self.pools.drain() {
+                r.destroy_descriptor_pool(pool, None);
             }
             for (_, pipeline) in self.pipelines.drain() {
                 r.destroy_pipeline(pipeline.raw, None);
@@ -1037,6 +1067,7 @@ impl State {
         self.render.destroy(r);
         self.textures.destroy(r);
         self.timing.destroy(r);
+        self.groups.clear();
         self.set_keys.clear();
         self.layout_keys.clear();
         self.pipeline_keys.clear();
@@ -1103,8 +1134,8 @@ impl Device {
     }
 
     /// A descriptor set layout. Equal layouts share one id, and every creation is released on
-    /// its own with [`Device::release_set_layout`]. Bindings must be unique; there may be none, which leaves
-    /// a gap between the sets of a pipeline layout.
+    /// its own with [`Device::release_set_layout`]. Bindings must be unique; there may be none,
+    /// which leaves a gap between the sets of a pipeline layout.
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
@@ -1202,14 +1233,14 @@ impl Device {
                 .try_reserve_exact(sets.len())
                 .map_err(|_| Error::Memory(0))?;
             for set in sets {
-                raw_sets.push(d.dispatch.named_set_layout(*set)?.raw);
+                raw_sets.push(State::named_set_layout(&d.dispatch.set_layouts, *set)?.raw);
             }
             let mut tables = Vec::new();
             tables
                 .try_reserve_exact(sets.len())
                 .map_err(|_| Error::Memory(0))?;
             for set in sets {
-                tables.push(&*d.dispatch.named_set_layout(*set)?.bindings);
+                tables.push(&*State::named_set_layout(&d.dispatch.set_layouts, *set)?.bindings);
             }
             limits.check(&tables)?;
             if let Some(id) = d.dispatch.layout_keys.get(sets).copied()
@@ -1488,11 +1519,10 @@ impl Device {
             // Held until the set is written: a surface may be ending a frame it names.
             let queue = d.raw.queue();
             d.dispatch.textures.purge(&d.raw, &queue);
-            let set_layout = d.dispatch.named_set_layout(layout)?;
+            let set_layout = State::named_set_layout(&d.dispatch.set_layouts, layout)?;
             if entries.len() != set_layout.bindings.len() {
                 return Err(Error::Interface("one entry per binding of the layout"));
             }
-            let mut sizes: [u32; DESCRIPTOR_TYPES.len()] = [0; DESCRIPTOR_TYPES.len()];
             let mut infos = Vec::new();
             infos
                 .try_reserve_exact(entries.len())
@@ -1507,60 +1537,46 @@ impl Device {
                     .find(|e| e.binding == binding.binding)
                     .ok_or(Error::Interface("an entry names no binding of the layout"))?;
                 infos.push(d.descriptor(*binding, entry.resource)?);
-                let ty = binding.descriptor();
-                for (count, known) in sizes.iter_mut().zip(DESCRIPTOR_TYPES) {
-                    if known == ty {
-                        *count = count.saturating_add(1);
-                    }
-                }
                 stored.push(*entry);
             }
-            let pool_sizes: Vec<_> = DESCRIPTOR_TYPES
-                .into_iter()
-                .zip(sizes)
-                .filter(|(_, n)| *n > 0)
-                .map(|(ty, n)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n))
-                .collect();
-            // A set without bindings takes nothing from its pool, but Vulkan 1.2 as first
-            // published wants a pool to have a size.
-            let nothing = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)];
-            let pool_sizes = if pool_sizes.is_empty() {
-                nothing.as_slice()
-            } else {
-                pool_sizes.as_slice()
-            };
-            let layout_raw = set_layout.raw;
             let id = next_id(&NEXT)?;
-            // SAFETY: a private one-set pool with room for the layout's descriptors; the
-            // set layout is live; each write names a binding of the layout with a buffer
-            // range checked above against usage, size, limits and alignment, or a live view
-            // or sampler checked against the binding. The pool is destroyed on any failure
-            // before the group is registered.
-            let (pool, set) = unsafe {
-                let pool = d.raw.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
-                        .pool_sizes(pool_sizes),
-                    None,
-                )?;
-                let layouts = [layout_raw];
-                let set = match d.raw.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(&layouts),
-                ) {
-                    Ok(sets) => sets.first().copied(),
-                    Err(e) => {
-                        d.raw.destroy_descriptor_pool(pool, None);
-                        return Err(Error::from(e));
+            let pools = &mut d.dispatch.pools;
+            if pools.exhausted(layout) {
+                pools.reserve(layout)?;
+                let size = pools.next_size(layout);
+                let mut ready = Vec::new();
+                ready
+                    .try_reserve_exact(size)
+                    .map_err(|_| Error::Memory(0))?;
+                let block = next_id(&NEXT)?;
+                let pool = pools::create(&d.raw, set_layout.descriptors(), size)?;
+                if let Some(old) = pools.add(layout, block, pool, size, ready) {
+                    Idle::Pool(old).destroy(&d.raw);
+                }
+            }
+            // SAFETY: the set layout is live, and a pool with an unmade set has room for one more
+            // set of it. The set is new or came back from a group whose last submission
+            // completed, so no pending command buffer uses it. Each write names a binding of
+            // the layout with a buffer range checked above against usage, size, limits and
+            // alignment, or a live view or sampler checked against the binding. Nothing fails
+            // once the set is taken.
+            let (block, set) = unsafe {
+                if let Some(pool) = pools.unmade(layout) {
+                    #[cfg(test)]
+                    super::fault(super::Fault::DescriptorSet)?;
+                    let layouts = [set_layout.raw];
+                    let made = d.raw.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(pool)
+                            .set_layouts(&layouts),
+                    )?;
+                    for set in made {
+                        pools.made(layout, set);
                     }
-                };
-                let Some(set) = set else {
-                    d.raw.destroy_descriptor_pool(pool, None);
-                    return Err(Error::Interface("the driver allocated no descriptor set"));
-                };
+                }
+                let (block, set) = pools
+                    .take(layout)
+                    .ok_or(Error::Interface("the driver allocated no descriptor set"))?;
                 let writes: Vec<_> = set_layout
                     .bindings
                     .iter()
@@ -1581,13 +1597,13 @@ impl Device {
                     })
                     .collect();
                 d.raw.update_descriptor_sets(&writes, &[]);
-                (pool, set)
+                (block, set)
             };
             d.dispatch.hold_set_layout(layout);
             d.dispatch.groups.insert(
                 id,
                 Group {
-                    pool,
+                    block,
                     set,
                     layout,
                     entries: stored,
