@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// per device, each counted alone (DECISIONS.md #72).
 pub const MAX_OBJECTS: usize = 8192;
 /// Most live bind groups per device.
-pub const MAX_GROUPS: usize = 4096;
+pub const MAX_GROUPS: usize = 16_384;
 /// Most descriptor sets in a pipeline layout (the device may allow fewer).
 pub const MAX_SETS: usize = 8;
 /// Most commands recorded for one submission.
