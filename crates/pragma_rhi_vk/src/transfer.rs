@@ -13,6 +13,7 @@ pub mod timestamps;
 use ash::vk;
 use std::{
     collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -23,6 +24,33 @@ const BUDGET: u64 = 512 << 20;
 const MAX_SIZE: u64 = 256 << 20;
 const SLOTS: usize = 3;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// A map keyed by the ids of [`next_id`].
+type IdMap<T> = HashMap<u64, T, BuildHasherDefault<IdHasher>>;
+
+/// One multiplication instead of SipHash: this process counts the ids up itself, so nobody
+/// can choose colliding ones, and the stream looks several up per command.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        // The table takes its slot from the low bits and its tag from the high ones.
+        self.0 = (self.0 ^ id)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(32);
+    }
+}
 
 #[allow(deprecated)] // Rust 1.88 predates try_update.
 fn next_id(ids: &AtomicU64) -> Result<u64, Error> {
@@ -320,7 +348,7 @@ impl Adapter {
             adapter: self.clone(),
             semaphore: vk::Semaphore::null(),
             slots: Vec::with_capacity(SLOTS),
-            buffers: HashMap::new(),
+            buffers: IdMap::default(),
             submitted: 0,
             completed: 0,
             allocated: 0,
@@ -416,7 +444,7 @@ pub struct Device {
     adapter: Adapter,
     semaphore: vk::Semaphore,
     slots: Vec<Slot>,
-    buffers: HashMap<u64, Buffer>,
+    buffers: IdMap<Buffer>,
     submitted: u64,
     completed: u64,
     allocated: u64,

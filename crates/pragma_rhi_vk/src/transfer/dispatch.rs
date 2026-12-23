@@ -11,7 +11,7 @@ use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
 use super::timestamps;
-use super::{Device, Error, NEXT, next_id};
+use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
@@ -605,13 +605,13 @@ const SCRATCH_BYTES: u64 = 3072;
 /// The device's compute translator state.
 #[derive(Default)]
 pub(super) struct State {
-    set_layouts: HashMap<u64, SetLayout>,
+    set_layouts: IdMap<SetLayout>,
     set_keys: HashMap<Vec<LayoutBinding>, u64>,
-    pipeline_layouts: HashMap<u64, PipelineLayout>,
+    pipeline_layouts: IdMap<PipelineLayout>,
     layout_keys: HashMap<Vec<u64>, u64>,
-    pipelines: HashMap<u64, Pipeline>,
+    pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<(u64, StageModule), u64>,
-    groups: HashMap<u64, Group>,
+    groups: IdMap<Group>,
     /// The scratch of indirect dispatches, created at the first one.
     clamp: Option<Clamp>,
     /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).

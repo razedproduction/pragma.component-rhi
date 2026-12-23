@@ -6,9 +6,8 @@
 //! replaces the committed one only after the queue accepted it, so a rejected or failed
 //! submission changes nothing. A subresource in `UNDEFINED` has never been written: it is
 //! zeroed before its first use, unless a copy overwrites all of it.
-use super::{BUDGET, Device, Error, NEXT, next_id, select_memory};
+use super::{BUDGET, Device, Error, IdMap, NEXT, next_id, select_memory};
 use ash::vk;
-use std::collections::HashMap;
 use std::ops::Range;
 
 /// Most live texture views per device.
@@ -565,9 +564,9 @@ pub(super) struct Target {
 /// Texture state of a device.
 #[derive(Default)]
 pub(super) struct State {
-    images: HashMap<u64, Image>,
-    views: HashMap<u64, View>,
-    samplers: HashMap<u64, Sampler>,
+    images: IdMap<Image>,
+    views: IdMap<View>,
+    samplers: IdMap<Sampler>,
     enabled: Compression,
     anisotropy: bool,
     cube_array: bool,

@@ -4,7 +4,7 @@
 //! live until teardown, eviction or the release of a view they use.
 use super::dispatch::{Bound, BoundSets, Command};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
-use super::{Device, Error, NEXT, next_id};
+use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
@@ -570,7 +570,7 @@ pub(super) struct DrawClamp {
 /// The device's render state. Nothing in it exists until the first render pipeline or pass.
 #[derive(Default)]
 pub(super) struct State {
-    pipelines: HashMap<u64, Pipeline>,
+    pipelines: IdMap<Pipeline>,
     passes: HashMap<PassKey, Cached<vk::RenderPass>>,
     frames: HashMap<FrameKey, Cached<vk::Framebuffer>>,
     /// Pass descriptions of the recorded stream.
