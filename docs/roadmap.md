@@ -1900,6 +1900,148 @@ budget of upload bytes for each frame would be the one new control.
    `Unsupported`, on native as on wgpu. Would `Lost` serve engines better on both?
 3. Should the two wgpu findings above be fixed before V6, or are they left to the end of wgpu?
 
+### S10 native lifetimes review — 2026-12-23
+
+- Range `81a57d1..HEAD` on `codex/rhi-s10-lifetimes`, pushed, no PR. No checkbox is ticked here;
+  that is the coordinator's, and GTX 650 acceptance is open.
+- Scope. What blocked porting the renderer: native layouts and pipelines are freed after their
+  last use (DECISIONS #72, #73), 16384 live bind groups (#74), empty bind groups on native, the
+  window's size in `SurfaceCapabilities` and `Lost` for a destroyed window (#75). It closes open
+  questions 1 and 2 of S9.
+- API impact. Facade: one new field, `SurfaceCapabilities::current_size`, in a struct that is
+  `#[non_exhaustive]`; no signature changes. What programs can notice is in the ledger, L-15 and
+  L-33. Leaf: additions only (`release_set_layout`, `release_pipeline_layout`, `release_pipeline`,
+  `MAX_OBJECTS`, `MAX_GROUPS`). semver-checks passes for both crates; the changes of behaviour are
+  ones it cannot see. No new dependency.
+- Unsafe: no count changed. One `match` destroys every kind of object in place of the block that
+  destroyed groups. The facade keeps `forbid(unsafe_code)`.
+- Not as asked: `current_size` is always `None` on wgpu. wgpu 30 does not pass the size on, and
+  asking its hal needs `unsafe`, which the facade forbids. Such a program takes the size of its
+  window library, which Wayland needs anyway.
+
+#### Measurements
+
+lavapipe (Mesa 25.2.8), 4 cores, release build, host time. No GPU evidence. The first two tables
+are `crates/pragma_rhi_vk/tests/lifetime_cost.rs`, one run each with the limits raised for the
+trial; "before" is `81a57d1` with the same test. Repeated runs of the group rows differed by up to
+1.6 times.
+
+Groups with a storage and a uniform buffer:
+
+| Live groups | Memory each | Create | Bind in a stream | Release, before / after | Idle `poll`, before / after |
+|---|---|---|---|---|---|
+| 4096 | 5.3 KiB | 4.6 us | 43 ns | 6.1 us / 34 ns | 5.4 us / 96 ns |
+| 8192 | 5.3 KiB | 5.8 us | 33 ns | 10.9 us / 31 ns | 10.9 us / 97 ns |
+| 16384 | 5.3 KiB | 5.1 us | 35 ns | 29.7 us / 30 ns | 29.1 us / 89 ns |
+| 32768 | 5.3 KiB | 5.4 us | 37 ns | 111 us / 76 ns | 101 us / 84 ns |
+
+- Freeing a released group costs 3 to 6 us, mostly the driver's pool. A full table of 16384 is
+  about 84 MiB of host memory here.
+- 65536 groups end lavapipe with a segmentation fault: 59994 memory mappings were seen shortly
+  before, and Linux allows a process 65530. Hence 16384 and not more.
+
+Render pipelines of two small shaders:
+
+| Live pipelines | Memory each | Create | Find an equal one, before / after |
+|---|---|---|---|
+| 256 | 209 KB | 0.46 ms | 2.6 us / 0.6 us |
+| 1024 | 206 KB | 0.53 ms | 7.3 us / 1.1 us |
+| 4096 | 203 KB | 0.48 ms | 109 us / 1.7 us |
+| 8192 | 204 KB | 0.70 ms | 200 us / 2.0 us |
+
+- The memory is nearly all the driver's, so 4096 variants are about 0.8 GB on lavapipe. A GPU driver
+  will differ in both directions.
+
+Draws and submissions, `tools/object_cost.py --base`, 3 alternating runs of 2 rounds, this branch
+over `81a57d1`, median [lowest, highest]:
+
+| Objects | Variant | Native submit | Native frame | wgpu submit |
+|---|---|---|---|---|
+| 1000 | change | 1.01 [0.98, 1.09] | 1.10 [1.00, 1.21] | 0.90 [0.67, 0.93] |
+| 1000 | sorted | 1.00 [0.93, 1.00] | 1.10 [0.95, 1.24] | 0.96 [0.86, 1.40] |
+| 1000 | update | 0.88 [0.80, 1.18] | 1.00 [0.86, 1.35] | 1.16 [1.07, 1.21] |
+| 1000 | instanced | 1.08 [0.95, 1.11] | 1.04 [0.88, 1.06] | 0.97 [0.96, 1.08] |
+| 10000 | change | 1.01 [0.94, 1.12] | 0.96 [0.95, 1.12] | 0.90 [0.72, 0.98] |
+| 10000 | sorted | 0.93 [0.87, 1.11] | 1.03 [0.95, 1.15] | 0.87 [0.77, 1.02] |
+| 10000 | update | 1.04 [0.87, 1.04] | 1.14 [0.95, 1.19] | 1.07 [1.01, 1.08] |
+| 10000 | instanced | 0.89 [0.88, 0.99] | 1.04 [0.96, 1.14] | 1.01 [1.00, 1.08] |
+
+- The wgpu path of a submission did not change, so its column is the noise of this machine: 0.87 to
+  1.16. Native submission stays inside it. A change below about 10 % cannot be seen here. Frame time
+  is mostly the software rasteriser.
+- Null bench gate against `81a57d1`: 3 rounds, all 9 within the threshold, ratios 0.990 to 1.059.
+
+#### Checks
+
+In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275, Xvfb, Weston
+headless.
+
+- fmt, also of the fuzz workspace, which builds; clippy `-D warnings`, workspace, all targets and
+  features; rustdoc `-D warnings`; cargo-deny; audit against the budget of the base;
+  `rhi_sim --null`; `package_slang.py`: pass.
+- Workspace tests, all features: 405 passed, 149 ignored. Libraries and tests of the facade with none, native, wgpu
+  and both: 135, 160, 137, 163 passed. The native tree has no wgpu. MSRV 1.88, workspace, all
+  targets, features and doctests: pass.
+- `tests/lifetimes.rs`, the same programs on Null, wgpu and native: 8292 distinct compute pipelines
+  on native, each with its own layout and set layout, and as many render pipelines (600 on the
+  others); objects destroyed while the GPU uses them, with the result checked; recordings whose
+  pipeline is gone; dropped compilations. Native alone: every table filled, a typed error, one
+  destruction, and creation works again. The leaf's own tests add layouts that outlive their
+  handles, equal objects with several handles, a lost device and full bind groups.
+- `tests/empty_groups.rs`: an empty group between two used ones, in a compute and in a render
+  pipeline, the same values on wgpu and native.
+- `tests/window.rs`, 16 programs: pass on Xlib, Xcb and Wayland, on native and wgpu where the program
+  applies to it. Native also under synchronization validation, clean.
+- Native steps of `ci.yml` with synchronization validation, as they are and staged: every test
+  passes. `check_validation.py`, run for each of the 27 logs by itself, is clean for all but
+  `textures` and its staged run, which have the four reports in `native_compressed` known from
+  `main`; six runs each of the staged suite on the base and here gave the same four.
+- Miri on the leaf's library tests: every host test passes but one that was stopped after
+  about 40 minutes, `the_leaf_takes_every_layout_within_the_limits`. Neither it nor the file it tests
+  changed here.
+- Mutation test of the admission (100000 modules, seed 1, with spirv-val of Ubuntu's package, not
+  the pinned build of CI): pass. `rhi_golden --compare-vulkan`: pass. `--adapter lavapipe`:
+  `textured` differs, with the same hash as on the base (Mesa version, #65).
+- Windows: libraries, tests and examples of both crates pass `cargo check` for
+  `x86_64-pc-windows-gnu`.
+
+#### Found on the way
+
+- lavapipe on X11 reports a destroyed window as a surface it does not support, which Vulkan gives
+  no way to ask about further. A surface therefore remembers which adapters could present to it.
+- The example of a frame loop in the crate docs configured a resized surface with its old size
+  again. On native that would have been `Outdated` for ever; it now takes `current_size`.
+
+#### Gaps
+
+- No GPU and no Windows. The minimized window's `(0, 0)` is asserted by a test only Win32 runs; it
+  was compiled, not run.
+- A surface that no adapter was asked about before its window went is still `Unsupported` where the
+  driver says so.
+- Destroying a shader module or pipeline layout walks the facade's pipeline cache, as before. With
+  thousands of pipelines, a hot reload that destroys many modules pays that for each. Not measured.
+- Memory of layouts was not measured by itself.
+- Vulkan errors other than "surface lost" for a destroyed window on other drivers are not known.
+- Hosted CI has not run on this branch. The fuzz targets were built, not run.
+
+#### Still needed on real hardware
+
+1. `lifetimes` and `empty_groups` with `--include-ignored`, and the leaf's `lifetime` tests, with
+   and without synchronization validation: 8192 live pipelines and 16384 descriptor pools on the
+   NVIDIA driver, its memory included.
+2. `lifetime_cost` in release: memory and time of a group and a pipeline there.
+3. `window` on Win32: the size after a resize, `(0, 0)` while minimized, and `Lost` for a destroyed
+   window on native and on wgpu.
+4. `tools/object_cost.py --base` against `81a57d1`: a cost below the noise of this container.
+
+#### Open questions
+
+1. Is `None` on wgpu acceptable until V6, given that only `unsafe` code could ask?
+2. Is 16384 bind groups enough for the renderer? More needs descriptor pools shared by several
+   groups.
+3. Should pipelines have a budget of memory besides their number? 8192 can be more than the GTX 650
+   has room for, and the driver's `OutOfMemory` is the only guard.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration

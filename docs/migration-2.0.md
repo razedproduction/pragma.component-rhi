@@ -71,9 +71,9 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Change.** Native now creates buffers (with `STORAGE`, `UNIFORM`, `INDIRECT` usage), bind
   group layouts, bind groups, pipeline layouts and compute pipelines, runs buffer copies,
   clears and compute passes. Textures, views, samplers, render pipelines and render commands
-  still return `NativeUnsupported`. Native bind group layouts accept buffer bindings only;
-  empty layouts are accepted since S10 (`tests/empty_groups.rs`). There are no push constants (the facade has none). Native
-  compute pipelines are created synchronously when the job is prepared, so
+  still return `NativeUnsupported`. Native bind group layouts accept buffer bindings only; empty
+  layouts are accepted since S10 (`tests/empty_groups.rs`). There are no push constants (the facade
+  has none). Native compute pipelines are created synchronously when the job is prepared, so
   `compile_compute_pipeline` does not run off thread on native.
 - **Affects.** Consumers that mix textures with compute on native: renderer, ui.
 - **Rework.** Keep graphics on wgpu until V5c/V6; use uniform buffers instead of push
