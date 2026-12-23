@@ -769,11 +769,13 @@ while timing is on.
 
 The native provider (#62) writes the same pair around each pass of the caller's
 buffers into a ring of query pools and reads it without waiting once the
-submission completed. It reports no separate recording and queue CPU times.
+submission completed. Its `record` time is the translation of the commands and the recording of
+the command buffer, without the checks between them or waiting for a free command buffer.
 
 `Device::memory_report` returns wgpu's allocator totals (live
-sub-allocations, reserved blocks and their counts) on Vulkan and D3D12 and
-`None` on Null and native devices. Null keeps `allocated_bytes`. Driver
+sub-allocations, reserved blocks and their counts) on Vulkan and D3D12, and
+on native the bytes and number of its allocations, one for each buffer and
+texture. It is `None` on Null. Null keeps `allocated_bytes`. Driver
 heaps outside the allocator are measured per process by the cost harness.
 
 ## Presentation and recovery

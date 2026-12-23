@@ -399,7 +399,8 @@ impl Device {
     }
 
     /// Device memory in use by buffers and textures, if the backend accounts it (the null
-    /// backend does; wgpu does not expose it).
+    /// backend does; wgpu does not expose it). Staging memory kept for later uploads and
+    /// readbacks counts.
     ///
     /// ```
     /// # use pragma_rhi::*;

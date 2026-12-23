@@ -867,7 +867,7 @@ impl Device {
             if size == 0 || size > MAX_SIZE {
                 return Err(Error::Memory(size));
             }
-            d.check_count(size)?;
+            d.check_count()?;
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             if matches!(place, Place::Unmapped { .. }) {
                 d.wait_room()?;
@@ -883,8 +883,8 @@ impl Device {
             Ok((id, index))
         })
     }
-    /// One more allocation stays within the device's count.
-    fn check_count(&self, size: u64) -> Result<(), Error> {
+    /// One more allocation stays within the device's count: every buffer and texture has one.
+    pub(super) fn check_count(&self) -> Result<(), Error> {
         let limit = self
             .adapter
             .props
@@ -892,7 +892,11 @@ impl Device {
             .max_memory_allocation_count
             .min(4096);
         if self.allocation_count() >= limit as usize {
-            return Err(Error::Memory(size));
+            return Err(Error::Limit {
+                limit: "live_memory_allocations",
+                requested: u64::from(limit).saturating_add(1),
+                max: limit.into(),
+            });
         }
         Ok(())
     }

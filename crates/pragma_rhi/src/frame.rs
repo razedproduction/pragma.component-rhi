@@ -161,6 +161,8 @@ impl<T> PerFrame<T> {
 #[derive(Debug)]
 pub(crate) enum Garbage {
     Buffer(BufferObj, BufferInfo),
+    /// A small staging buffer of a readback, unmapped: kept for the next one.
+    Readback(BufferObj, BufferInfo),
     Texture(TextureObj, u64),
     /// A presented or discarded swapchain texture: its memory belongs to the surface.
     SurfaceTexture(TextureObj, u64),
@@ -423,6 +425,7 @@ impl Device {
     fn free(&mut self, garbage: Garbage) {
         match garbage {
             Garbage::Buffer(obj, info) => self.backend.destroy_buffer(obj, &info),
+            Garbage::Readback(obj, info) => self.keep_staging(obj, info),
             Garbage::Texture(obj, bytes) => self.backend.destroy_texture(obj, bytes),
             Garbage::SurfaceTexture(obj, bytes) => {
                 self.backend.release_surface_texture(obj, bytes);

@@ -402,6 +402,12 @@ impl Device {
             .saturating_add(self.dispatch.textures.images())
             .saturating_add(self.staging.allocations())
     }
+    /// Bytes of device memory allocated and the number of allocations, destroyed resources that
+    /// the GPU may still use and blocks for staged copies included.
+    pub fn memory_use(&self) -> (u64, u64) {
+        let bytes = self.allocated.saturating_add(self.staging.bytes());
+        (bytes, self.allocation_count() as u64)
+    }
     /// Query this queue's optional operations before choosing a variant.
     pub fn scan_capabilities(&self) -> Capabilities {
         let l = self.adapter.props.limits;

@@ -217,7 +217,23 @@ fn native_measures_passes() -> Result {
     )?;
     let support = device.enable_pass_timing(&PassTimingDescriptor::new(3, 2))?;
     assert!(matches!(support, TimestampSupport::Measured { period_ns } if period_ns > 0.0));
-    assert_eq!(device.memory_report(), None);
+    let before = device.memory_report().ok_or("no memory report")?;
+    let bytes = 1 << 20;
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: bytes,
+        usage: BufferUsages::COPY_DST,
+    })?;
+    let with = device.memory_report().ok_or("no memory report")?;
+    assert!(with.allocated >= before.allocated + bytes);
+    assert_eq!(with.allocations, before.allocations + 1);
+    // Every resource has memory of its own.
+    assert_eq!(
+        (with.reserved, with.blocks),
+        (with.allocated, with.allocations)
+    );
+    device.destroy_buffer(buffer)?;
+    assert_eq!(device.memory_report(), Some(before));
     let view = target(&mut device)?;
     for round in 0..4 {
         let index = device.submit([passes(view, "a"), passes(view, "b")])?;
@@ -226,9 +242,15 @@ fn native_measures_passes() -> Result {
         assert_eq!(report.submission(), Some(index));
         assert_eq!(report.untimed_passes(), 1);
         let times: Vec<_> = report.passes().iter().map(|p| p.time).collect();
-        eprintln!("round {round}: {times:?}");
+        eprintln!("round {round}: {times:?} {:?}", report.cpu());
         assert_eq!(times.len(), 3);
         assert!(times.iter().all(|t| matches!(t, PassTime::Measured(_))));
+        let cpu = report.cpu();
+        let (record, queue) = (
+            cpu.record.ok_or("no recording time")?,
+            cpu.queue.ok_or("no queue time")?,
+        );
+        assert!(!record.is_zero() && !queue.is_zero() && record + queue <= cpu.execute);
     }
     // Both slots pending at once, a submission without passes, and re-enabling.
     let first = device.submit([passes(view, "a")])?;

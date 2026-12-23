@@ -22,6 +22,7 @@ use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Most live descriptor set layouts, pipeline layouts, compute pipelines and render pipelines
 /// per device, each counted alone (DECISIONS.md #72).
@@ -628,6 +629,16 @@ impl Group {
 /// Bytes of the private indirect scratch: MAX_INDIRECT triples of three words.
 const SCRATCH_BYTES: u64 = 3072;
 
+/// The CPU time of an accepted stream; see [`Device::submit_times`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubmitTimes {
+    /// Recording the checked stream into a command buffer.
+    pub record: Duration,
+    /// The call that hands the command buffer to the queue.
+    pub queue: Duration,
+}
+
 /// The device's compute translator state.
 #[derive(Default)]
 pub(super) struct State {
@@ -653,6 +664,7 @@ pub(super) struct State {
     pub(super) render: render::State,
     /// Timestamp query pools.
     pub(super) timing: timestamps::State,
+    times: SubmitTimes,
 }
 
 /// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
@@ -2081,6 +2093,11 @@ impl Device {
         result
     }
 
+    /// The CPU time the last accepted stream took.
+    pub const fn submit_times(&self) -> SubmitTimes {
+        self.dispatch.times
+    }
+
     /// What the device allows layouts to declare.
     pub fn compute_limits(&self) -> ComputeLimits {
         ComputeLimits::from_vk(&self.adapter.props.limits)
@@ -2342,7 +2359,8 @@ impl Device {
         // and come back whatever happens; only an accepted submission changes them.
         let mut textures = std::mem::take(&mut self.dispatch.textures);
         textures.begin();
-        let record = |textures: &mut texture::State| -> Result<(), Error> {
+        let record = |textures: &mut texture::State| -> Result<SubmitTimes, Error> {
+            let start = Instant::now();
             // Held until the swapchains know of the submission: a surface on another thread
             // may be retiring one of them.
             let mut queue = self.raw.queue();
@@ -2615,15 +2633,21 @@ impl Device {
                     .wait_dst_stage_mask(&gates.stages)
                     .signal_semaphores(&gates.signals)
                     .push_next(&mut timeline);
+                let recorded = Instant::now();
                 self.raw
                     .queue_submit(queue.raw, &[info], vk::Fence::null())?;
+                let times = SubmitTimes {
+                    record: recorded.saturating_duration_since(start),
+                    queue: recorded.elapsed(),
+                };
                 textures.gates.passed(&mut queue, index);
+                Ok(times)
             }
-            Ok(())
         };
         let recorded = record(&mut textures);
-        if recorded.is_ok() {
+        if let Ok(times) = recorded {
             textures.commit(index);
+            self.dispatch.times = times;
         }
         self.dispatch.textures = textures;
         if let Err(e) = recorded {

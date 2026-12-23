@@ -11,10 +11,20 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 - Native texel loads are checked by the device where it has `robustImageAccess`, else clamped, as on
   wgpu; every load had two branches. A load outside the image reads zero or, without the feature, a
   texel of the image; it was always zero (DECISIONS #79, ledger L-35).
+- Native: too many live memory allocations are `LimitExceeded` with `live_memory_allocations`, was
+  `OutOfMemory` (DECISIONS #81, ledger L-36).
+- Small readbacks use their staging buffers again, on every provider: reading a few texels in every
+  frame allocates no device memory (DECISIONS #81).
 - Leaf: `ImageLoadGuard`, `AdmittedModule::with_guard`, `Adapter::image_load_guard`,
   `Device::image_load_guard`.
 - Leaf: `begin_render_pipeline`, `begin_compute_pipeline` and `PipelineJob` compile on any thread;
   `finish_pipeline`, `settle_pipelines`, `pipeline_builds`.
+
+### Added (S11 renderer findings)
+
+- `Surface::simulate_window_loss` on Null: `configure_surface` is `Lost` from then on.
+- Native: `Device::memory_report`, and the CPU times `record` and `queue` of `PassTimes`.
+- Leaf: `Device::memory_use`, `Device::submit_times`, `SubmitTimes`.
 
 ### Fixed (S11 renderer findings)
 

@@ -1562,10 +1562,7 @@ impl Device {
                     .map_err(|_| Error::Memory(0))?;
                 list.resize(subresources, vk::ImageLayout::UNDEFINED);
             }
-            let limit = d.adapter.props.limits.max_memory_allocation_count.min(4096);
-            if d.allocation_count() >= usize::try_from(limit).unwrap_or(usize::MAX) {
-                return Err(Error::Memory(0));
-            }
+            d.check_count()?;
             let state = &mut d.dispatch.textures;
             state.images.try_reserve(1).map_err(|_| Error::Memory(0))?;
             // A stream touches each live texture at most once.

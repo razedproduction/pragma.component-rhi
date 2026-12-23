@@ -22,7 +22,7 @@ pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::dispatch::{
     BindingKind, BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, GroupResource,
     INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_GROUPS, MAX_INDIRECT, MAX_OBJECTS,
-    MAX_OFFSETS, Stages,
+    MAX_OFFSETS, Stages, SubmitTimes,
 };
 pub use transfer::jobs::PipelineJob;
 pub use transfer::limits::DeviceLimits;

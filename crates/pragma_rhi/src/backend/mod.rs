@@ -1205,7 +1205,17 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.memory_report(),
-            _ => None,
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let (bytes, count) = d.memory_use();
+                Some(crate::MemoryReport {
+                    allocated: bytes,
+                    reserved: bytes,
+                    allocations: count,
+                    blocks: count,
+                })
+            }
+            Self::Null(_) => None,
         }
     }
 
@@ -1254,8 +1264,9 @@ fn native_execute(
     d: &mut pragma_rhi_vk::Device,
     batches: &[Batch<'_>],
     index: u64,
-    probe: Option<&mut crate::timing::Probe>,
+    mut probe: Option<&mut crate::timing::Probe>,
 ) -> Result<(), RhiError> {
+    let start = probe.is_some().then(std::time::Instant::now);
     let mut timer = probe.as_ref().and_then(|p| {
         let slot = u32::try_from(p.slot?).ok()?;
         d.forget_timestamps(slot);
@@ -1264,11 +1275,20 @@ fn native_execute(
     // The device owns the stream's storage, so a steady-state submission allocates nothing.
     d.record_reset();
     let result = native_record(d, batches, timer.as_mut());
-    if let (Some(probe), Some(timer)) = (probe, timer) {
+    let translated = start.map(|start| start.elapsed());
+    if let (Some(probe), Some(timer)) = (probe.as_mut(), timer) {
         probe.timed = timer.timed();
     }
     match result {
-        Ok(()) => d.submit_recorded(index).map_err(native_error),
+        Ok(()) => {
+            d.submit_recorded(index).map_err(native_error)?;
+            if let Some((probe, translated)) = probe.zip(translated) {
+                let times = d.submit_times();
+                probe.record = Some(translated.saturating_add(times.record));
+                probe.queue = Some(times.queue);
+            }
+            Ok(())
+        }
         Err(e) => {
             d.record_reset();
             Err(e)

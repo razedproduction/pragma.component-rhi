@@ -131,10 +131,11 @@ pub struct SubmitCpuTime {
     /// Everything the backend did, from receiving the translated commands to returning.
     pub execute: Duration,
     /// Within `execute`: backend command recording, from the first encoder to the last
-    /// finished command buffer. `None` on Null and native devices, which do not report it.
+    /// finished command buffer. On native the translation of the commands and the recording of
+    /// the command buffer, without the checks between them or waiting for a free command
+    /// buffer. `None` on Null.
     pub record: Option<Duration>,
-    /// Within `execute`: the queue submission call alone. `None` on Null and native
-    /// devices, which do not report it.
+    /// Within `execute`: the queue submission call alone. `None` on Null.
     pub queue: Option<Duration>,
     /// The whole submission, from the start of validation to the returned fence.
     pub total: Duration,
@@ -607,8 +608,11 @@ impl Device {
         Ok(true)
     }
 
-    /// The device memory allocator's report, where the backend keeps one: wgpu on Vulkan and
-    /// D3D12. `None` on Null (see [`Self::allocated_bytes`]) and native devices.
+    /// The device memory allocator's report, where the backend keeps one: native, and wgpu on
+    /// Vulkan and D3D12. `None` on Null (see [`Self::allocated_bytes`]). On native every
+    /// buffer, texture and block for uploads has a memory block of its own, so `reserved` equals
+    /// `allocated` and `blocks` equals `allocations`; what was destroyed counts until the GPU is
+    /// done with it.
     ///
     /// ```
     /// # use pragma_rhi::*;

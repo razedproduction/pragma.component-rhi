@@ -208,6 +208,14 @@ impl Default for State {
 
 impl State {
     /// Allocations this holds, at most [`BLOCKS`] and one.
+    pub(super) fn bytes(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|b| &b.buffer)
+            .chain(&self.readback)
+            .fold(0, |sum, b| sum.saturating_add(b.bytes))
+    }
+
     pub(super) fn allocations(&self) -> usize {
         self.blocks
             .len()
@@ -365,7 +373,7 @@ impl Device {
             match grown {
                 Ok(at) => found = Some(at),
                 // Without the memory for another block the existing ones have to do.
-                Err(Error::Memory(_)) if !self.staging.blocks.is_empty() => {}
+                Err(Error::Memory(_) | Error::Limit { .. }) if !self.staging.blocks.is_empty() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -419,7 +427,7 @@ impl Device {
     ) -> Result<Buffer, Error> {
         #[cfg(test)]
         super::fault(super::Fault::Staging)?;
-        self.check_count(BLOCK)?;
+        self.check_count()?;
         let place = Place::Mapped {
             non_coherent: false,
             host_read,

@@ -477,3 +477,18 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   matters. A constant mip level of zero costs nothing; prefer it to one from a buffer.
 - **Verify.** `cargo test -p pragma_rhi --all-features --lib guards -- --ignored --nocapture`.
 - **Status.** open.
+
+### L-36 Too many allocations, memory and CPU times on native
+
+- **Change.** On native a buffer, texture or readback beyond the device's count of memory
+  allocations is `LimitExceeded` with `live_memory_allocations`, was `OutOfMemory`; in the leaf
+  `Error::Limit`, was `Error::Memory` (DECISIONS #81). `Device::memory_report` is `Some` there,
+  and `SubmitCpuTime::record` and `queue` are `Some`. On every provider the staging buffers of
+  small readbacks stay allocated, at most 4 MiB. New: `Surface::simulate_window_loss` on Null.
+- **Affects.** Code that matches `OutOfMemory` to ask again later, such as the renderer's picking;
+  tests that expect `None` from native, or that Null's `allocated_bytes` returns to its old value
+  after a readback.
+- **Rework.** Match `LimitExceeded` too. Compare live handles, or `allocated_bytes` after the first
+  readback.
+- **Verify.** `cargo test -p pragma_rhi --all-features --lib upload -- --include-ignored`.
+- **Status.** open.
