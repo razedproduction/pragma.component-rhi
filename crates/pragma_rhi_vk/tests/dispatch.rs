@@ -219,21 +219,21 @@ fn layouts_follow_the_device_limits() -> T {
             .map(|i| LayoutBinding::new(i, BufferKind::Storage, dynamic, cs))
             .collect()
     };
-    // The largest count of storage buffers a stage may see, within the crate's cap of 32.
-    let most = limits.stage_storage.min(limits.layout_storage).min(32);
+    // The largest count of storage buffers a stage may see, within the crate's cap of 1000.
+    let most = limits.stage_storage.min(limits.layout_storage).min(1000);
     d.create_set_layout(&storage(most, false))?;
-    if most < 32 {
+    if most < 1000 {
         assert!(matches!(
             d.create_set_layout(&storage(most + 1, false)),
             Err(Error::Layout(_))
         ));
     } else {
-        assert!(d.create_set_layout(&storage(33, false)).is_err());
+        assert!(d.create_set_layout(&storage(1001, false)).is_err());
     }
     // Dynamic storage buffers: the layout limit, then one more.
-    let dynamic = limits.layout_storage_dynamic.min(32);
+    let dynamic = limits.layout_storage_dynamic.min(most);
     d.create_set_layout(&storage(dynamic, true))?;
-    if dynamic < 32 && dynamic < limits.stage_storage {
+    if dynamic < most {
         assert!(matches!(
             d.create_set_layout(&storage(dynamic + 1, true)),
             Err(Error::Layout(_))

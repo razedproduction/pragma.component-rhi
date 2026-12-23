@@ -401,7 +401,7 @@ impl Instance {
                                 device_type,
                                 backend: Backend::Vulkan,
                             },
-                            limits: Limits::default(),
+                            limits: Limits::from_native(&a.limits()),
                             inner: AdapterInner::Native(Box::new(a)),
                         }
                     })

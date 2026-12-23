@@ -20,6 +20,7 @@ pub use transfer::dispatch::{
     BindingKind, BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, GroupResource,
     INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_INDIRECT, MAX_OFFSETS, Stages,
 };
+pub use transfer::limits::DeviceLimits;
 pub use transfer::present::{
     Frame, PresentConfig, PresentModeKind, Presented, Surface, SurfaceFault, SurfaceFormat,
     SurfaceInfo, SurfaceSupport,
@@ -108,6 +109,16 @@ pub enum Error {
     /// A descriptor or pipeline layout exceeds what the device allows.
     #[error("native layout exceeds the device: {0}")]
     Layout(&'static str),
+    /// A pipeline needs more of something the device bounds than it has.
+    #[error("native limit `{limit}` exceeded: requested {requested}, the maximum is {max}")]
+    Limit {
+        /// The name of the limit, in the facade's spelling.
+        limit: &'static str,
+        /// What the pipeline needs.
+        requested: u64,
+        /// What the device has.
+        max: u64,
+    },
     /// A texture, view, sampler or texture copy breaks a rule or a device limit.
     #[error("native texture: {0}")]
     Texture(&'static str),

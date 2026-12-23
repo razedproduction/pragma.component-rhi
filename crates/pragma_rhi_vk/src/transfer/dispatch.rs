@@ -32,8 +32,8 @@ pub const MAX_INDIRECT: usize = 256;
 /// Indirect counts above this in any dimension dispatch nothing: the Vulkan-guaranteed
 /// minimum of `maxComputeWorkGroupCount`, equal to the facade's limit.
 pub const INDIRECT_LIMIT: u32 = 65_535;
-/// Most bindings in one descriptor set layout.
-pub const MAX_BINDINGS: usize = 32;
+/// Most bindings in one descriptor set layout (the device may allow fewer).
+pub const MAX_BINDINGS: usize = 1000;
 
 /// What a buffer binding holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -461,7 +461,7 @@ pub struct ComputeLimits {
 }
 
 impl ComputeLimits {
-    fn from_vk(l: &vk::PhysicalDeviceLimits) -> Self {
+    pub(super) fn from_vk(l: &vk::PhysicalDeviceLimits) -> Self {
         Self {
             bound_sets: l.max_bound_descriptor_sets,
             stage_uniform: l.max_per_stage_descriptor_uniform_buffers,
@@ -793,8 +793,13 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
-            if bindings.is_empty() || bindings.len() > MAX_BINDINGS {
-                return Err(Error::Layout("a set layout needs 1 to 32 bindings"));
+            let most = usize::try_from(d.adapter.max_set)
+                .unwrap_or(usize::MAX)
+                .min(MAX_BINDINGS);
+            if bindings.is_empty() || bindings.len() > most {
+                return Err(Error::Layout(
+                    "a set layout needs 1 to 1000 bindings, within what the device takes",
+                ));
             }
             let mut key = Vec::new();
             key.try_reserve_exact(bindings.len())
@@ -1072,9 +1077,15 @@ impl Device {
                 || x > limits.max_compute_work_group_size[0]
                 || y > limits.max_compute_work_group_size[1]
                 || z > limits.max_compute_work_group_size[2]
-                || interface.shared > limits.max_compute_shared_memory_size
             {
                 return Err(Error::Unavailable);
+            }
+            if interface.shared > limits.max_compute_shared_memory_size {
+                return Err(Error::Limit {
+                    limit: "max_compute_workgroup_storage_size",
+                    requested: interface.shared.into(),
+                    max: limits.max_compute_shared_memory_size.into(),
+                });
             }
             d.check_interface(layout, interface, |stages| stages.compute)?;
             let key = (layout, module);

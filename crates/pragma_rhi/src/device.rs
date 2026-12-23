@@ -1067,6 +1067,18 @@ impl Device {
         };
         let (key, info) =
             validate_render(desc, layout.serial, &groups, vertex, fragment, &self.limits)?;
+        // Vulkan counts an output without a color target too (DECISIONS.md #66). Outputs are
+        // sorted by location.
+        if self.backend.native()
+            && let Some((location, _)) = fragment.and_then(|stage| stage.entry.outputs.last())
+            && *location >= self.limits.max_color_attachments
+        {
+            return Err(RhiError::limit(
+                "max_color_attachments",
+                u64::from(*location).saturating_add(1),
+                self.limits.max_color_attachments,
+            ));
+        }
         let stages: Vec<&EntryReflection> = core::iter::once(vertex.entry)
             .chain(fragment.map(|stage| stage.entry))
             .collect();
