@@ -1,5 +1,8 @@
 //! Facade descriptions translated to the native leaf's.
 
+use core::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, PoisonError};
+
 use pragma_rhi_vk as vk;
 
 use crate::binding::{BindingType, BufferBindingType, SamplerBindingType, TextureSampleType};
@@ -9,6 +12,90 @@ use crate::{
     TextureDimension, TextureFormat, TextureInfo, TextureUsages, TextureViewDimension,
     TextureViewInfo,
 };
+
+/// The native device, with the pipelines nobody refers to any more.
+#[derive(Debug)]
+pub(crate) struct NativeDevice {
+    device: Box<vk::Device>,
+    unreferenced: Arc<Mutex<Vec<u64>>>,
+}
+
+impl NativeDevice {
+    pub(crate) fn new(device: vk::Device) -> Self {
+        Self {
+            device: Box::new(device),
+            unreferenced: Arc::default(),
+        }
+    }
+
+    /// The reference for one creation of the leaf's pipeline `id`.
+    pub(super) fn pipeline(&self, id: u64) -> NativePipeline {
+        NativePipeline {
+            id,
+            hold: Arc::new(Hold {
+                id,
+                unreferenced: Arc::clone(&self.unreferenced),
+            }),
+        }
+    }
+
+    /// Gives the leaf back the pipelines whose last reference is gone.
+    pub(super) fn collect(&mut self) {
+        let mut ids = self
+            .unreferenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in ids.drain(..) {
+            self.device.release_pipeline(id);
+        }
+    }
+}
+
+impl Deref for NativeDevice {
+    type Target = vk::Device;
+    fn deref(&self) -> &vk::Device {
+        &self.device
+    }
+}
+
+impl DerefMut for NativeDevice {
+    fn deref_mut(&mut self) -> &mut vk::Device {
+        &mut self.device
+    }
+}
+
+/// A counted reference to a native pipeline, as wgpu's objects are: the pipeline table, the
+/// pipeline cache and compilations on other threads each hold one (DECISIONS.md #73). The last
+/// one to go leaves the id for [`NativeDevice::collect`], because only the device's owner may
+/// talk to the leaf.
+#[derive(Debug, Clone)]
+pub(crate) struct NativePipeline {
+    /// Beside the count, so that a draw reads it without following the reference.
+    pub(super) id: u64,
+    hold: Arc<Hold>,
+}
+
+impl NativePipeline {
+    /// Whether there is another reference to the same creation.
+    pub(super) fn shared(&self) -> bool {
+        Arc::strong_count(&self.hold) > 1
+    }
+}
+
+#[derive(Debug)]
+struct Hold {
+    id: u64,
+    unreferenced: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.unreferenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.id);
+    }
+}
 
 pub(super) const fn format(format: TextureFormat) -> vk::TexelFormat {
     use TextureFormat as F;
@@ -107,6 +194,7 @@ pub(crate) fn surface_capabilities(support: &vk::SurfaceSupport) -> SurfaceCapab
         present_modes: support.modes.iter().filter_map(mode).collect(),
         alpha_modes: support.alphas.iter().filter_map(alpha).collect(),
         usages,
+        current_size: support.extent.map(|[width, height]| (width, height)),
     }
 }
 

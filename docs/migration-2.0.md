@@ -71,9 +71,9 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Change.** Native now creates buffers (with `STORAGE`, `UNIFORM`, `INDIRECT` usage), bind
   group layouts, bind groups, pipeline layouts and compute pipelines, runs buffer copies,
   clears and compute passes. Textures, views, samplers, render pipelines and render commands
-  still return `NativeUnsupported`. Native bind group layouts accept buffer bindings only;
-  empty layouts are rejected. There are no push constants (the facade has none). Native
-  compute pipelines are created synchronously when the job is prepared, so
+  still return `NativeUnsupported`. Native bind group layouts accept buffer bindings only; empty
+  layouts are accepted since S10 (`tests/empty_groups.rs`). There are no push constants (the facade
+  has none). Native compute pipelines are created synchronously when the job is prepared, so
   `compile_compute_pipeline` does not run off thread on native.
 - **Affects.** Consumers that mix textures with compute on native: renderer, ui.
 - **Rework.** Keep graphics on wgpu until V5c/V6; use uniform buffers instead of push
@@ -126,10 +126,16 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 
 ### L-15 Native resource lifetimes and limits
 
-- **Change.** Native set layouts, pipeline layouts and pipelines are deduplicated and live as
-  long as the device (at most 256 of each, **permanent**: destroying the facade object does not
-  free them); bind groups hold a private descriptor pool each (at most 4096 live). Exceeding a
-  limit is an error (`Memory`), not a fallback. Layouts are checked against the device's
+- **Change.** Native set layouts, pipeline layouts and pipelines are deduplicated. Since S10
+  (DECISIONS #72 to #74, #76) they are freed once their handles, everything made from them and the
+  submissions that use them are gone; before, they lived as long as the device, 256 of each at
+  most. At most 8192 distinct ones of each kind are alive, and 16384 bind groups (was 4096).
+  Groups of one layout share descriptor pools, so many groups of few layouts cost less memory than
+  one group of each of many layouts. Exceeding a limit is `RhiError::LimitExceeded` (was
+  `OutOfMemory`), not a fallback; it goes away when objects are destroyed. In the leaf an id
+  without a handle is refused, and a stream that names a released pipeline cannot be submitted;
+  `release_set_layout`, `release_pipeline_layout` and `release_pipeline` give handles back, one
+  for each create. Layouts are checked against the device's
   descriptor limits before Vulkan sees them (`Error::Layout`: sets, per-stage and per-layout
   uniform and storage buffers, dynamic counts), so a layout valid on wgpu can be refused on a
   device with smaller limits. Since L-31 the facade refuses it first, with the limit's name. A
@@ -139,8 +145,10 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Consumers that create many distinct pipelines or groups per frame, or layouts
   near the device limits.
 - **Rework.** Reuse groups and layouts across frames; bind per-dispatch values through
-  dynamic offsets.
-- **Verify.** `native_destroy_while_pending`, `layouts_follow_the_device_limits`, the layout
+  dynamic offsets. Destroy layouts and pipelines that are no longer needed, after hot reload
+  too: that now has an effect. Match `LimitExceeded` where a full table was expected as
+  `OutOfMemory`. Leaf users call the release functions once for each create.
+- **Verify.** `tests/lifetimes.rs`, `native_destroy_while_pending`, `layouts_follow_the_device_limits`, the layout
   limit unit tests.
 - **Status.** open.
 
@@ -411,10 +419,16 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   can notice against wgpu is listed in `docs/architecture.md`, "Surfaces of the native
   provider". The first row matters most: a configuration whose size is not the window's gives
   `Outdated` from every `acquire_frame` until the two agree, where wgpu showed a scaled picture.
+  Since S10 (DECISIONS #75) `SurfaceCapabilities::current_size` has the size to configure with,
+  and `configure_surface` for a destroyed window is `Lost`, on native and wgpu, where it was
+  `Unsupported`; it also ends the configuration.
 - **Affects.** Engine (`clear` example), renderer and platform once they request
   `Provider::Native`. Direct users of the leaf's presentation profile, which is replaced.
-- **Rework.** Facade: configure with the window's size in physical pixels, and skip the frame on
-  `Occluded` and `Timeout`. Leaf:
+- **Rework.** Facade: after `Outdated`, configure with `current_size`, or with the size in physical
+  pixels the window library reports where it is `None` (Wayland, wgpu); skip the configuration while
+  a side is zero, and skip the frame on `Occluded` and `Timeout`. Treat `Lost` from
+  `configure_surface` as a window that is gone: make a new surface from a living window. Code that
+  took `Unsupported` for that case has to match `Lost`. Leaf:
 
   | Removed | Instead |
   |---|---|

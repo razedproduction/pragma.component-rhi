@@ -134,6 +134,9 @@ jobs:
           cargo test -p pragma_rhi --all-features --test admission -- --include-ignored --nocapture --test-threads=1 --skip wgpu_keeps_what_memory_holds 2>&1 | tee target/admission.log
           grep -F 'native against wgpu' target/admission.log
           cargo test -p pragma_rhi --all-features --test limits -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/limits.log
+          # Null, wgpu and native run the same programs (DECISIONS.md #72 to #74).
+          cargo test -p pragma_rhi --all-features --test lifetimes -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/lifetimes.log
+          cargo test -p pragma_rhi --all-features --test empty_groups -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/empty-groups.log
           cargo test -p pragma_rhi --all-features --test object_cost -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/object-cost.log
           grep -F 'picture objects=200 variant=change' target/object-cost.log
           # Surfaces, Xlib and Xcb, native alone: wgpu breaks rules of the layer when a surface
@@ -150,7 +153,7 @@ jobs:
           done
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/object-cost.log target/window.log target/parity.log target/oracle.log target/staged-*.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/lifetimes.log target/empty-groups.log target/object-cost.log target/window.log target/parity.log target/oracle.log target/staged-*.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: |

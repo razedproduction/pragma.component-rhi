@@ -4,6 +4,27 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added (S10 lifetimes)
+
+- `SurfaceCapabilities::current_size`: the size to configure a surface with after
+  `SurfaceError::Outdated`. `None` where nobody dictates one (Wayland) and on the wgpu provider,
+  which cannot tell; `Some((0, 0))` for a minimized window on Windows (DECISIONS #75).
+- The native provider accepts bind group layouts and bind groups without entries, as wgpu and Null
+  do.
+- Leaf: `Device::release_set_layout`, `release_pipeline_layout` and `release_pipeline`;
+  `MAX_OBJECTS` and `MAX_GROUPS`.
+
+### Changed (S10 lifetimes, breaking toward 2.0)
+
+- Native bind group layouts, pipeline layouts and pipelines are freed after their last use. The
+  limit counts live ones, 8192 of each kind; it was 256 ever created. Live bind groups: 16384, was
+  4096. A full table is `RhiError::LimitExceeded`, was `OutOfMemory` (DECISIONS #72 to #74, ledger
+  L-15).
+- Native bind groups of one layout share descriptor pools of 4 to 128 sets; each group had a pool of
+  its own, about 68 KB of host memory on an NVIDIA driver (DECISIONS #76).
+- `configure_surface` returns `SurfaceError::Lost`, not `Unsupported`, when the surface's window
+  was destroyed, on native and wgpu, and drops the configuration (DECISIONS #75, ledger L-33).
+
 ### Added (native surfaces)
 
 - Surfaces work on the native provider: `Instance::create_surface`, `surface_capabilities`,

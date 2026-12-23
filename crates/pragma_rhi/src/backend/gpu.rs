@@ -8,8 +8,8 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{
     Batch, BufRegion, ComputeOp, MapFlag, MapMode, Op, RenderOp, TexRegion, convert, wgpu_of,
@@ -879,8 +879,11 @@ impl GpuDevice {
 
     // -- surfaces -------------------------------------------------------------------------
 
-    pub(crate) fn surface_capabilities(&self, surface: &wgpu::Surface<'_>) -> SurfaceCapabilities {
-        capabilities(surface, &self.adapter)
+    pub(crate) fn surface_capabilities(
+        &self,
+        surface: &GpuSurface,
+    ) -> Result<SurfaceCapabilities, RhiError> {
+        surface.capabilities(&self.adapter)
     }
 
     pub(crate) fn configure_surface(
@@ -1118,7 +1121,7 @@ fn encode(
             render.set_blend_constant(wgpu::Color::TRANSPARENT);
             for op in &pass.ops {
                 match op {
-                    RenderOp::SetPipeline(pipeline) => render.set_pipeline(wgpu_of(pipeline)?),
+                    RenderOp::SetPipeline(pipeline) => render.set_pipeline(pipeline.wgpu()?),
                     RenderOp::SetBindGroup(index, group, offsets) => {
                         render.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
@@ -1170,7 +1173,7 @@ fn encode(
             });
             for op in &pass.ops {
                 match op {
-                    ComputeOp::SetPipeline(pipeline) => compute.set_pipeline(wgpu_of(pipeline)?),
+                    ComputeOp::SetPipeline(pipeline) => compute.set_pipeline(pipeline.wgpu()?),
                     ComputeOp::SetBindGroup(index, group, offsets) => {
                         compute.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
@@ -1188,11 +1191,44 @@ fn encode(
 // ---------------------------------------------------------------------------------------------
 // Surfaces
 
-/// What `surface` supports on `adapter`; no formats when it cannot present there.
-pub(crate) fn capabilities(
-    surface: &wgpu::Surface<'_>,
-    adapter: &wgpu::Adapter,
-) -> SurfaceCapabilities {
+/// A wgpu surface and the adapters that could present to it when they were asked. wgpu answers
+/// for a destroyed window as for a surface the adapter does not support, so this tells them
+/// apart. Adapters are kept by what they are: enumerating again makes new ones.
+pub(crate) struct GpuSurface {
+    pub(crate) raw: wgpu::Surface<'static>,
+    presented_by: Mutex<Vec<wgpu::AdapterInfo>>,
+}
+
+impl GpuSurface {
+    pub(crate) fn new(raw: wgpu::Surface<'static>) -> Self {
+        Self {
+            raw,
+            presented_by: Mutex::default(),
+        }
+    }
+
+    /// What it supports on `adapter`: no formats when it cannot present there,
+    /// [`SurfaceError::Lost`] when it could before.
+    pub(crate) fn capabilities(
+        &self,
+        adapter: &wgpu::Adapter,
+    ) -> Result<SurfaceCapabilities, RhiError> {
+        let caps = capabilities(&self.raw, adapter);
+        let info = adapter.get_info();
+        let mut known = self
+            .presented_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (known.contains(&info), caps.is_supported()) {
+            (true, false) => return Err(SurfaceError::Lost.into()),
+            (false, true) => known.push(info),
+            _ => {}
+        }
+        Ok(caps)
+    }
+}
+
+fn capabilities(surface: &wgpu::Surface<'_>, adapter: &wgpu::Adapter) -> SurfaceCapabilities {
     let caps = surface.get_capabilities(adapter);
     SurfaceCapabilities {
         formats: caps
@@ -1211,6 +1247,8 @@ pub(crate) fn capabilities(
             .map(|mode| alpha_mode_from_wgpu(*mode))
             .collect(),
         usages: convert::texture_usages_from_wgpu(caps.usages),
+        // Known to wgpu-hal, which only `unsafe` code can ask.
+        current_size: None,
     }
 }
 

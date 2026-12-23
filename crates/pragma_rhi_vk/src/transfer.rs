@@ -5,7 +5,9 @@ pub mod cache;
 pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
+mod lifetime;
 pub(crate) mod limits;
+mod pools;
 pub mod present;
 pub mod render;
 pub mod scan;
@@ -1011,7 +1013,8 @@ impl Device {
             // SAFETY: private timeline, signaled only by this queue.
             d.completed = unsafe { d.raw.get_semaphore_counter_value(d.semaphore) }?;
             d.retire();
-            d.retire_groups();
+            d.retire_objects();
+            d.retire_images();
             Ok(d.completed)
         })
     }
@@ -1172,6 +1175,10 @@ enum Fault {
     Staging,
     Lane,
     LaneWait,
+    /// The driver has no memory for another descriptor pool.
+    Descriptors,
+    /// Nor for another set in one.
+    DescriptorSet,
     /// The queue of a retired swapchain cannot be drained.
     ChainDrain,
 }

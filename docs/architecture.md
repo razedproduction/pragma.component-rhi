@@ -446,11 +446,44 @@ device's objects before recording: ids and owners, layout equality per set, dyna
 (count, alignment, range), the module's minimum range per binding, workgroup limits, indirect
 usage and bounds. It then records one command buffer with a global memory dependency before
 each data-moving command and a host barrier at the end, and submits on the timeline.
-Layouts and pipelines are structural and device-lifetime; bind groups own one descriptor
-pool each and retire after their last submission. Known tradeoffs: no per-range barriers,
+Layouts and pipelines are structural: an equal description gives the same object. Bind groups
+of one layout share descriptor pools (below). Known tradeoffs: no per-range barriers,
 indirect counts are copied into private scratch and clamped on the device before the
 indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
 synchronously on native.
+
+### Lifetimes of layouts, pipelines and bind groups
+
+Decisions #72 to #74 and #76, `transfer/lifetime.rs` and `transfer/pools.rs`. An object lives while any of these holds:
+
+| Object | Handle | Users | GPU |
+|---|---|---|---|
+| Set layout | one for each create | pipeline layouts, bind groups | through its users |
+| Pipeline layout | one for each create | pipelines | through its pipelines |
+| Pipeline | one for each create; private kernels of the leaf | none | last accepted submission that names it |
+| Bind group | one for each create | none | last accepted submission that names it |
+
+Pipelines and groups that wait for the GPU sit in one heap ordered by submission, which `poll`
+drains together with buffers and images. Freeing one frees the layouts it was the last user of.
+A recorded stream that was not submitted holds nothing: submitting it after a release is an error.
+In the facade a pipeline's handle, the cache and compilations in flight share one count, and the
+last to go releases the leaf's handle (#73).
+
+Limits count live, distinct objects: 8192 of each kind (`MAX_OBJECTS`) and 16384 groups
+(`MAX_GROUPS`). A create at the limit first frees what completed, waits for what only waits for the
+GPU, and in the facade drops pipelines only the cache keeps; then it is `LimitExceeded` with
+`live_bind_group_layouts`, `live_pipeline_layouts`, `live_compute_pipelines`,
+`live_render_pipelines` or `live_bind_groups`. Creating, finding an equal object, binding and
+releasing do not depend on how many are alive. What does: destroying a shader module or pipeline
+layout walks the facade's pipeline cache, as before, and so does a create at the limit.
+
+A group's descriptor set comes from a block, one Vulkan pool for sets of that group's layout alone
+(#76). A layout's first block has room for 4 sets, and each further one doubles what the layout has,
+up to 128 in a block. A set is allocated when a group first needs it. Where the heap above frees a
+group, the set goes back to its block, and the next group of the layout writes it again; nothing
+else decides about reuse, so a set in use is never written. A block that no group uses is kept as a
+spare, at most 32 in a device, and the longest unused goes first. A block with one group left stays,
+so memory follows a peak down only as blocks empty. Blocks are destroyed before their layout.
 
 ## Shader admission
 
@@ -749,7 +782,9 @@ What a program can see that differs from wgpu:
 | Window without area (minimized on Win32) | `Outdated`, then after a configuration `Occluded` from `acquire_frame`; frames come back with the window by themselves | as the driver answers |
 | Content of an acquired image | zero | zero the first time, then what the image last held |
 | Discarded frame | the next acquire returns its image | the image is lost to the swapchain until the next configuration |
-| `Lost` | ends the configuration, as on Null: configure again, or replace the surface | the configuration stays |
+| `current_size` in the capabilities | the window's size; `(0, 0)` without area; `None` on Wayland | always `None`: use the size the window library reports |
+| `Lost` from `acquire_frame` | ends the configuration, as on Null: configure again, or replace the surface | the configuration stays |
+| Window destroyed | `configure_surface` is `Lost` and ends the configuration, if an adapter was asked about the surface or it was configured before; else what the driver says, often `Unsupported` | the same |
 | Dropping a surface, or configuring it on another device, with a frame acquired | allowed; using the frame afterwards is an error | wgpu 30 panics on the drop |
 | Reconfiguring | waits for the queue | waits for the device |
 | Formats | those of `TextureFormat` in the sRGB colour space, sRGB ones first | the same set and more |

@@ -130,6 +130,34 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// The size in the capabilities once it is `size`: a window system may take a moment. None
+    /// on wgpu, which does not tell, and on Wayland, where the swapchain sets the size.
+    fn size_becomes(
+        &self,
+        provider: Provider,
+        kind: Kind,
+        size: (u32, u32),
+    ) -> Result<Option<(u32, u32)>> {
+        let expected = (provider == Provider::Native && kind.sized()).then_some(size);
+        let mut current = None;
+        for _ in 0..50 {
+            self.window.pump();
+            let caps = self.device.surface_capabilities(&self.surface);
+            assert!(caps.is_supported());
+            current = caps.current_size;
+            if current == expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(current, expected);
+        let seen = self.adapter.surface_capabilities(&self.surface);
+        assert_eq!(seen.current_size, expected);
+        Ok(current)
+    }
+}
+
 fn fault<T: std::fmt::Debug>(result: std::result::Result<T, RhiError>) -> SurfaceError {
     match result {
         Err(RhiError::Surface(error)) => error,
@@ -591,9 +619,12 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
                 }
                 assert!(told, "nobody reported the new size");
             }
+            // What the surface says, or the window where nobody tells.
+            let current = r.size_becomes(provider, kind, size)?;
+            let (width, height) = current.unwrap_or(size);
             let config = SurfaceConfiguration {
-                width: size.0,
-                height: size.1,
+                width,
+                height,
                 ..config
             };
             r.device.configure_surface(&mut r.surface, &config)?;
@@ -627,6 +658,7 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
                 )) => {}
                 Err(err) => return Err(err.into()),
             }
+            r.size_becomes(provider, kind, (0, 0))?;
             r.window.minimize(false);
             acquire(&mut r.device, &mut r.surface)?;
             r.device.present(&mut r.surface)?;
@@ -864,7 +896,8 @@ fn a_destroyed_window_is_a_surface_error() -> Result {
             Some(SurfaceError::Lost | SurfaceError::Outdated | SurfaceError::Occluded)
         ));
         let again = r.device.configure_surface(&mut r.surface, &config);
-        eprintln!("configured again: {again:?}");
+        assert_eq!(fault(again), SurfaceError::Lost);
+        assert_eq!(r.surface.configuration(), None);
         // A new window on the same device.
         let window = Window::open(kind, SIZE.0, SIZE.1).ok_or("no window")?;
         r.surface = r.instance.create_surface(window)?;
@@ -874,6 +907,40 @@ fn a_destroyed_window_is_a_surface_error() -> Result {
         r.device.present(&mut r.surface)?;
     }
     Ok(())
+}
+
+/// Configuring for a window that is gone says so, whether the surface was configured before or
+/// an adapter was only asked about it.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_surface_of_a_destroyed_window_is_lost() -> Result {
+    each(|provider, kind| {
+        if kind == Kind::Wayland {
+            return Ok(());
+        }
+        for configured in [false, true] {
+            let mut r = rig(provider, kind)?;
+            let config = config(&r.adapter.surface_capabilities(&r.surface), SIZE);
+            if configured {
+                r.device.configure_surface(&mut r.surface, &config)?;
+            }
+            r.window.destroy();
+            for _ in 0..2 {
+                assert_eq!(
+                    fault(r.device.configure_surface(&mut r.surface, &config)),
+                    SurfaceError::Lost
+                );
+                assert_eq!(r.surface.configuration(), None);
+                let caps = r.device.surface_capabilities(&r.surface);
+                assert_eq!(caps, SurfaceCapabilities::default());
+            }
+            assert_eq!(
+                fault(r.device.acquire_frame(&mut r.surface)),
+                SurfaceError::NotConfigured
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Every offered mode, format, alpha mode and latency, with the frame loop of the crate docs.

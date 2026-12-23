@@ -21,7 +21,8 @@ pub use transfer::cache::{
 pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::dispatch::{
     BindingKind, BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, GroupResource,
-    INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_INDIRECT, MAX_OFFSETS, Stages,
+    INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_GROUPS, MAX_INDIRECT, MAX_OBJECTS,
+    MAX_OFFSETS, Stages,
 };
 pub use transfer::limits::DeviceLimits;
 pub use transfer::present::{

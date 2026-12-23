@@ -2,7 +2,8 @@
 //! translator (DECISIONS.md #60). The stream is validated as a whole, pass by pass in
 //! `Device::plan_pass`, before anything is recorded; cached render passes and framebuffers
 //! live until teardown, eviction or the release of a view they use.
-use super::dispatch::{Bound, BoundSets, Command};
+use super::dispatch::{Bound, BoundSets, Command, Table};
+use super::lifetime::Life;
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
 use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
@@ -10,6 +11,7 @@ use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Most color attachments of one pass.
 pub const MAX_COLOR: usize = 8;
@@ -468,7 +470,7 @@ pub struct PassSpec {
 }
 
 /// What a render pipeline's Vulkan object was built from.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Hash)]
 struct PipelineKey {
     layout: u64,
     vertex: StageModule,
@@ -495,8 +497,10 @@ struct Signature {
 
 struct Pipeline {
     raw: vk::Pipeline,
-    key: PipelineKey,
+    /// Shared with the table that finds the pipeline.
+    key: Arc<PipelineKey>,
     signature: Signature,
+    life: Life,
 }
 
 /// A color attachment in a render pass object: format, clears, stores, resolves.
@@ -571,6 +575,7 @@ pub(super) struct DrawClamp {
 #[derive(Default)]
 pub(super) struct State {
     pipelines: IdMap<Pipeline>,
+    pipeline_keys: HashMap<Arc<PipelineKey>, u64>,
     passes: HashMap<PassKey, Cached<vk::RenderPass>>,
     frames: HashMap<FrameKey, Cached<vk::Framebuffer>>,
     /// Pass descriptions of the recorded stream.
@@ -581,6 +586,22 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Live pipelines, the retiring included.
+    pub(super) fn pipeline_count(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    pub(super) fn pipeline_life(&mut self, id: u64) -> Option<&mut Life> {
+        self.pipelines.get_mut(&id).map(|p| &mut p.life)
+    }
+
+    /// Takes a pipeline out of the tables, to be destroyed: the object and its layout.
+    pub(super) fn remove_pipeline(&mut self, id: u64) -> Option<(vk::Pipeline, u64)> {
+        let pipeline = self.pipelines.remove(&id)?;
+        self.pipeline_keys.remove(&pipeline.key);
+        Some((pipeline.raw, pipeline.key.layout))
+    }
+
     /// Teardown after the device drained.
     #[allow(unsafe_code)]
     pub(super) fn destroy(&mut self, r: &ash::Device) {
@@ -684,7 +705,9 @@ const ABSENT: Error = Error::Interface("a render command without what it needs")
 
 impl Device {
     /// A graphics pipeline of registry stages. The layout must declare every binding of
-    /// both stages, visible to that stage. Equal requests share one id.
+    /// both stages, visible to that stage. Equal requests share one id, and every creation
+    /// is released on its own with [`Device::release_pipeline`]. The layout may be released
+    /// before it.
     pub fn create_render_pipeline(&mut self, spec: &RenderPipelineSpec<'_>) -> Result<u64, Error> {
         self.run(|d| d.build_render_pipeline(spec))
     }
@@ -923,6 +946,7 @@ impl Device {
         if !self.adapter.robust {
             return Err(Error::Unavailable);
         }
+        self.dispatch.check_named_layout(spec.layout)?;
         self.check_stage(spec.layout, &spec.vertex, ModuleStage::Vertex)?;
         if let Some(fragment) = &spec.fragment {
             self.check_stage(spec.layout, fragment, ModuleStage::Fragment)?;
@@ -948,16 +972,22 @@ impl Device {
             sample_mask: spec.sample_mask,
             alpha_to_coverage: spec.alpha_to_coverage,
         };
-        let pipelines = &self.dispatch.render.pipelines;
-        if let Some((id, _)) = pipelines.iter().find(|(_, p)| p.key == key) {
-            return Ok(*id);
+        let state = &mut self.dispatch.render;
+        if let Some(id) = state.pipeline_keys.get(&key).copied()
+            && let Some(life) = state.pipeline_life(id)
+        {
+            life.acquire();
+            return Ok(id);
         }
-        if pipelines.len() >= super::dispatch::MAX_OBJECTS {
-            return Err(Error::Memory(0));
-        }
-        self.dispatch
-            .render
+        self.make_space(Table::Render)?;
+        self.dispatch.reserve_retirement()?;
+        let state = &mut self.dispatch.render;
+        state
             .pipelines
+            .try_reserve(1)
+            .map_err(|_| Error::Memory(0))?;
+        state
+            .pipeline_keys
             .try_reserve(1)
             .map_err(|_| Error::Memory(0))?;
         let id = next_id(&NEXT)?;
@@ -966,12 +996,18 @@ impl Device {
         let made = self.compile(spec, layout, compatible);
         // SAFETY: only pipeline creation used this temporary pass and it has returned.
         unsafe { self.raw.destroy_render_pass(compatible, None) };
-        self.dispatch.render.pipelines.insert(
+        let raw = made?;
+        let key = Arc::new(key);
+        self.dispatch.hold_pipeline_layout(spec.layout);
+        let state = &mut self.dispatch.render;
+        state.pipeline_keys.insert(Arc::clone(&key), id);
+        state.pipelines.insert(
             id,
             Pipeline {
-                raw: made?,
+                raw,
                 key,
                 signature,
+                life: Life::new(),
             },
         );
         Ok(id)
@@ -1294,6 +1330,7 @@ impl Device {
                         .render
                         .pipelines
                         .get(&id)
+                        .filter(|p| p.life.named())
                         .ok_or(Error::ForeignOwner)?;
                     check_compatible(pipeline, &targets.signature, spec.depth.as_ref())?;
                     state.pipeline = Some(id);

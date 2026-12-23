@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(all(feature = "wgpu", test))]
 pub(crate) use gpu::FailMap;
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::{GpuDevice, capabilities as gpu_surface_capabilities, map_backend};
+pub(crate) use gpu::{GpuDevice, GpuSurface, map_backend};
 pub(crate) use null::NullDevice;
 
 #[cfg(feature = "wgpu")]
@@ -51,7 +51,7 @@ use crate::{BufferUsages, ShaderStages};
 #[derive(Debug)]
 pub(crate) enum DeviceBackend {
     #[cfg(feature = "native")]
-    Native(Box<pragma_rhi_vk::Device>),
+    Native(native::NativeDevice),
     #[cfg(feature = "wgpu")]
     Wgpu(GpuDevice),
     Null(NullDevice),
@@ -89,8 +89,54 @@ object!(SamplerObj, Sampler);
 object!(BindGroupLayoutObj, BindGroupLayout);
 object!(BindGroupObj, BindGroup);
 object!(PipelineLayoutObj, PipelineLayout);
-object!(RenderPipelineObj, RenderPipeline);
-object!(ComputePipelineObj, ComputePipeline);
+
+/// A backend pipeline. Cloning it clones a reference on every backend, because the pipeline
+/// cache and compilations share it with the handle.
+#[derive(Debug, Clone)]
+pub(crate) enum PipelineObj<W> {
+    #[cfg(feature = "native")]
+    Native(native::NativePipeline),
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+    Wgpu(W),
+    Null,
+}
+
+impl<W> PipelineObj<W> {
+    /// Whether something else than this reference keeps a native pipeline. The other backends
+    /// have no limit to make room for.
+    pub(crate) fn shared(&self) -> bool {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(pipeline) => pipeline.shared(),
+            Self::Wgpu(_) | Self::Null => true,
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu(&self) -> Result<&W, RhiError> {
+        match self {
+            Self::Wgpu(pipeline) => Ok(pipeline),
+            _ => Err(wrong_backend()),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    fn native(&self) -> Result<u64, RhiError> {
+        match self {
+            Self::Native(pipeline) => Ok(pipeline.id),
+            _ => Err(wrong_backend()),
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) type RenderPipelineObj = PipelineObj<wgpu::RenderPipeline>;
+#[cfg(feature = "wgpu")]
+pub(crate) type ComputePipelineObj = PipelineObj<wgpu::ComputePipeline>;
+#[cfg(not(feature = "wgpu"))]
+pub(crate) type RenderPipelineObj = PipelineObj<core::convert::Infallible>;
+#[cfg(not(feature = "wgpu"))]
+pub(crate) type ComputePipelineObj = PipelineObj<core::convert::Infallible>;
 
 /// A shader module as its backend keeps it.
 #[derive(Debug, Clone)]
@@ -384,7 +430,7 @@ pub(crate) enum RenderJob {
     },
     /// The pipeline was created on the native device when the job was prepared.
     #[cfg(feature = "native")]
-    Native(u64),
+    Native(native::NativePipeline),
     Null,
 }
 
@@ -401,10 +447,10 @@ impl RenderJob {
                 key,
             } => context
                 .compile_render(label.as_deref(), &layout, &vertex, fragment.as_ref(), &key)
-                .map(Obj::Wgpu),
+                .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(id) => Ok(Obj::Native(id)),
-            Self::Null => Ok(Obj::Null(())),
+            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Null => Ok(PipelineObj::Null),
         }
     }
 }
@@ -421,7 +467,7 @@ pub(crate) enum ComputeJob {
     },
     /// The pipeline was created on the native device when the job was prepared.
     #[cfg(feature = "native")]
-    Native(u64),
+    Native(native::NativePipeline),
     Null,
 }
 
@@ -437,10 +483,10 @@ impl ComputeJob {
                 key,
             } => context
                 .compile_compute(label.as_deref(), &layout, &module, &key)
-                .map(Obj::Wgpu),
+                .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(id) => Ok(Obj::Native(id)),
-            Self::Null => Ok(Obj::Null(())),
+            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Null => Ok(PipelineObj::Null),
         }
     }
 }
@@ -705,9 +751,6 @@ impl DeviceBackend {
                         }
                     });
                 }
-                if bindings.is_empty() {
-                    return Err(RhiError::NativeUnsupported("empty bind group layout"));
-                }
                 d.create_set_layout(&bindings)
                     .map(Obj::Native)
                     .map_err(native_error)
@@ -803,6 +846,35 @@ impl DeviceBackend {
         }
     }
 
+    /// Releases a bind group layout's backend object. A native one outlives the call until the
+    /// bind groups and pipeline layouts made from it are gone.
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn destroy_bind_group_layout(&mut self, obj: BindGroupLayoutObj) {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), Obj::Native(id)) = (self, obj) {
+            d.release_set_layout(id);
+        }
+    }
+
+    /// Releases a pipeline layout's backend object. A native one outlives the call until the
+    /// pipelines made from it are gone.
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn destroy_pipeline_layout(&mut self, obj: PipelineLayoutObj) {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), Obj::Native(id)) = (self, obj) {
+            d.release_pipeline_layout(id);
+        }
+    }
+
+    /// Releases the pipelines whose last reference has been dropped. A native one outlives the
+    /// call until its last submission completes; wgpu frees its own.
+    pub(crate) fn collect_pipelines(&mut self) {
+        #[cfg(feature = "native")]
+        if let Self::Native(d) = self {
+            d.collect();
+        }
+    }
+
     pub(crate) fn render_job(
         &mut self,
         label: Option<&str>,
@@ -831,8 +903,9 @@ impl DeviceBackend {
                     }
                     _ => None,
                 };
+                d.collect();
                 native_render::pipeline(d, native_id(layout)?, vertex, fragment, key)
-                    .map(RenderJob::Native)
+                    .map(|id| RenderJob::Native(d.pipeline(id)))
             }
             Self::Null(_) => Ok(RenderJob::Null),
         }
@@ -858,8 +931,9 @@ impl DeviceBackend {
             Self::Native(d) => {
                 let module =
                     native_render::stage(module, pragma_rhi_vk::ModuleStage::Compute, &key.stage)?;
+                d.collect();
                 d.create_compute_pipeline(native_id(layout)?, module)
-                    .map(ComputeJob::Native)
+                    .map(|id| ComputeJob::Native(d.pipeline(id)))
                     .map_err(native_error)
             }
             Self::Null(_) => Ok(ComputeJob::Null),
@@ -893,7 +967,10 @@ impl DeviceBackend {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.poll(wait),
             #[cfg(feature = "native")]
-            Self::Native(d) => d.poll(wait).map_err(native_error),
+            Self::Native(d) => {
+                d.collect();
+                d.poll(wait).map_err(native_error)
+            }
             Self::Null(device) => device.poll(wait),
         }
     }
@@ -1253,7 +1330,7 @@ fn native_record(
                 for op in &pass.ops {
                     match op {
                         ComputeOp::SetPipeline(pipeline) => {
-                            put(d, Command::Pipeline(native_id(pipeline)?))
+                            put(d, Command::Pipeline(pipeline.native()?))
                         }
                         ComputeOp::SetBindGroup(index, group, offsets) => {
                             d.record_group(*index, native_id(group)?, offsets)

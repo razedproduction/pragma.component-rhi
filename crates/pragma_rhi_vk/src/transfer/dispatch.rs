@@ -3,9 +3,12 @@
 //! and the command stream of buffer and texture copies, clears and (indirect) dispatches
 //! that the facade submits. Image layouts are tracked by the texture module (#57).
 //!
-//! Layouts and pipelines are structural and live as long as the device; bind groups are
-//! per-instance and retire after their last submission. Every object is named by an id that
-//! is never reused, so a foreign or destroyed id is rejected here even without the facade.
+//! Layouts and pipelines are structural: equal requests share one object. They and the bind
+//! groups live until their last handle, user and submission are gone (#72). Every object is
+//! named by an id that is never reused, so a foreign or destroyed id is rejected here even
+//! without the facade.
+use super::lifetime::{Kind, Life, Retiring, Turn};
+use super::pools;
 use super::render::{self, PassRecording};
 use super::staging::Place;
 use super::texture::{
@@ -17,11 +20,13 @@ use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Most distinct descriptor set layouts, pipeline layouts and pipelines per device.
-pub const MAX_OBJECTS: usize = 256;
+/// Most live descriptor set layouts, pipeline layouts, compute pipelines and render pipelines
+/// per device, each counted alone (DECISIONS.md #72).
+pub const MAX_OBJECTS: usize = 8192;
 /// Most live bind groups per device.
-pub const MAX_GROUPS: usize = 4096;
+pub const MAX_GROUPS: usize = 16_384;
 /// Most descriptor sets in a pipeline layout (the device may allow fewer).
 pub const MAX_SETS: usize = 8;
 /// Most commands recorded for one submission.
@@ -570,29 +575,43 @@ impl ComputeLimits {
 
 struct SetLayout {
     raw: vk::DescriptorSetLayout,
-    bindings: Vec<LayoutBinding>,
+    /// By binding number; shared with the key that finds the layout.
+    bindings: Arc<[LayoutBinding]>,
     dynamic: usize,
+    life: Life,
+}
+
+impl SetLayout {
+    /// The descriptors of one set by type.
+    fn descriptors(&self) -> impl Iterator<Item = (vk::DescriptorType, u32)> + '_ {
+        DESCRIPTOR_TYPES.into_iter().map(|ty| {
+            let of_type = self.bindings.iter().filter(|b| b.descriptor() == ty);
+            (ty, u32::try_from(of_type.count()).unwrap_or(u32::MAX))
+        })
+    }
 }
 
 struct PipelineLayout {
     raw: vk::PipelineLayout,
-    sets: Vec<u64>,
+    sets: Arc<[u64]>,
+    life: Life,
 }
 
 struct Pipeline {
     raw: vk::Pipeline,
     layout: u64,
     module: StageModule,
+    life: Life,
 }
 
 struct Group {
-    pool: vk::DescriptorPool,
+    /// The block of [`pools::Pools`] its set belongs to.
+    block: u64,
     set: vk::DescriptorSet,
     layout: u64,
     /// One for each binding of the layout, in its order: by binding number.
     entries: Vec<GroupEntry>,
-    last: u64,
-    dead: bool,
+    life: Life,
 }
 
 impl Group {
@@ -612,12 +631,16 @@ const SCRATCH_BYTES: u64 = 3072;
 #[derive(Default)]
 pub(super) struct State {
     set_layouts: IdMap<SetLayout>,
-    set_keys: HashMap<Vec<LayoutBinding>, u64>,
+    set_keys: HashMap<Arc<[LayoutBinding]>, u64>,
     pipeline_layouts: IdMap<PipelineLayout>,
-    layout_keys: HashMap<Vec<u64>, u64>,
+    layout_keys: HashMap<Arc<[u64]>, u64>,
     pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<(u64, StageModule), u64>,
     groups: IdMap<Group>,
+    /// The descriptor sets of groups.
+    pools: pools::Pools,
+    /// Unused pipelines and groups by the submission they wait for.
+    retiring: Retiring,
     /// The scratch of indirect dispatches, created at the first one.
     clamp: Option<Clamp>,
     /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).
@@ -640,18 +663,267 @@ struct Clamp {
     pipeline: u64,
 }
 
+/// The tables with a live limit.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Table {
+    SetLayouts,
+    PipelineLayouts,
+    Compute,
+    Render,
+    Groups,
+}
+
+impl Table {
+    /// The limit's name and value.
+    const fn limit(self) -> (&'static str, usize) {
+        match self {
+            Self::SetLayouts => ("live_bind_group_layouts", MAX_OBJECTS),
+            Self::PipelineLayouts => ("live_pipeline_layouts", MAX_OBJECTS),
+            Self::Compute => ("live_compute_pipelines", MAX_OBJECTS),
+            Self::Render => ("live_render_pipelines", MAX_OBJECTS),
+            Self::Groups => ("live_bind_groups", MAX_GROUPS),
+        }
+    }
+
+    /// The retiring objects whose end frees a place in the table.
+    const fn freed_by(self) -> &'static [Kind] {
+        match self {
+            Self::SetLayouts => &[Kind::Group, Kind::Compute, Kind::Render],
+            Self::PipelineLayouts => &[Kind::Compute, Kind::Render],
+            Self::Compute => &[Kind::Compute],
+            Self::Render => &[Kind::Render],
+            Self::Groups => &[Kind::Group],
+        }
+    }
+}
+
+/// A Vulkan object nothing needs any more.
+enum Idle {
+    SetLayout(vk::DescriptorSetLayout),
+    PipelineLayout(vk::PipelineLayout),
+    Pipeline(vk::Pipeline),
+    /// A pool whose sets no group has.
+    Pool(vk::DescriptorPool),
+}
+
+impl Idle {
+    #[allow(unsafe_code)]
+    fn destroy(self, r: &ash::Device) {
+        // SAFETY: made only by `State`'s `free_*` methods, from an object of this device that
+        // just left its table, so it is destroyed once. It had no handle and no user, and every
+        // submission that names it, or for a layout its last user, has completed.
+        unsafe {
+            match self {
+                Self::SetLayout(raw) => r.destroy_descriptor_set_layout(raw, None),
+                Self::PipelineLayout(raw) => r.destroy_pipeline_layout(raw, None),
+                Self::Pipeline(raw) => r.destroy_pipeline(raw, None),
+                Self::Pool(raw) => r.destroy_descriptor_pool(raw, None),
+            }
+        }
+    }
+}
+
+/// Lifetimes (DECISIONS.md #72).
+impl State {
+    /// Live objects of a table, the retiring included.
+    fn len(&self, table: Table) -> usize {
+        match table {
+            Table::SetLayouts => self.set_layouts.len(),
+            Table::PipelineLayouts => self.pipeline_layouts.len(),
+            Table::Compute => self.pipelines.len(),
+            Table::Render => self.render.pipeline_count(),
+            Table::Groups => self.groups.len(),
+        }
+    }
+
+    /// Room in the queue for one more pipeline or group than there are.
+    pub(super) fn reserve_retirement(&mut self) -> Result<(), Error> {
+        let queued = [Table::Compute, Table::Render, Table::Groups]
+            .into_iter()
+            .fold(1usize, |n, table| n.saturating_add(self.len(table)));
+        self.retiring.reserve(queued)
+    }
+
+    /// The life of a pipeline or group.
+    fn life(&mut self, kind: Kind, id: u64) -> Option<&mut Life> {
+        match kind {
+            Kind::Group => self.groups.get_mut(&id).map(|g| &mut g.life),
+            Kind::Compute => self.pipelines.get_mut(&id).map(|p| &mut p.life),
+            Kind::Render => self.render.pipeline_life(id),
+        }
+    }
+
+    /// Gives back a handle of a pipeline or group. Nothing happens to a stale id.
+    fn release(&mut self, kind: Kind, id: u64) {
+        let Some(life) = self.life(kind, id) else {
+            return;
+        };
+        life.release();
+        if life.enqueue() {
+            let last = life.last;
+            self.retiring.push(last, kind, id);
+        }
+    }
+
+    /// Destroys the unused pipelines and groups whose submissions are among those up to
+    /// `completed`, and the layouts only they used.
+    fn retire(&mut self, r: &ash::Device, completed: u64) {
+        while let Some((kind, id)) = self.retiring.due(completed) {
+            match self.life(kind, id).map(|life| life.turn(completed)) {
+                Some(Turn::Free) => match kind {
+                    Kind::Group => {
+                        if let Some(group) = self.groups.remove(&id) {
+                            if let Some(pool) = self.pools.give(group.block, group.set) {
+                                Idle::Pool(pool).destroy(r);
+                            }
+                            self.leave_set_layout(r, group.layout);
+                        }
+                    }
+                    Kind::Compute => {
+                        if let Some(pipeline) = self.pipelines.remove(&id) {
+                            self.pipeline_keys
+                                .remove(&(pipeline.layout, pipeline.module));
+                            Idle::Pipeline(pipeline.raw).destroy(r);
+                            self.leave_pipeline_layout(r, pipeline.layout);
+                        }
+                    }
+                    Kind::Render => {
+                        if let Some((raw, layout)) = self.render.remove_pipeline(id) {
+                            Idle::Pipeline(raw).destroy(r);
+                            self.leave_pipeline_layout(r, layout);
+                        }
+                    }
+                },
+                // The place it came from is still reserved.
+                Some(Turn::Wait(last)) => self.retiring.push(last, kind, id),
+                Some(Turn::Keep) | None => {}
+            }
+        }
+    }
+
+    /// A pipeline over the layout is gone.
+    fn leave_pipeline_layout(&mut self, r: &ash::Device, id: u64) {
+        if let Some(layout) = self.pipeline_layouts.get_mut(&id) {
+            layout.life.let_go();
+        }
+        self.free_pipeline_layout(r, id);
+    }
+
+    /// A pipeline layout or bind group over the set layout is gone.
+    fn leave_set_layout(&mut self, r: &ash::Device, id: u64) {
+        if let Some(layout) = self.set_layouts.get_mut(&id) {
+            layout.life.let_go();
+        }
+        self.free_set_layout(r, id);
+    }
+
+    /// Destroys the layout if nothing needs it. Its users stay until their submissions have
+    /// completed, so none is left that names it.
+    fn free_pipeline_layout(&mut self, r: &ash::Device, id: u64) {
+        if !self
+            .pipeline_layouts
+            .get(&id)
+            .is_some_and(|l| l.life.unused())
+        {
+            return;
+        }
+        if let Some(layout) = self.pipeline_layouts.remove(&id) {
+            self.layout_keys.remove(&layout.sets);
+            Idle::PipelineLayout(layout.raw).destroy(r);
+            for set in layout.sets.iter() {
+                self.leave_set_layout(r, *set);
+            }
+        }
+    }
+
+    /// The same for a set layout.
+    fn free_set_layout(&mut self, r: &ash::Device, id: u64) {
+        if !self.set_layouts.get(&id).is_some_and(|l| l.life.unused()) {
+            return;
+        }
+        if let Some(layout) = self.set_layouts.remove(&id) {
+            self.set_keys.remove(&layout.bindings);
+            // Without groups all its sets are free.
+            while let Some(pool) = self.pools.strip(id) {
+                Idle::Pool(pool).destroy(r);
+            }
+            Idle::SetLayout(layout.raw).destroy(r);
+        }
+    }
+
+    /// A set layout the caller holds a handle to.
+    fn named_set_layout(layouts: &IdMap<SetLayout>, id: u64) -> Result<&SetLayout, Error> {
+        layouts
+            .get(&id)
+            .filter(|l| l.life.named())
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// Refuses a pipeline layout the caller holds no handle to.
+    pub(super) fn check_named_layout(&self, id: u64) -> Result<(), Error> {
+        self.pipeline_layouts
+            .get(&id)
+            .filter(|l| l.life.named())
+            .map(|_| ())
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// One more pipeline is made over the layout.
+    pub(super) fn hold_pipeline_layout(&mut self, id: u64) {
+        if let Some(layout) = self.pipeline_layouts.get_mut(&id) {
+            layout.life.hold();
+        }
+    }
+
+    fn hold_set_layout(&mut self, id: u64) {
+        if let Some(layout) = self.set_layouts.get_mut(&id) {
+            layout.life.hold();
+        }
+    }
+
+    /// Marks a private group as used by submission `index`.
+    fn used_group(&mut self, id: u64, index: u64) {
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.life.last = index;
+        }
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Objects per table: set layouts, pipeline layouts, compute and render pipelines, groups.
+    pub(super) fn live(&self) -> [usize; 5] {
+        [
+            Table::SetLayouts,
+            Table::PipelineLayouts,
+            Table::Compute,
+            Table::Render,
+            Table::Groups,
+        ]
+        .map(|table| self.len(table))
+    }
+
+    /// Descriptor pools, and the sets in them no group has.
+    pub(super) fn pools(&self) -> (usize, usize) {
+        self.pools.count()
+    }
+
+    /// The descriptor set of a group.
+    pub(super) fn set_of(&self, group: u64) -> Option<vk::DescriptorSet> {
+        self.groups.get(&group).map(|g| g.set)
+    }
+
+    pub(super) fn group_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.groups.keys().copied()
+    }
+}
+
 impl State {
     /// Whether the id is a private buffer of the translator, which `release` must not free.
     pub(super) fn is_scratch(&self, id: u64) -> bool {
         self.clamp.is_some_and(|c| c.args == id)
             || self.render.clamp.is_some_and(|c| c.args == id)
             || self.textures.zero == Some(id)
-    }
-
-    /// Whether the id is the private scratch group, which `release_group` must not free.
-    fn is_scratch_group(&self, id: u64) -> bool {
-        self.clamp.is_some_and(|c| c.group == id)
-            || self.render.clamp.is_some_and(|c| c.group == id)
     }
 
     pub(super) fn raw_layout(&self, id: u64) -> Result<vk::PipelineLayout, Error> {
@@ -688,7 +960,7 @@ impl State {
             .ok_or(Error::Interface("a group set index beyond the layout"))?;
         self.groups
             .get(&group)
-            .filter(|g| !g.dead)
+            .filter(|g| g.life.named())
             .ok_or(Error::ForeignOwner)?;
         *slot = Some((group, slice_of(offsets, first, count)?));
         Ok(())
@@ -779,8 +1051,8 @@ impl State {
         // submission uses these handles. Each handle was created by this device and is
         // removed from its table here, so it is destroyed exactly once.
         unsafe {
-            for (_, group) in self.groups.drain() {
-                r.destroy_descriptor_pool(group.pool, None);
+            for pool in self.pools.drain() {
+                r.destroy_descriptor_pool(pool, None);
             }
             for (_, pipeline) in self.pipelines.drain() {
                 r.destroy_pipeline(pipeline.raw, None);
@@ -795,6 +1067,7 @@ impl State {
         self.render.destroy(r);
         self.textures.destroy(r);
         self.timing.destroy(r);
+        self.groups.clear();
         self.set_keys.clear();
         self.layout_keys.clear();
         self.pipeline_keys.clear();
@@ -837,17 +1110,41 @@ impl Device {
         self.allocate_flags(size, flags, place).map(|(id, _)| id)
     }
 
-    /// A descriptor set layout. Equal layouts share one id. Bindings must
-    /// be unique and not empty.
+    /// Makes sure `table` takes one more object. A full table first gives up what completed
+    /// submissions have left unused, then waits for the oldest submission that keeps an unused
+    /// object. If all of them are in use, it is a [`Error::Limit`]. Not under the queue's lock:
+    /// waiting takes it.
+    pub(super) fn make_space(&mut self, table: Table) -> Result<(), Error> {
+        let (limit, max) = table.limit();
+        if self.dispatch.len(table) < max {
+            return Ok(());
+        }
+        self.poll(None)?;
+        while self.dispatch.len(table) >= max {
+            let Some(last) = self.dispatch.retiring.oldest(table.freed_by()) else {
+                return Err(Error::Limit {
+                    limit,
+                    requested: (max as u64).saturating_add(1),
+                    max: max as u64,
+                });
+            };
+            self.poll(Some(last))?;
+        }
+        Ok(())
+    }
+
+    /// A descriptor set layout. Equal layouts share one id, and every creation is released on
+    /// its own with [`Device::release_set_layout`]. Bindings must be unique; there may be none,
+    /// which leaves a gap between the sets of a pipeline layout.
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
             let most = usize::try_from(d.adapter.max_set)
                 .unwrap_or(usize::MAX)
                 .min(MAX_BINDINGS);
-            if bindings.is_empty() || bindings.len() > most {
+            if bindings.len() > most {
                 return Err(Error::Layout(
-                    "a set layout needs 1 to 1000 bindings, within what the device takes",
+                    "a set layout has at most 1000 bindings, within what the device takes",
                 ));
             }
             let mut key = Vec::new();
@@ -874,12 +1171,13 @@ impl Device {
                 return Err(Error::Layout("only buffers take dynamic offsets"));
             }
             ComputeLimits::from_vk(&d.adapter.props.limits).check(&[&key])?;
-            if let Some(id) = d.dispatch.set_keys.get(&key) {
-                return Ok(*id);
+            if let Some(id) = d.dispatch.set_keys.get(key.as_slice()).copied()
+                && let Some(layout) = d.dispatch.set_layouts.get_mut(&id)
+            {
+                layout.life.acquire();
+                return Ok(id);
             }
-            if d.dispatch.set_layouts.len() >= MAX_OBJECTS {
-                return Err(Error::Memory(0));
-            }
+            d.make_space(Table::SetLayouts)?;
             d.dispatch
                 .set_layouts
                 .try_reserve(1)
@@ -908,20 +1206,24 @@ impl Device {
                 )
             }?;
             let dynamic = key.iter().filter(|b| b.dynamic).count();
-            d.dispatch.set_keys.insert(key.clone(), id);
+            let bindings: Arc<[LayoutBinding]> = key.into();
+            d.dispatch.set_keys.insert(Arc::clone(&bindings), id);
             d.dispatch.set_layouts.insert(
                 id,
                 SetLayout {
                     raw,
-                    bindings: key,
+                    bindings,
                     dynamic,
+                    life: Life::new(),
                 },
             );
             Ok(id)
         })
     }
 
-    /// A pipeline layout over descriptor set layouts, in set order. Equal layouts share an id.
+    /// A pipeline layout over descriptor set layouts, in set order. Equal layouts share an id,
+    /// and every creation is released on its own with [`Device::release_pipeline_layout`]. The
+    /// set layouts may be released before it.
     #[allow(unsafe_code)]
     pub fn create_pipeline_layout(&mut self, sets: &[u64]) -> Result<u64, Error> {
         self.run(|d| {
@@ -931,35 +1233,23 @@ impl Device {
                 .try_reserve_exact(sets.len())
                 .map_err(|_| Error::Memory(0))?;
             for set in sets {
-                raw_sets.push(
-                    d.dispatch
-                        .set_layouts
-                        .get(set)
-                        .ok_or(Error::ForeignOwner)?
-                        .raw,
-                );
+                raw_sets.push(State::named_set_layout(&d.dispatch.set_layouts, *set)?.raw);
             }
             let mut tables = Vec::new();
             tables
                 .try_reserve_exact(sets.len())
                 .map_err(|_| Error::Memory(0))?;
             for set in sets {
-                tables.push(
-                    d.dispatch
-                        .set_layouts
-                        .get(set)
-                        .ok_or(Error::ForeignOwner)?
-                        .bindings
-                        .as_slice(),
-                );
+                tables.push(&*State::named_set_layout(&d.dispatch.set_layouts, *set)?.bindings);
             }
             limits.check(&tables)?;
-            if let Some(id) = d.dispatch.layout_keys.get(sets) {
-                return Ok(*id);
+            if let Some(id) = d.dispatch.layout_keys.get(sets).copied()
+                && let Some(layout) = d.dispatch.pipeline_layouts.get_mut(&id)
+            {
+                layout.life.acquire();
+                return Ok(id);
             }
-            if d.dispatch.pipeline_layouts.len() >= MAX_OBJECTS {
-                return Err(Error::Memory(0));
-            }
+            d.make_space(Table::PipelineLayouts)?;
             d.dispatch
                 .pipeline_layouts
                 .try_reserve(1)
@@ -977,12 +1267,17 @@ impl Device {
                     None,
                 )
             }?;
-            d.dispatch.layout_keys.insert(sets.to_vec(), id);
+            let sets: Arc<[u64]> = sets.into();
+            for set in sets.iter() {
+                d.dispatch.hold_set_layout(*set);
+            }
+            d.dispatch.layout_keys.insert(Arc::clone(&sets), id);
             d.dispatch.pipeline_layouts.insert(
                 id,
                 PipelineLayout {
                     raw,
-                    sets: sets.to_vec(),
+                    sets,
+                    life: Life::new(),
                 },
             );
             Ok(id)
@@ -1104,7 +1399,8 @@ impl Device {
 
     /// A compute pipeline of a registry or admitted module. The layout must declare, in the
     /// compute stage, every binding of the module's interface with the matching kind.
-    /// Equal requests share one id.
+    /// Equal requests share one id, and every creation is released on its own with
+    /// [`Device::release_pipeline`]. The layout may be released before it.
     #[allow(unsafe_code)]
     pub fn create_compute_pipeline(
         &mut self,
@@ -1136,14 +1432,17 @@ impl Device {
                     max: limits.max_compute_shared_memory_size.into(),
                 });
             }
+            d.dispatch.check_named_layout(layout)?;
             d.check_interface(layout, interface, |stages| stages.compute)?;
             let key = (layout, module);
-            if let Some(id) = d.dispatch.pipeline_keys.get(&key) {
-                return Ok(*id);
+            if let Some(id) = d.dispatch.pipeline_keys.get(&key).copied()
+                && let Some(pipeline) = d.dispatch.pipelines.get_mut(&id)
+            {
+                pipeline.life.acquire();
+                return Ok(id);
             }
-            if d.dispatch.pipelines.len() >= MAX_OBJECTS {
-                return Err(Error::Memory(0));
-            }
+            d.make_space(Table::Compute)?;
+            d.dispatch.reserve_retirement()?;
             d.dispatch
                 .pipelines
                 .try_reserve(1)
@@ -1189,6 +1488,7 @@ impl Device {
                 }
             };
             let module = key.1.clone();
+            d.dispatch.hold_pipeline_layout(layout);
             d.dispatch.pipeline_keys.insert(key, id);
             d.dispatch.pipelines.insert(
                 id,
@@ -1196,6 +1496,7 @@ impl Device {
                     raw,
                     layout,
                     module,
+                    life: Life::new(),
                 },
             );
             Ok(id)
@@ -1209,21 +1510,19 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_bind_group(&mut self, layout: u64, entries: &[GroupEntry]) -> Result<u64, Error> {
         self.run(|d| {
+            d.make_space(Table::Groups)?;
+            d.dispatch.reserve_retirement()?;
+            d.dispatch
+                .groups
+                .try_reserve(1)
+                .map_err(|_| Error::Memory(0))?;
             // Held until the set is written: a surface may be ending a frame it names.
             let queue = d.raw.queue();
             d.dispatch.textures.purge(&d.raw, &queue);
-            let set_layout = d
-                .dispatch
-                .set_layouts
-                .get(&layout)
-                .ok_or(Error::ForeignOwner)?;
+            let set_layout = State::named_set_layout(&d.dispatch.set_layouts, layout)?;
             if entries.len() != set_layout.bindings.len() {
                 return Err(Error::Interface("one entry per binding of the layout"));
             }
-            if d.dispatch.groups.len() >= MAX_GROUPS {
-                return Err(Error::Memory(0));
-            }
-            let mut sizes: [u32; DESCRIPTOR_TYPES.len()] = [0; DESCRIPTOR_TYPES.len()];
             let mut infos = Vec::new();
             infos
                 .try_reserve_exact(entries.len())
@@ -1232,60 +1531,52 @@ impl Device {
             stored
                 .try_reserve_exact(entries.len())
                 .map_err(|_| Error::Memory(0))?;
-            for binding in &set_layout.bindings {
+            for binding in set_layout.bindings.iter() {
                 let entry = entries
                     .iter()
                     .find(|e| e.binding == binding.binding)
                     .ok_or(Error::Interface("an entry names no binding of the layout"))?;
                 infos.push(d.descriptor(*binding, entry.resource)?);
-                let ty = binding.descriptor();
-                for (count, known) in sizes.iter_mut().zip(DESCRIPTOR_TYPES) {
-                    if known == ty {
-                        *count = count.saturating_add(1);
-                    }
-                }
                 stored.push(*entry);
             }
-            let pool_sizes: Vec<_> = DESCRIPTOR_TYPES
-                .into_iter()
-                .zip(sizes)
-                .filter(|(_, n)| *n > 0)
-                .map(|(ty, n)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n))
-                .collect();
-            let layout_raw = set_layout.raw;
-            d.dispatch
-                .groups
-                .try_reserve(1)
-                .map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
-            // SAFETY: a private one-set pool sized exactly for the layout's descriptors; the
-            // set layout is live; each write names a binding of the layout with a buffer
-            // range checked above against usage, size, limits and alignment, or a live view
-            // or sampler checked against the binding. The pool is destroyed on any failure
-            // before the group is registered.
-            let (pool, set) = unsafe {
-                let pool = d.raw.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
-                        .pool_sizes(&pool_sizes),
-                    None,
-                )?;
-                let layouts = [layout_raw];
-                let set = match d.raw.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(&layouts),
-                ) {
-                    Ok(sets) => sets.first().copied(),
-                    Err(e) => {
-                        d.raw.destroy_descriptor_pool(pool, None);
-                        return Err(Error::from(e));
+            let pools = &mut d.dispatch.pools;
+            if pools.exhausted(layout) {
+                pools.reserve(layout)?;
+                let size = pools.next_size(layout);
+                let mut ready = Vec::new();
+                ready
+                    .try_reserve_exact(size)
+                    .map_err(|_| Error::Memory(0))?;
+                let block = next_id(&NEXT)?;
+                let pool = pools::create(&d.raw, set_layout.descriptors(), size)?;
+                if let Some(old) = pools.add(layout, block, pool, size, ready) {
+                    Idle::Pool(old).destroy(&d.raw);
+                }
+            }
+            // SAFETY: the set layout is live, and a pool with an unmade set has room for one more
+            // set of it. The set is new or came back from a group whose last submission
+            // completed, so no pending command buffer uses it. Each write names a binding of
+            // the layout with a buffer range checked above against usage, size, limits and
+            // alignment, or a live view or sampler checked against the binding. Nothing fails
+            // once the set is taken.
+            let (block, set) = unsafe {
+                if let Some(pool) = pools.unmade(layout) {
+                    #[cfg(test)]
+                    super::fault(super::Fault::DescriptorSet)?;
+                    let layouts = [set_layout.raw];
+                    let made = d.raw.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(pool)
+                            .set_layouts(&layouts),
+                    )?;
+                    for set in made {
+                        pools.made(layout, set);
                     }
-                };
-                let Some(set) = set else {
-                    d.raw.destroy_descriptor_pool(pool, None);
-                    return Err(Error::Interface("the driver allocated no descriptor set"));
-                };
+                }
+                let (block, set) = pools
+                    .take(layout)
+                    .ok_or(Error::Interface("the driver allocated no descriptor set"))?;
                 let writes: Vec<_> = set_layout
                     .bindings
                     .iter()
@@ -1306,17 +1597,17 @@ impl Device {
                     })
                     .collect();
                 d.raw.update_descriptor_sets(&writes, &[]);
-                (pool, set)
+                (block, set)
             };
+            d.dispatch.hold_set_layout(layout);
             d.dispatch.groups.insert(
                 id,
                 Group {
-                    pool,
+                    block,
                     set,
                     layout,
                     entries: stored,
-                    last: 0,
-                    dead: false,
+                    life: Life::new(),
                 },
             );
             Ok(id)
@@ -1427,32 +1718,48 @@ impl Device {
 
     /// Invalidate a bind group now and free it after its last submission.
     pub fn release_group(&mut self, id: u64) {
-        // The indirect scratch group belongs to the translator.
-        if self.dispatch.is_scratch_group(id) {
-            return;
-        }
-        if let Some(group) = self.dispatch.groups.get_mut(&id) {
-            group.dead = true;
+        self.dispatch.release(Kind::Group, id);
+        self.retire_objects();
+    }
+
+    /// Give back one creation of a compute or render pipeline. With the last one the id is
+    /// refused, also in a stream that is recorded but not submitted, until an equal pipeline
+    /// is created; the pipeline is destroyed after its last submission.
+    pub fn release_pipeline(&mut self, id: u64) {
+        // Ids are unique among all objects, so only one table can know this one.
+        self.dispatch.release(Kind::Compute, id);
+        self.dispatch.release(Kind::Render, id);
+        self.retire_objects();
+    }
+
+    /// Give back one creation of a pipeline layout. With the last one the id is refused, but
+    /// the layout stays until the pipelines made from it are gone.
+    pub fn release_pipeline_layout(&mut self, id: u64) {
+        if let Some(layout) = self.dispatch.pipeline_layouts.get_mut(&id) {
+            layout.life.release();
         }
         if !self.lost {
-            self.retire_groups();
+            self.dispatch.free_pipeline_layout(&self.raw, id);
         }
     }
 
-    #[allow(unsafe_code)]
-    pub(super) fn retire_groups(&mut self) {
-        let completed = self.completed;
-        let raw = &self.raw;
-        self.dispatch.groups.retain(|_, group| {
-            if !group.dead || group.last > completed {
-                return true;
-            }
-            // SAFETY: released and every submission that used the set has completed, so the
-            // pool and its set are idle; removed from the table here, destroyed once.
-            unsafe { raw.destroy_descriptor_pool(group.pool, None) };
-            false
-        });
-        self.retire_images();
+    /// Give back one creation of a descriptor set layout. With the last one the id is refused,
+    /// but the layout stays until the pipeline layouts and bind groups made from it are gone.
+    pub fn release_set_layout(&mut self, id: u64) {
+        if let Some(layout) = self.dispatch.set_layouts.get_mut(&id) {
+            layout.life.release();
+        }
+        if !self.lost {
+            self.dispatch.free_set_layout(&self.raw, id);
+        }
+    }
+
+    /// Destroys the unused pipelines and groups that no running submission names. After a loss
+    /// the fate of the last submission may be unknown, so everything waits for the teardown.
+    pub(super) fn retire_objects(&mut self) {
+        if !self.lost {
+            self.dispatch.retire(&self.raw, self.completed);
+        }
     }
 
     /// Checks one dispatch against the bound pipeline, groups and their dynamic offsets.
@@ -1493,7 +1800,7 @@ impl Device {
             let group = state
                 .groups
                 .get(&id)
-                .filter(|g| !g.dead)
+                .filter(|g| g.life.named())
                 .ok_or(Error::ForeignOwner)?;
             let set_layout = state.set_layouts.get(set).ok_or(Error::ForeignOwner)?;
             if group.layout != *set {
@@ -1585,7 +1892,7 @@ impl Device {
                     .dispatch
                     .set_layouts
                     .get(&group.layout)
-                    .map_or(&[][..], |l| l.bindings.as_slice());
+                    .map_or(&[][..], |l| &*l.bindings);
                 group
                     .entries
                     .iter()
@@ -1752,6 +2059,7 @@ impl Device {
                     self.dispatch
                         .pipelines
                         .get(&id)
+                        .filter(|p| p.life.named())
                         .ok_or(Error::ForeignOwner)?;
                     pipeline = Some(id);
                 }
@@ -1822,17 +2130,42 @@ impl Device {
     pub(super) fn make_clamp(&mut self, name: &str, bytes: u64) -> Result<(u64, u64, u64), Error> {
         let module = crate::TrustedModule::named(name)
             .ok_or(Error::Interface("a clamp kernel is not registered"))?;
+        // The handles taken here are given back: the pipeline keeps the layouts and the
+        // translator the pipeline and the group, whatever a caller with an equal object does.
         let set = self.create_set_layout(&[LayoutBinding::new(
             0,
             BufferKind::Storage,
             false,
             Stages::new(true, false, false),
         )])?;
-        let layout = self.create_pipeline_layout(&[set])?;
-        let pipeline = self.create_compute_pipeline(layout, module)?;
+        let made = self.create_pipeline_layout(&[set]).and_then(|layout| {
+            let pipeline = self.create_compute_pipeline(layout, module);
+            self.release_pipeline_layout(layout);
+            let pipeline = pipeline?;
+            let made = self.make_scratch(set, bytes);
+            if made.is_ok()
+                && let Some(p) = self.dispatch.pipelines.get_mut(&pipeline)
+            {
+                p.life.hold();
+            }
+            self.release_pipeline(pipeline);
+            made.map(|(args, group)| (args, group, pipeline))
+        });
+        self.release_set_layout(set);
+        made
+    }
+
+    /// The buffer of [`Self::make_clamp`] and a group over it that has no handle.
+    fn make_scratch(&mut self, set: u64, bytes: u64) -> Result<(u64, u64), Error> {
         let args = self.allocate_buffer(bytes, BufferUse::new(true, false, true))?;
         match self.create_bind_group(set, &[GroupEntry::new(0, args, 0, bytes)]) {
-            Ok(group) => Ok((args, group, pipeline)),
+            Ok(id) => {
+                if let Some(group) = self.dispatch.groups.get_mut(&id) {
+                    group.life.hold();
+                }
+                self.release_group(id);
+                Ok((args, id))
+            }
             Err(e) => {
                 self.release(args);
                 Err(e)
@@ -2237,9 +2570,7 @@ impl Device {
         }
         std::mem::swap(&mut self.dispatch.render.plan, plan);
         if let Some(clamp) = draw_clamp {
-            if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
-                g.last = index;
-            }
+            self.dispatch.used_group(clamp.group, index);
             if let Some(b) = self.buffers.get_mut(&clamp.args) {
                 b.last = index;
             }
@@ -2251,9 +2582,7 @@ impl Device {
         self.staged_sent(index);
         self.dispatch.timing.submitted(&written, index);
         if let Some(clamp) = clamp {
-            if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
-                g.last = index;
-            }
+            self.dispatch.used_group(clamp.group, index);
             if let Some(b) = self.buffers.get_mut(&clamp.args) {
                 b.last = index;
             }
@@ -2261,6 +2590,16 @@ impl Device {
         for command in commands {
             let mut touched = [None; 2];
             match *command {
+                Command::Pipeline(id) => {
+                    if let Some(p) = self.dispatch.pipelines.get_mut(&id) {
+                        p.life.last = index;
+                    }
+                }
+                Command::RenderPipeline(id) => {
+                    if let Some(life) = self.dispatch.render.pipeline_life(id) {
+                        life.last = index;
+                    }
+                }
                 Command::Copy(a, _, b, _, _) => touched = [Some(a), Some(b)],
                 Command::Clear(a, _, _) | Command::DispatchIndirect(a, _) => touched[0] = Some(a),
                 Command::ToTexture { src, .. } => touched[0] = Some(src),
@@ -2271,7 +2610,7 @@ impl Device {
                 Command::Group { group, .. } => {
                     // Its resources were marked when the stream first named it.
                     if let Some(g) = self.dispatch.groups.get_mut(&group)
-                        && std::mem::replace(&mut g.last, index) != index
+                        && std::mem::replace(&mut g.life.last, index) != index
                     {
                         for entry in &g.entries {
                             match entry.resource {
