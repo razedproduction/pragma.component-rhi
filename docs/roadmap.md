@@ -2007,8 +2007,8 @@ headless.
 
 #### GTX 650 run — 2026-12-23
 
-Windows 10, NVIDIA GeForce GTX 650, on `588b537`. The milestone is **not accepted yet**: see
-descriptor pools below.
+Windows 10, NVIDIA GeForce GTX 650, on `588b537`, before shared descriptor pools. This run asked for
+them; the acceptance below is on the code that has them.
 
 - Both crates, all features, hardware and window tests included: 553 passed, 0 failed, none
   ignored; the mutation sample and the window measurement were left out of that run. 21 test
@@ -2086,6 +2086,32 @@ a full table was 86 MB.
   `rhi_golden --adapter lavapipe` differs in `textured` with the same hash as the base. Miri
   without the tests of admission, the registry and the layouts within the limits: pass. Bench gate
   9 of 9, 0.901 to 1.043. Wayland was not run again; no surface code changed.
+
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, on `2b35f5f`. S10 is accepted; this covers all of "Still needed on real hardware".
+
+- 564 tests passed, 0 failed, none ignored, with the same two left out as above. The 21 test binaries
+  under synchronization validation pass and `check_validation.py` is clean. fmt, clippy
+  `-D warnings` and the audit pass.
+- `lifetime_cost`, one run, private memory of the whole process, about 11 MB of it before the first
+  object:
+
+| Live | Groups of one layout: memory, create, free | before, own pools | Layouts with one group each: memory, create a group |
+|---|---|---|---|
+| 1024 | 51 MB, 2.7 us, 0.23 us | 118 MB, 29 us, 1.5 us | 105 MB, 30 us |
+| 4096 | 57 MB, 1.5 us, 0.18 us | 328 MB, 23 us, 1.8 us | 327 MB, 29 us |
+| 8192 | 64 MB, 1.7 us, 0.23 us | 606 MB, 25 us, 1.6 us | 622 MB, 28 us |
+| 16384 | 78 MB, 1.9 us, 0.17 us | 1164 MB, 33 us, 1.6 us | |
+
+- Many layouts with one group each still cost a pool each. The renderer has few layouts and many
+  groups, so this is left as it is.
+- `tools/object_cost.py --base` against `81a57d1`, 3 alternating runs of 2 rounds, medians over the 8
+  rows: native submit 0.94 to 1.04 of the base, frame 0.995 to 1.05; the unchanged wgpu path 0.96 to
+  1.00 and 0.98 to 1.00. The two frame ratios above 1.01 are at 1000 objects, with a spread up to 1.31 and
+  no rise in submit or GPU time; the run before had 1.01 there.
+- Presentation is as in S9: median frame 215 us in `Immediate` and 220 us in `Mailbox`, wgpu 350 and
+  345 us.
 
 #### Found on the way
 
