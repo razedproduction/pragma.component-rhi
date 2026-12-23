@@ -2005,6 +2005,44 @@ headless.
 - Windows: libraries, tests and examples of both crates pass `cargo check` for
   `x86_64-pc-windows-gnu`.
 
+#### GTX 650 run — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `588b537`. The milestone is **not accepted yet**: see
+descriptor pools below.
+
+- Both crates, all features, hardware and window tests included: 553 passed, 0 failed, none
+  ignored; the mutation sample and the window measurement were left out of that run. 21 test
+  binaries under synchronization validation, `window` on native alone: every test passes and
+  `check_validation.py` is clean. That covers `lifetimes`, `empty_groups`, the leaf's lifetime
+  tests at the full limits, `(0, 0)` for a minimized window and `Lost` for a destroyed one.
+- fmt, clippy `-D warnings` (workspace, all targets and features) and the audit pass.
+- `tools/object_cost.py --base` against `81a57d1`, 3 alternating runs of 2 rounds: native submit
+  0.97 to 1.02 of the base and frame 0.98 to 1.01 (medians over the 8 rows), the same spread as
+  the unchanged wgpu path. Pictures are equal.
+- `lifetime_cost`, one run, private memory of the process sampled from outside:
+
+| Live | Groups: memory, create, bind | Render pipelines: memory, create, find an equal one |
+|---|---|---|
+| 1024 | 118 MB, 29 us, 98 ns | 50 MB, 16 us, 0.9 us |
+| 4096 | 328 MB, 23 us, 103 ns | 59 MB, 15 us, 1.0 us |
+| 8192 | 606 MB, 25 us, 109 ns | 72 MB, 15 us, 1.0 us |
+| 16384 | 1164 MB, 33 us, 116 ns | |
+
+- Pipelines cost about 3 KB each here. They differ only in depth bias, so the driver may share
+  their code: this is no bound for pipelines of different shaders.
+- **Descriptor pools.** A bind group costs about 68 KB of host memory on this driver, 13 times the
+  lavapipe number that #74 rests on. The one-set pool is the cause. A probe with bare Vulkan made
+  16384 sets of a storage and a uniform buffer, with a different number of sets in each pool:
+
+| Sets per pool | Memory added | Create, per set |
+|---|---|---|
+| 1 | 1110 MB | 27.5 us |
+| 16 | 83 MB | 1.4 us |
+| 64 | 30 MB | 1.0 us |
+| 256 | 17 MB | 0.9 us |
+
+  `FREE_DESCRIPTOR_SET` changes neither number at 64 and 256.
+
 #### Found on the way
 
 - lavapipe on X11 reports a destroyed window as a surface it does not support, which Vulkan gives
