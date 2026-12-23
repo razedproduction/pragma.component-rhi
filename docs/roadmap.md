@@ -1575,9 +1575,32 @@ from the commit CI pins. lavapipe is a software driver, not GPU evidence.
   pass. `rhi_golden --compare-vulkan`: pass. `rhi_golden --adapter lavapipe`: `textured` differs
   from its golden, with the same hash at `f23a195` (Mesa version, #65).
 
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `1305a15`.
+
+- Both crates, all features, hardware tests included: 508 passed, 0 failed, none ignored; the
+  mutation sample was left out. 16 test binaries under synchronization validation: every test
+  passes and `check_validation.py` is clean.
+- The card has every default limit. Color attachments 8, 2D side 16384, 3D 2048, uniform buffers
+  per stage 15, dynamic uniform and storage buffers 15 and 16, uniform binding 65536 bytes,
+  uniform and storage alignment 256 and 16, invocations 1536.
+- `1305a15` makes the checks of a set's bindings linear. Host time of a submission of 1000
+  dispatches, release build, median of 21 (`tests/admission_cost.rs`):
+
+| Bindings in the group | Before, ms | After, ms |
+|---|---|---|
+| 2 | 1.38 | 1.35 |
+| 32 | 3.37 | 2.94 |
+| 1000 | 553.9 | 52.6 |
+
+- The guarded `particle` measurement of the shader admission review, repeated once here, gave
+  ratios of 0.995, 0.903 and 1.121. One run varies by about 10%; the earlier 1.000 at the largest
+  size is not that precise.
+
 #### Gaps
 
-- No hardware run. On lavapipe almost every limit is the leaf's bound or far above the defaults,
+- On lavapipe almost every limit is the leaf's bound or far above the defaults,
   so the device's own smaller values are covered by the invented devices only.
 - Not tried at full size: square and cube textures of the largest side, which do not fit the
   leaf's memory budget; workgroup sides at naga's 16384.
@@ -1588,16 +1611,15 @@ from the commit CI pins. lavapipe is a software driver, not GPU evidence.
 - The indirect dispatch clamp is fixed at 65535, not at a lower limit the device was created with.
 - Older differences left alone: the leaf refuses a uniform range that is not a multiple of 4, and
   an empty bind group layout is `NativeUnsupported`.
-- The checks of a set's bindings at a draw or dispatch are quadratic in its bindings. That was
-  bounded by 32 and is now bounded by 1000; its cost was not measured.
-- Hosted CI and the Null bench gate have not run on this branch.
+- A draw or dispatch still checks every binding of its groups, about 50 ns each; nothing is
+  remembered between draws that use the same groups.
+- Hosted CI and the Null bench gate had not run on this branch when this was written.
 
 #### Open questions
 
 1. `DeviceDescriptor::default()` fails on a device at the Vulkan 1.2 minimums, by 1D, 2D and 3D
    texture size, storage buffers per stage, uniform binding size, color attachments, invocations
-   and workgroup sizes x and y. Desktop GPUs are expected to have the defaults; that is not
-   verified on hardware. Should 2.0 offer a lower set of defaults for weak devices?
+   and workgroup sizes x and y. The GTX 650 has every default; no other GPU was tried. Should 2.0 offer a lower set of defaults for weak devices?
 2. Should `Limits` gain workgroup memory and combined fragment outputs, so that a program can read
    them before it creates a pipeline?
 3. Drivers are known to misreport `maxFragmentCombinedOutputResources`, and wgpu ignores it for
