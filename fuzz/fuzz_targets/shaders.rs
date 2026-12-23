@@ -79,13 +79,16 @@ fuzz_target!(|data: &[u8]| {
     };
     // The null device just read the same words, so this neither panics nor fails, unless they
     // declare first vertex or instance, which only the facade strips.
-    if let Ok(module) = naga::front::spv::Frontend::new(words.into_iter(), &options).parse()
-    {
+    if let Ok(module) = naga::front::spv::Frontend::new(words.into_iter(), &options).parse() {
         // Whether a module is admitted does not depend on the guard for its texel loads.
         use pragma_rhi_vk::{AdmittedModule, ImageLoadGuard as G};
         let admitted = [G::Device, G::Clamp, G::Zero]
             .map(|guard| AdmittedModule::with_guard(&module, guard).ok());
-        assert!(admitted.iter().all(|m| m.is_some() == admitted[0].is_some()));
+        assert!(
+            admitted
+                .iter()
+                .all(|m| m.is_some() == admitted[0].is_some())
+        );
         for module in admitted.iter().flatten() {
             assert!(module.modules().all(|words| words.len() > 5));
         }
