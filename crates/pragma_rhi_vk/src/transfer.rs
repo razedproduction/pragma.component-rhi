@@ -5,6 +5,7 @@ pub mod cache;
 pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
+mod lifetime;
 pub(crate) mod limits;
 pub mod present;
 pub mod render;
@@ -1011,7 +1012,8 @@ impl Device {
             // SAFETY: private timeline, signaled only by this queue.
             d.completed = unsafe { d.raw.get_semaphore_counter_value(d.semaphore) }?;
             d.retire();
-            d.retire_groups();
+            d.retire_objects();
+            d.retire_images();
             Ok(d.completed)
         })
     }
