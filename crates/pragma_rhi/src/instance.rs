@@ -697,19 +697,21 @@ impl Adapter {
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
             #[cfg(feature = "native")]
-            AdapterInner::Native(a) => DeviceBackend::Native(Box::new(
-                a.open_with_features(
-                    pragma_rhi_vk::TileFeatures {
-                        bc1: features.contains(DeviceFeatures::TILE_BC1),
-                        astc_4x4: features.contains(DeviceFeatures::TILE_ASTC_4X4),
-                    },
-                    pragma_rhi_vk::Compression::new(
-                        features.contains(DeviceFeatures::TEXTURE_COMPRESSION_BC),
-                        features.contains(DeviceFeatures::TEXTURE_COMPRESSION_ASTC),
-                    ),
-                )
-                .map_err(crate::backend::native_error)?,
-            )),
+            AdapterInner::Native(a) => {
+                DeviceBackend::Native(crate::backend::native::NativeDevice::new(
+                    a.open_with_features(
+                        pragma_rhi_vk::TileFeatures {
+                            bc1: features.contains(DeviceFeatures::TILE_BC1),
+                            astc_4x4: features.contains(DeviceFeatures::TILE_ASTC_4X4),
+                        },
+                        pragma_rhi_vk::Compression::new(
+                            features.contains(DeviceFeatures::TEXTURE_COMPRESSION_BC),
+                            features.contains(DeviceFeatures::TEXTURE_COMPRESSION_ASTC),
+                        ),
+                    )
+                    .map_err(crate::backend::native_error)?,
+                ))
+            }
             #[cfg(feature = "wgpu")]
             AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
                 adapter,

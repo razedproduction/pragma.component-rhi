@@ -8,8 +8,8 @@ use pragma_core::tasks::Executor;
 
 use crate::backend::{
     BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob, ComputePipelineObj,
-    DeviceBackend, PipelineLayoutObj, RenderJob, RenderPipelineObj, SamplerObj, ShaderModuleObj,
-    TextureObj, TextureViewObj,
+    DeviceBackend, PipelineLayoutObj, PipelineObj, RenderJob, RenderPipelineObj, SamplerObj,
+    ShaderModuleObj, TextureObj, TextureViewObj,
 };
 use crate::binding::{
     check_buffer_binding, check_sampler_binding, check_texture_binding, validate_bind_group_layout,
@@ -160,7 +160,8 @@ pub(crate) struct ComputeEntry {
 }
 
 /// Compiled pipelines by everything they depend on. An entry is dropped when its shader module
-/// or pipeline layout is destroyed; pipelines created from it keep their own reference.
+/// or pipeline layout is destroyed, or when the backend has no room for another pipeline and
+/// nothing else refers to it; pipelines created from it keep their own reference.
 #[derive(Debug, Default)]
 struct PipelineCache {
     render: HashMap<RenderKey, RenderPipelineObj>,
@@ -174,6 +175,21 @@ impl PipelineCache {
         self.render.retain(|key, _| !key.uses(serial));
         self.compute.retain(|key, _| !key.uses(serial));
     }
+}
+
+/// Whether creating a pipeline failed because the backend's table is full, and dropping what
+/// only the cache keeps made room.
+fn make_room<J, K, W>(
+    made: &Result<J, RhiError>,
+    table: &str,
+    cache: &mut HashMap<K, PipelineObj<W>>,
+) -> bool {
+    if !matches!(made, Err(RhiError::LimitExceeded { limit, .. }) if *limit == table) {
+        return false;
+    }
+    let before = cache.len();
+    cache.retain(|_, pipeline| pipeline.shared());
+    cache.len() < before
 }
 
 /// A validated pipeline: either already in the cache or a compilation to run.
@@ -720,6 +736,7 @@ impl Device {
         self.alive()?;
         let entry = self.shader_modules.remove(module)?;
         self.cache.purge(entry.serial);
+        self.backend.collect_pipelines();
         Ok(())
     }
 
@@ -772,7 +789,8 @@ impl Device {
             ResourceKind::BindGroupLayout,
             self.bind_group_layouts.get(layout)?.users,
         )?;
-        self.bind_group_layouts.remove(layout)?;
+        let entry = self.bind_group_layouts.remove(layout)?;
+        self.backend.destroy_bind_group_layout(entry.obj);
         Ok(())
     }
 
@@ -1024,6 +1042,8 @@ impl Device {
             group.users = group.users.saturating_sub(1);
         }
         self.cache.purge(entry.serial);
+        self.backend.collect_pipelines();
+        self.backend.destroy_pipeline_layout(entry.obj);
         Ok(())
     }
 
@@ -1089,13 +1109,21 @@ impl Device {
             self.cache.hits = self.cache.hits.saturating_add(1);
             return Ok((key, info, Prepared::Cached(obj)));
         }
-        let job = self.backend.render_job(
-            desc.label,
-            &layout.obj,
-            &vertex_module.obj,
-            fragment_module.map(|module| &module.obj),
-            &key,
-        )?;
+        let backend = &mut self.backend;
+        let mut compile = || {
+            backend.render_job(
+                desc.label,
+                &layout.obj,
+                &vertex_module.obj,
+                fragment_module.map(|module| &module.obj),
+                &key,
+            )
+        };
+        let mut job = compile();
+        if make_room(&job, "live_render_pipelines", &mut self.cache.render) {
+            job = compile();
+        }
+        let job = job?;
         self.cache.misses = self.cache.misses.saturating_add(1);
         Ok((key, info, Prepared::Compile(job)))
     }
@@ -1254,6 +1282,8 @@ impl Device {
         let entry = self.render_pipelines.remove(pipeline)?;
         let layout = self.pipeline_layouts.get_mut(entry.info.layout)?;
         layout.users = layout.users.saturating_sub(1);
+        drop(entry);
+        self.backend.collect_pipelines();
         Ok(())
     }
 
@@ -1293,9 +1323,13 @@ impl Device {
             self.cache.hits = self.cache.hits.saturating_add(1);
             return Ok((key, info, Prepared::Cached(obj)));
         }
-        let job = self
-            .backend
-            .compute_job(desc.label, &layout.obj, &module.obj, &key)?;
+        let backend = &mut self.backend;
+        let mut compile = || backend.compute_job(desc.label, &layout.obj, &module.obj, &key);
+        let mut job = compile();
+        if make_room(&job, "live_compute_pipelines", &mut self.cache.compute) {
+            job = compile();
+        }
+        let job = job?;
         self.cache.misses = self.cache.misses.saturating_add(1);
         Ok((key, info, Prepared::Compile(job)))
     }
@@ -1416,6 +1450,8 @@ impl Device {
         let entry = self.compute_pipelines.remove(pipeline)?;
         let layout = self.pipeline_layouts.get_mut(entry.info.layout)?;
         layout.users = layout.users.saturating_sub(1);
+        drop(entry);
+        self.backend.collect_pipelines();
         Ok(())
     }
 
@@ -1439,5 +1475,6 @@ impl Device {
     pub fn clear_pipeline_cache(&mut self) {
         self.cache.render.clear();
         self.cache.compute.clear();
+        self.backend.collect_pipelines();
     }
 }

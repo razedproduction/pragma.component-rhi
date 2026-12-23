@@ -254,7 +254,7 @@ pub(super) fn record(d: &mut vk::Device, pass: &RenderPassOp<'_>) -> Result<(), 
                     .map_err(native_error)?;
                 continue;
             }
-            RenderOp::SetPipeline(pipeline) => Command::RenderPipeline(native_id(pipeline)?),
+            RenderOp::SetPipeline(pipeline) => Command::RenderPipeline(pipeline.native()?),
             RenderOp::SetVertexBuffer(slot, buffer, offset, size) => Command::VertexBuffer {
                 slot: *slot,
                 buffer: native_id(buffer)?,

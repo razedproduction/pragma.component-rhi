@@ -1118,7 +1118,7 @@ fn encode(
             render.set_blend_constant(wgpu::Color::TRANSPARENT);
             for op in &pass.ops {
                 match op {
-                    RenderOp::SetPipeline(pipeline) => render.set_pipeline(wgpu_of(pipeline)?),
+                    RenderOp::SetPipeline(pipeline) => render.set_pipeline(pipeline.wgpu()?),
                     RenderOp::SetBindGroup(index, group, offsets) => {
                         render.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
@@ -1170,7 +1170,7 @@ fn encode(
             });
             for op in &pass.ops {
                 match op {
-                    ComputeOp::SetPipeline(pipeline) => compute.set_pipeline(wgpu_of(pipeline)?),
+                    ComputeOp::SetPipeline(pipeline) => compute.set_pipeline(pipeline.wgpu()?),
                     ComputeOp::SetBindGroup(index, group, offsets) => {
                         compute.set_bind_group(*index, wgpu_of(group)?, offsets);
                     }
