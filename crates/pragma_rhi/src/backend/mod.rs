@@ -751,9 +751,6 @@ impl DeviceBackend {
                         }
                     });
                 }
-                if bindings.is_empty() {
-                    return Err(RhiError::NativeUnsupported("empty bind group layout"));
-                }
                 d.create_set_layout(&bindings)
                     .map(Obj::Native)
                     .map_err(native_error)

@@ -1103,16 +1103,17 @@ impl Device {
     }
 
     /// A descriptor set layout. Equal layouts share one id, and every creation is released on
-    /// its own with [`Device::release_set_layout`]. Bindings must be unique and not empty.
+    /// its own with [`Device::release_set_layout`]. Bindings must be unique; there may be none, which leaves
+    /// a gap between the sets of a pipeline layout.
     #[allow(unsafe_code)]
     pub fn create_set_layout(&mut self, bindings: &[LayoutBinding]) -> Result<u64, Error> {
         self.run(|d| {
             let most = usize::try_from(d.adapter.max_set)
                 .unwrap_or(usize::MAX)
                 .min(MAX_BINDINGS);
-            if bindings.is_empty() || bindings.len() > most {
+            if bindings.len() > most {
                 return Err(Error::Layout(
-                    "a set layout needs 1 to 1000 bindings, within what the device takes",
+                    "a set layout has at most 1000 bindings, within what the device takes",
                 ));
             }
             let mut key = Vec::new();
@@ -1520,9 +1521,19 @@ impl Device {
                 .filter(|(_, n)| *n > 0)
                 .map(|(ty, n)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n))
                 .collect();
+            // A set without bindings takes nothing from its pool, but Vulkan 1.2 as first
+            // published wants a pool to have a size.
+            let nothing = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)];
+            let pool_sizes = if pool_sizes.is_empty() {
+                nothing.as_slice()
+            } else {
+                pool_sizes.as_slice()
+            };
             let layout_raw = set_layout.raw;
             let id = next_id(&NEXT)?;
-            // SAFETY: a private one-set pool sized exactly for the layout's descriptors; the
+            // SAFETY: a private one-set pool with room for the layout's descriptors; the
             // set layout is live; each write names a binding of the layout with a buffer
             // range checked above against usage, size, limits and alignment, or a live view
             // or sampler checked against the binding. The pool is destroyed on any failure
@@ -1531,7 +1542,7 @@ impl Device {
                 let pool = d.raw.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .max_sets(1)
-                        .pool_sizes(&pool_sizes),
+                        .pool_sizes(pool_sizes),
                     None,
                 )?;
                 let layouts = [layout_raw];
