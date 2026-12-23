@@ -2162,6 +2162,161 @@ now; 3, no budget for now, see Gaps.
 3. Should pipelines have a budget of memory besides their number? 8192 can be more than the GTX 650
    has room for, and the driver's `OutOfMemory` is the only guard.
 
+### S11 renderer findings review — 2026-12-23
+
+- Range `6398c77..HEAD` on `codex/rhi-s11-renderer-findings`, pushed, no PR. No checkbox is ticked
+  here; that is the coordinator's, and GTX 650 acceptance is open.
+- Scope: the six findings of the renderer's stage S8b (`docs/rhi-findings-s8b.md` there). Each was
+  checked against the code first and is as described.
+
+| Finding | Result |
+|---|---|
+| Pipelines compile on the calling thread | Fixed for render and compute pipelines (DECISIONS #77) |
+| A pipeline that arrives after its module stays cached | Fixed on every provider (#78) |
+| Cost of the guard on texel loads | The device's own check where there is one, else a clamp (#79); timestamps corrected (#80). GPU times are not measured yet |
+| Pending readbacks | Small ones use their staging buffers again; the limit has a name (#81) |
+| Null cannot lose its window | `Surface::simulate_window_loss` |
+| No memory report and CPU times on native | Both reported |
+
+- API impact. Facade: one new method, `Surface::simulate_window_loss`; no signature changes. What
+  programs can notice is in the ledger, L-34 to L-36. Leaf: additions only. semver-checks passes for
+  both crates; the changes of behaviour are ones it cannot see. No new dependency.
+- Unsafe: `transfer/render.rs` 21, was 22; no other count changed. The facade keeps
+  `forbid(unsafe_code)`.
+
+#### Texel loads
+
+What each guard promises is the table in `docs/architecture.md`, "Shader admission". In short: only
+`robustImageAccess` is needed, which checks coordinates and layers; a mip level is checked by the
+shader unless it is zero for certain, because Vulkan leaves a missing level undefined without
+`robustImageAccess2`; writes outside an image are discarded by Vulkan itself; multisampled textures
+are refused on native.
+
+- All 258 texel loads of the renderer's compiled shaders become a bare fetch with `Device`: 252 in
+  `pragma.mips`, 3 in `pragma.object_id_view`, 2 in `pragma.outline`, 1 in `pragma.output`.
+- `guards::cost` on lavapipe, 256 by 256 pixels, 361 loads a pixel, median of 37 or more rounds.
+  No GPU evidence:
+
+| Variant | Loads, level zero | Loads, level from a buffer | 361 buffer reads |
+|---|---|---|---|
+| `Zero`, as before | 47.5 ms | 45.1 ms | 12.8 ms |
+| `Clamp` | 35.5 ms | 33.1 ms | 12.8 ms |
+| `Device` | 35.4 ms | 33.1 ms | 12.6 ms |
+| wgpu | 33.7 ms | 32.5 ms | 12.0 ms |
+
+- **The unexplained 0.5 ms** between `Clamp` and wgpu on the GTX 650. wgpu makes the same choice as
+  `Device` now, so that difference should go if the driver has the extension. Not proved here.
+- **Small passes** (0.021 against 0.007 ms). The first timestamp was taken at the top of the pipe,
+  so it could be written while the pass before still ran; wgpu takes it at the bottom. Now native
+  does too. This is the likely cause, not a proved one: lavapipe shows no difference, and the new
+  leaf test passed before the change as well.
+- What else differs from wgpu and was left alone: indices into buffers are always clamped, where
+  wgpu trusts `robustBufferAccess2`; one global barrier with all stages comes before every command
+  that moves data; image layouts change one barrier at a time; and these barriers are inside the
+  measured pass, where wgpu has them outside. The scenes `buffer-reads`, `no-loads` and
+  `small-after-long` of the benchmark show whether any of that matters.
+
+#### Checks
+
+In a container: Ubuntu 24.04, 4 cores, Rust 1.99.0, lavapipe (LLVM 20.1.2), validation layer, Xvfb.
+
+- Each fix has a test that failed before it, with two exceptions: the timestamps, above, and the
+  mip level. lavapipe itself reads zero at a missing level, so the rewrite of the level is proved by the
+  instructions it writes and by the text of the specification, not by a wrong result on a driver.
+- **Item 1 without timing.** `the_calling_thread_never_enters_the_driver_to_compile` holds the
+  executor's pool and counts the driver's compilations: none until the pool is let go, 9 before
+  the fix. 11 leaf tests cover release while a job waits, cancellation, equal and different jobs at
+  once, the limit, loss during a job, a job that outlives its device, a device dropped among its
+  jobs, and a new try after a failure. The argument for the concurrency is in #77; no loom, as there
+  are no atomics of our own.
+- Loads outside 2D, 2D array, cube, 3D and depth images, and writes, with every guard, against wgpu:
+  `loads_outside_an_image_keep_the_promise_of_every_guard`. The validation layer found invalid
+  SPIR-V there: naga's clamp mixes signs for unsigned coordinates. The admission corrects it.
+- Mutation test of the admission, 100000 mutants with each of the three guards, seed 1, with the
+  `spirv-val` of CI: 0 invalid. The fuzz targets build; `shaders` ran 61 s, 2056 runs, no
+  finding.
+- fmt, clippy `-D warnings`, rustdoc `-D warnings`, cargo-deny, audit, `rhi_sim --null`,
+  `package_slang.py`: pass. Workspace tests with doctests: 419 passed, 175 ignored. Facade with none,
+  native, wgpu and both: 138, 163, 140, 166 passed. The native tree has no wgpu. MSRV 1.88 with
+  doctests: pass.
+- Native steps of `ci.yml` under synchronization validation, as they are and staged: every test
+  passes. `check_validation.py` is clean for all logs but `textures` and its staged run, which have
+  the four reports in `native_compressed` known from `main` (S10).
+- Surfaces on Xlib and Xcb, both providers: 16 passed. Wayland was not run.
+- Miri on the leaf's host tests: 42 passed; the tests of admission, the registry and one of the
+  limits were left out, as in S10.
+- `rhi_golden --compare-vulkan`: no difference. `--adapter lavapipe`: `textured` differs, known from
+  S10 (Mesa version, #65).
+- Null bench gate against `6398c77`: 3 rounds, 9 of 9 within the threshold, ratios 0.937 to 1.186.
+  The highest is `graph_8_tasks`, whose code did not change and whose own limit was 1.479.
+- Windows: the libraries of both crates pass `cargo check` for `x86_64-pc-windows-gnu`. Tests and
+  examples were not checked: a dependency of the benches needs a C compiler for Windows.
+- **Renderer** at `72a13f1`, built against this branch with a cargo `[patch]`, on lavapipe:
+  `pass_images` gives 86 pictures and the picks, equal on native and wgpu; `churn` 3 passed;
+  `picking` and `scene` pass. `frame_budget` on native, this branch against `6398c77`, alternating:
+
+| | `6398c77` | This branch |
+|---|---|---|
+| Prewarm of 96 pipelines, on the calling thread | 238 to 252 ms | 5.8 to 7.6 ms |
+| The same, all pipelines ready after | 239 to 253 ms | 70 to 78 ms |
+| Submit, median of a run, 6 runs | 3.30 to 4.59 ms | 3.16 to 3.90 ms |
+| GPU passes, median of a run, 6 runs | 64.0 to 73.6 ms | 64.1 to 80.6 ms |
+
+  Submit and GPU time do not differ beyond the noise. wgpu takes 2.4 to 2.5 ms for the same submit,
+  so native is slower there with 2000 draws, before this stage as after it.
+
+#### Gaps
+
+- No GPU. Whether the GTX 650's driver has `robustImageAccess` is not known: the first line of the
+  benchmark says so as `own=`. If it says `Clamp`, the loads cost what `Restrict` cost before, 8.61
+  ms in `views_pick`.
+- A load outside an image differs between devices, zero or a texel of the image, as on wgpu.
+- Reading and rewriting SPIR-V stays in `create_shader_module`, on its caller, as on wgpu.
+- A readback over 64 KiB still makes and frees a buffer. Each native resource still has an
+  allocation of its own, so about 4095 live ones are the most.
+- Native submits the 2000 draws of `frame_budget` in about 1.4 times the CPU time of wgpu on
+  lavapipe. Not part of this stage, not looked into.
+- Hosted CI has not run on this branch.
+
+#### Still needed on real hardware
+
+The first shows the guards, the buffer reads and the small pass, in about half a minute; the line
+`own=` is the guard the driver gets.
+
+```bash
+cargo test --release -p pragma_rhi --all-features --lib guards::cost -- --ignored --nocapture --test-threads=1
+```
+
+The promises of every guard, compilation in the background and readbacks:
+
+```bash
+cargo test -p pragma_rhi --all-features --lib -- --ignored --nocapture --test-threads=1 --skip mutants
+```
+
+The leaf, with its jobs and timestamps:
+
+```bash
+cargo test -p pragma_rhi_vk -- --include-ignored --nocapture --test-threads=1
+```
+
+The facade's suites, once as they are and once under synchronization validation:
+
+```bash
+cargo test -p pragma_rhi --all-features --tests -- --include-ignored --nocapture --test-threads=1 --skip measure --skip mutants
+```
+
+Then the renderer with a `[patch]` to this branch: `views_pick --budget` on both providers (9.51 ms
+before, 8.09 on wgpu) and `frame_budget`, whose prewarm took 200 ms on the calling thread.
+
+#### Open questions
+
+1. If the driver of the GTX 650 has no `robustImageAccess`, is the clamp enough, or should a shader
+   that checks its coordinates itself be able to say so?
+2. If `buffer-reads` is slower on native than on wgpu, should indices into buffers be left to
+   `robustBufferAccess2` too? It needs another extension and a decision of its own.
+3. Should the barriers of a pass be recorded before its first timestamp, as on wgpu? Their time
+   would then belong to no pass.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
