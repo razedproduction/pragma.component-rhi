@@ -576,9 +576,20 @@ struct Group {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     layout: u64,
+    /// One for each binding of the layout, in its order: by binding number.
     entries: Vec<GroupEntry>,
     last: u64,
     dead: bool,
+}
+
+impl Group {
+    /// The entry at `binding`.
+    fn entry(&self, binding: u32) -> Option<&GroupEntry> {
+        self.entries
+            .binary_search_by_key(&binding, |e| e.binding)
+            .ok()
+            .and_then(|at| self.entries.get(at))
+    }
 }
 
 /// Bytes of the private indirect scratch: MAX_INDIRECT triples of three words.
@@ -682,7 +693,7 @@ impl State {
             .filter(|i| *i < sets)
             .and_then(|i| bound.get(i).copied().flatten())
             .and_then(|(id, _)| self.groups.get(&id))
-            .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
+            .and_then(|g| g.entry(slot.binding))
             .and_then(|e| match e.resource {
                 GroupResource::View(view) => Some(view),
                 _ => None,
@@ -1453,12 +1464,10 @@ impl Device {
                 return Err(Error::Interface("wrong number of dynamic offsets"));
             }
             let mut next = offsets.iter();
-            for binding in &set_layout.bindings {
-                let entry = group
-                    .entries
-                    .iter()
-                    .find(|e| e.binding == binding.binding)
-                    .ok_or(Error::Interface("a group lacks an entry of its layout"))?;
+            if group.entries.len() != set_layout.bindings.len() {
+                return Err(Error::Interface("a group lacks an entry of its layout"));
+            }
+            for (binding, entry) in set_layout.bindings.iter().zip(&group.entries) {
                 let extra = if binding.dynamic {
                     u64::from(
                         *next
@@ -1504,7 +1513,7 @@ impl Device {
                 .ok()
                 .and_then(|i| bound.get(i).copied().flatten())
                 .and_then(|(id, _)| state.groups.get(&id))
-                .and_then(|g| g.entries.iter().find(|e| e.binding == slot.binding))
+                .and_then(|g| g.entry(slot.binding))
                 .map_or(0, |e| match e.resource {
                     GroupResource::Buffer { size, .. } => size,
                     GroupResource::View(_) | GroupResource::Sampler(_) => 0,
@@ -1536,21 +1545,22 @@ impl Device {
                     .set_layouts
                     .get(&group.layout)
                     .map_or(&[][..], |l| l.bindings.as_slice());
-                group.entries.iter().filter_map(move |entry| {
-                    let GroupResource::View(view) = entry.resource else {
-                        return None;
-                    };
-                    let storage = bindings.iter().any(|b| {
-                        b.binding == entry.binding
-                            && matches!(b.kind, BindingKind::StorageTexture { .. })
-                    });
-                    let layout = if storage {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    };
-                    Some((view, layout))
-                })
+                group
+                    .entries
+                    .iter()
+                    .zip(bindings)
+                    .filter_map(|(entry, binding)| {
+                        let GroupResource::View(view) = entry.resource else {
+                            return None;
+                        };
+                        let storage = matches!(binding.kind, BindingKind::StorageTexture { .. });
+                        let layout = if storage {
+                            vk::ImageLayout::GENERAL
+                        } else {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        };
+                        Some((view, layout))
+                    })
             })
     }
 
