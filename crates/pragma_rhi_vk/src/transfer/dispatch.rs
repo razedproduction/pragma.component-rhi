@@ -7,11 +7,12 @@
 //! per-instance and retire after their last submission. Every object is named by an id that
 //! is never reused, so a foreign or destroyed id is rejected here even without the facade.
 use super::render::{self, PassRecording};
+use super::staging::Place;
 use super::texture::{
     self, BufferLayout, ImageCopy, Recorder, SampleKind, TexelFormat, TexturePoint, ViewKind,
 };
 use super::timestamps;
-use super::{Device, Error, NEXT, next_id};
+use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
@@ -184,8 +185,12 @@ pub struct BufferUse {
     pub vertex: bool,
     /// Bindable as an index buffer.
     pub index: bool,
-    /// The host reads the buffer: it prefers cached memory when the adapter has one.
+    /// The host reads the buffer: where it can map the buffer's memory it prefers a cached
+    /// type when the adapter has one.
     pub host_read: bool,
+    /// The host maps the buffer: it stays in memory of the host. Every other buffer goes to
+    /// memory of the device, and `write` and `read` stage where they must.
+    pub mapped: bool,
 }
 
 impl BufferUse {
@@ -198,6 +203,7 @@ impl BufferUse {
             vertex: false,
             index: false,
             host_read: false,
+            mapped: false,
         }
     }
 }
@@ -404,6 +410,13 @@ pub enum Command {
 /// The bind groups set while a stream is walked: group id and dynamic offsets per set.
 pub(super) type Bound<'a> = [Option<(u64, &'a [u32])>; MAX_SETS];
 
+/// The graphics sets a command buffer has bound, and the pipeline layout they were bound with.
+#[derive(Default)]
+pub(super) struct BoundSets<'a> {
+    layout: Option<u64>,
+    sets: Bound<'a>,
+}
+
 impl Command {
     /// The texture copy of the command, if it is one.
     fn image_copy(&self) -> Option<ImageCopy> {
@@ -598,13 +611,13 @@ const SCRATCH_BYTES: u64 = 3072;
 /// The device's compute translator state.
 #[derive(Default)]
 pub(super) struct State {
-    set_layouts: HashMap<u64, SetLayout>,
+    set_layouts: IdMap<SetLayout>,
     set_keys: HashMap<Vec<LayoutBinding>, u64>,
-    pipeline_layouts: HashMap<u64, PipelineLayout>,
+    pipeline_layouts: IdMap<PipelineLayout>,
     layout_keys: HashMap<Vec<u64>, u64>,
-    pipelines: HashMap<u64, Pipeline>,
+    pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<(u64, StageModule), u64>,
-    groups: HashMap<u64, Group>,
+    groups: IdMap<Group>,
     /// The scratch of indirect dispatches, created at the first one.
     clamp: Option<Clamp>,
     /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).
@@ -701,42 +714,59 @@ impl State {
             .ok_or(Error::Interface("a module's texture is not bound"))
     }
 
-    /// Binds the sets of `layout` from `bound`.
+    /// Binds the sets of `layout` from `bound` for graphics, leaving out those that `current`
+    /// already holds. Vulkan keeps a bound set while later sets are bound with the same
+    /// pipeline layout; another layout starts over.
     ///
     /// # Safety
-    /// `cmd` is recording and `bound` was checked against `layout` for this draw or dispatch.
+    /// `cmd` is recording and `bound` was checked against `layout` for this draw. Every
+    /// graphics set of `cmd` since `current` was empty was bound by this method with it.
     #[allow(unsafe_code)]
-    pub(super) unsafe fn bind_sets(
+    pub(super) unsafe fn bind_sets<'a>(
         &self,
         raw: &ash::Device,
         cmd: vk::CommandBuffer,
-        point: vk::PipelineBindPoint,
+        current: &mut BoundSets<'a>,
         layout: u64,
-        bound: &Bound<'_>,
+        bound: &Bound<'a>,
     ) -> Result<(), Error> {
+        if current.layout != Some(layout) {
+            *current = BoundSets {
+                layout: Some(layout),
+                sets: Bound::default(),
+            };
+        } else if current.sets == *bound {
+            return Ok(());
+        }
         let layout = self
             .pipeline_layouts
             .get(&layout)
             .ok_or(Error::ForeignOwner)?;
-        for (index, set_index) in (0..layout.sets.len()).zip(0u32..) {
-            let (id, offsets) = bound
-                .get(index)
-                .copied()
-                .flatten()
-                .ok_or(Error::Interface("a bind group of the pipeline is not set"))?;
+        for ((wanted, has), set_index) in bound
+            .iter()
+            .zip(&mut current.sets)
+            .take(layout.sets.len())
+            .zip(0u32..)
+        {
+            let (id, offsets) =
+                wanted.ok_or(Error::Interface("a bind group of the pipeline is not set"))?;
+            if *has == *wanted {
+                continue;
+            }
             let group = self.groups.get(&id).ok_or(Error::ForeignOwner)?;
             // SAFETY: per the contract: the set matches the layout at this index and has one
             // offset per dynamic binding.
             unsafe {
                 raw.cmd_bind_descriptor_sets(
                     cmd,
-                    point,
+                    vk::PipelineBindPoint::GRAPHICS,
                     layout.raw,
                     set_index,
                     &[group.set],
                     offsets,
                 );
             }
+            *has = *wanted;
         }
         Ok(())
     }
@@ -795,8 +825,16 @@ impl Device {
         if usage.index {
             flags |= vk::BufferUsageFlags::INDEX_BUFFER;
         }
-        self.allocate_flags(size, false, flags, usage.host_read)
-            .map(|(id, _)| id)
+        let host_read = usage.host_read;
+        let place = if usage.mapped {
+            Place::Mapped {
+                non_coherent: false,
+                host_read,
+            }
+        } else {
+            Place::Unmapped { host_read }
+        };
+        self.allocate_flags(size, flags, place).map(|(id, _)| id)
     }
 
     /// A descriptor set layout. Equal layouts share one id. Bindings must
@@ -1927,10 +1965,13 @@ impl Device {
             // Timestamps: each query was checked (enabled slot, in range, written once), the
             // pools the stream writes are idle (waited above) and each written slot is reset
             // here, ahead of the first pass, before its queries are written outside a pass.
+            //
+            // Staged writes are copied first; `staged_sent` below learns of an accepted stream.
             unsafe {
                 self.raw
                     .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
                 self.raw.begin_command_buffer(cmd, &begin)?;
+                self.record_staged(cmd)?;
                 self.dispatch.timing.reset(&self.raw, cmd, &written);
                 let recorder = Recorder::new(&self.raw, cmd, stages);
                 let mut at = 0usize;
@@ -2183,6 +2224,7 @@ impl Device {
             slot.until = index;
         }
         self.submitted = index;
+        self.staged_sent(index);
         self.dispatch.timing.submitted(&written, index);
         if let Some(clamp) = clamp {
             if let Some(g) = self.dispatch.groups.get_mut(&clamp.group) {
@@ -2203,8 +2245,10 @@ impl Device {
                 }
                 Command::FromTexture { dst, .. } => touched[0] = Some(dst),
                 Command::Group { group, .. } => {
-                    if let Some(g) = self.dispatch.groups.get_mut(&group) {
-                        g.last = index;
+                    // Its resources were marked when the stream first named it.
+                    if let Some(g) = self.dispatch.groups.get_mut(&group)
+                        && std::mem::replace(&mut g.last, index) != index
+                    {
                         for entry in &g.entries {
                             match entry.resource {
                                 GroupResource::Buffer { buffer, .. } => {

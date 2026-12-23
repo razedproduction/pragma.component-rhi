@@ -1625,6 +1625,142 @@ Windows 10, NVIDIA GeForce GTX 650, on `1305a15`.
 3. Drivers are known to misreport `maxFragmentCombinedOutputResources`, and wgpu ignores it for
    some vendors. Native trusts it. If a real device reports a small value, is an exception wanted?
 
+### S2d device-local buffers review — 2026-12-23
+
+- Range `e294d60..HEAD` on `codex/rhi-s2d-device-local`, pushed, no PR. No checkbox is ticked
+  here; that is the coordinator's.
+- Scope. An object benchmark of native against wgpu (`tests/object_cost.rs`,
+  `tools/object_cost.py`), two contained fixes of host time per draw that it pointed at, and
+  device-local memory for native buffers the host does not map (DECISIONS #67, #68; ledger L-32;
+  `docs/architecture.md`, "Memory of native buffers").
+- API impact. Facade: no signature changes. Leaf, additive: `BufferUse::mapped`, `BufferMemory`,
+  `Device::buffer_memory`. semver-checks passes for both crates against `e294d60`; it does not see
+  the change of behaviour in L-32. New unsafe file `transfer/staging.rs` with 9 sites; every other
+  count is unchanged. No new dependency.
+- The old path stays reachable by commit, not by a switch: `9d69ef7` has the benchmark on the
+  old code, `445921d` adds the host fixes on the old memory path. `--base CHECKOUT` alternates two
+  checkouts with the same harness.
+
+#### Measurements
+
+lavapipe (Mesa 25.2.8, 4 cores): a software driver with one memory type. This is no GPU evidence
+and cannot show a gain from device memory. Medians in ms, 10000 objects, one alternating run of
+2 processes of 2 rounds; before is `9d69ef7`, after is `dd8f4aa`. `submit` is the host time of
+`Device::submit`, `frame` the time from recording until the wait returns.
+
+| Variant | Provider | submit before | submit after | frame before | frame after | GPU pass before | GPU pass after |
+|---|---|---|---|---|---|---|---|
+| `change`, a group per draw | native | 21.8 | 12.4 | 365 | 365 | 320 | 327 |
+| | wgpu | 8.34 | 8.38 | 355 | 356 | 318 | 319 |
+| `sorted`, shared groups | native | 15.7 | 2.28 | 273 | 230 | 257 | 228 |
+| | wgpu | 1.55 | 1.95 | 246 | 234 | 243 | 230 |
+| `update`, all object data each frame | native | 15.8 | 2.36 | 267 | 230 | 250 | 227 |
+| | wgpu | 2.00 | 2.51 | 246 | 228 | 242 | 223 |
+| `instanced`, one draw | native | 0.085 | 0.087 | 157 | 158 | 157 | 157 |
+| | wgpu | 0.151 | 0.145 | 158 | 152 | 157 | 151 |
+
+- Native over wgpu, host submit: `change` 2.62 to 1.48, `sorted` 10.1 to 1.21, `update` 7.89 to
+  0.94, `instanced` 0.56 to 0.60. The wgpu rows show the noise between the two builds: up to 25%
+  in submit and 7% in frame time.
+- All of the gain comes from the two host fixes. The memory change alone, against `445921d`, 4
+  alternating pairs of processes at 10000 objects: submit ratios 0.93 to 1.02, frame ratios 0.94 to
+  0.98, all with 1 inside the spread. A first run of 2 pairs had `update` at 1.11 in frame time;
+  this one has it at 0.984 [0.911, 1.12]. With staging forced (`--cfg pragma_staging`), submit is 12.1, 2.03 and
+  2.15 ms and `write_buffer` of 10000 objects 0.087 ms: the staged path costs no more host time.
+- Pictures: no unequal pixel between native and wgpu in any run, at 1000 and 10000 objects.
+- `tests/compute_cost.rs` against `445921d`: unchanged within the spread. Two sizes looked slower
+  in a first run (`reduce` 2^18, `scan` 2^16); six more alternating pairs gave GPU medians of 6.35
+  and 6.36 ms, and 3.68 and 3.81 ms with a range of 2.4 to 4.6.
+- Live device memory: wgpu 15.7 MiB in 64 MiB reserved; native reports none.
+
+#### Where host time of a native draw still goes (not started)
+
+- Each `Group` command marks and looks up its resources, and a draw after it checks every binding
+  again; with a group per draw this is most of what is left over wgpu.
+- A dispatch still binds all its sets and has a global barrier of its own, as measured in S2c.
+- The stream is walked four times: validation, sampled views, recording, last uses.
+- Every buffer is its own Vulkan allocation. Blocks shared by buffers would save memory and maps.
+
+#### Checks
+
+In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275.
+
+- fmt with the fuzz workspace; clippy `-D warnings`, workspace, all targets and features; rustdoc
+  `-D warnings`; cargo-deny; audit against the budget of `main`; `package_slang.py`;
+  `rhi_sim --null`: pass.
+- Workspace tests, all features: 399 passed, 114 ignored. Facade with none, native, wgpu and both:
+  132, 157, 134, 160 passed. MSRV 1.88: all targets 210, doctests 189 passed. No failure.
+- Native steps of `ci.yml` under synchronization validation, as they are and with every unmapped
+  buffer staged: every test passes. `check_validation.py` is clean for all logs but `textures`,
+  which has the `SYNC-HAZARD-WRITE-AFTER-WRITE` in `native_compressed` known from `main`, the same
+  four in both forms.
+- Fuzz target `transfers`, now with belt uploads and asynchronous readback: 3 minutes, 529,288
+  runs, no finding. It runs on Null; the same decoder runs 48 fixed inputs on native.
+- Miri: the leaf's `transfer` tests without `the_leaf_takes_every_layout_within_the_limits` pass.
+  The whole library did not finish: that test ran for over 15 minutes and was stopped.
+- `rhi_golden --adapter lavapipe`: `textured` differs, with the same hash before the memory change
+  (Mesa version, #65). `rhi_golden --compare-vulkan`: pass.
+- Null bench gate against `e294d60`: 3 rounds, all nine within the
+  threshold, ratios 0.951 to 1.005.
+
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `448ea05`.
+
+- Both crates, all features, hardware tests included: 520 passed, 0 failed, none ignored; the
+  mutation sample was left out. 18 test binaries under synchronization validation: every test
+  passes and `check_validation.py` is clean.
+- Every kind of buffer the host does not map lands in `Device` memory, mapped ones in `Host`.
+- `tools/object_cost.py`, 3 alternating runs of 3 rounds against each base. No unequal pixel.
+  Medians in ms; first is `9d69ef7`, wgpu is from the same runs as the last column:
+
+| Objects | Variant | frame first | frame now | frame wgpu | submit first | submit now | submit wgpu | GPU first | GPU now | GPU wgpu |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1000 | `change` | 6.27 | 3.47 | 3.54 | 3.16 | 1.86 | 1.88 | 2.88 | 1.19 | 1.16 |
+| 1000 | `sorted` | 3.87 | 1.49 | 1.54 | 1.79 | 0.245 | 0.349 | 1.73 | 0.813 | 0.815 |
+| 1000 | `update` | 3.86 | 1.52 | 1.59 | 1.79 | 0.245 | 0.349 | 1.73 | 0.818 | 0.817 |
+| 1000 | `instanced` | 0.811 | 0.798 | 0.849 | 0.076 | 0.071 | 0.117 | 0.678 | 0.657 | 0.645 |
+| 10000 | `change` | 59.5 | 32.4 | 33.8 | 32.7 | 20.3 | 21.0 | 27.1 | 10.4 | 10.3 |
+| 10000 | `sorted` | 29.3 | 9.57 | 10.7 | 17.4 | 1.80 | 2.95 | 11.3 | 7.11 | 7.37 |
+| 10000 | `update` | 29.5 | 9.86 | 10.9 | 17.4 | 1.79 | 2.83 | 11.3 | 7.12 | 7.37 |
+| 10000 | `instanced` | 6.22 | 5.92 | 5.99 | 0.081 | 0.079 | 0.123 | 6.08 | 5.77 | 5.78 |
+
+- The memory change alone, against `445921d`: GPU pass 0.45 to 0.51 of the old time for `change`
+  and for all of 1000 objects but `instanced`, 0.78 for `sorted` and `update` at 10000, 0.95 to
+  0.97 for `instanced`. Host submit is unchanged within the spread.
+- `tools/compute_cost.py`, 3 runs of each commit one after the other, not alternating, ms:
+
+| Work, words | GPU old | GPU new | readback old | readback new | total old | total new |
+|---|---|---|---|---|---|---|
+| `reduce` 2^8 | 0.018 | 0.017 | 0.001 | 0.076 | 0.099 | 0.181 |
+| `reduce` 2^22 | 3.33 | 2.76 | 0.004 | 0.100 | 8.41 | 9.95 |
+| `scan` 2^22 | 7.28 | 4.44 | 7.91 | 10.6 | 20.5 | 23.0 |
+| `particle1` 2^22 | 3.03 | 0.569 | 7.59 | 9.46 | 15.6 | 18.1 |
+| `particle64` 2^22 | 197 | 35.9 | 7.57 | 10.3 | 210 | 54.3 |
+
+- The price is the blocking `read_buffer`: about 0.08 ms more for a small one, and 25 to 35%
+  more for 16 MiB. Work that reads everything back at once and computes little is slower overall.
+  A frame that keeps its data on the GPU gains: `particle1` 2^22 with a draw 4.16 to 1.25 ms.
+  The compute tables of V5c above describe the old memory path.
+
+#### Gaps
+
+- The fallback on a full card was tested with an injected failure only, and one discrete GPU was
+  tried.
+- Non-coherent staging memory was not exercised; it uses the one mapping function of #36.
+- `spirv-val` was not rebuilt from the pinned commit; the packaged version accepts the new shaders.
+- Hosted CI had not run on this branch when this was written.
+- A failed `write_buffer` longer than 4 MiB may have written a prefix.
+
+#### Open questions
+
+1. The fallback to host memory is silent in the facade. Should `memory_report` cover native, so a
+   program can see it?
+2. Staging blocks stay allocated until the device is dropped, 36 MiB at most. Is trimming wanted?
+3. Do the GTX 650 numbers justify shared blocks or a transfer queue next? Not for speed: with
+   10000 group changes the host spends 20 ms of a 32 ms frame in submit, so the cost per group
+   command comes first.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration

@@ -2,9 +2,9 @@
 //! translator (DECISIONS.md #60). The stream is validated as a whole, pass by pass in
 //! `Device::plan_pass`, before anything is recorded; cached render passes and framebuffers
 //! live until teardown, eviction or the release of a view they use.
-use super::dispatch::{Bound, Command};
+use super::dispatch::{Bound, BoundSets, Command};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
-use super::{Device, Error, NEXT, next_id};
+use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
@@ -570,7 +570,7 @@ pub(super) struct DrawClamp {
 /// The device's render state. Nothing in it exists until the first render pipeline or pass.
 #[derive(Default)]
 pub(super) struct State {
-    pipelines: HashMap<u64, Pipeline>,
+    pipelines: IdMap<Pipeline>,
     passes: HashMap<PassKey, Cached<vk::RenderPass>>,
     frames: HashMap<FrameKey, Cached<vk::Framebuffer>>,
     /// Pass descriptions of the recorded stream.
@@ -647,9 +647,13 @@ struct Draws {
     pipeline: Option<u64>,
     vertex: [Option<u64>; MAX_SLOTS],
     index: Option<(u64, bool)>,
+    /// What the last checked draw and indexed draw may address, until a command binds
+    /// something else: draws that share everything are checked once.
+    checked: [Option<Limits>; 2],
 }
 
 /// Element counts the bound buffers allow.
+#[derive(Clone, Copy)]
 struct Limits {
     vertices: u32,
     indices: u32,
@@ -1263,6 +1267,15 @@ impl Device {
         let mut state = Draws::default();
         let mut bound = Bound::default();
         for (taken, command) in rest.iter().enumerate() {
+            if matches!(
+                command,
+                Command::RenderPipeline(_)
+                    | Command::Group { .. }
+                    | Command::VertexBuffer { .. }
+                    | Command::IndexBuffer { .. }
+            ) {
+                state.checked = [None; 2];
+            }
             match *command {
                 Command::EndPass => {
                     plan.passes.try_reserve(1).map_err(|_| Error::Memory(0))?;
@@ -1340,7 +1353,7 @@ impl Device {
                     first_vertex,
                     first_instance,
                 } => {
-                    let limits = self.check_draw(&state, &bound, &targets.attached, false)?;
+                    let limits = self.checked_draw(&mut state, &bound, &targets.attached, false)?;
                     if past_end(first_vertex, vertices, limits.vertices)
                         || past_end(first_instance, instances, limits.instances)
                     {
@@ -1354,7 +1367,7 @@ impl Device {
                     first_instance,
                     ..
                 } => {
-                    let limits = self.check_draw(&state, &bound, &targets.attached, true)?;
+                    let limits = self.checked_draw(&mut state, &bound, &targets.attached, true)?;
                     if past_end(first_index, indices, limits.indices)
                         || past_end(first_instance, instances, limits.instances)
                     {
@@ -1364,7 +1377,8 @@ impl Device {
                 Command::DrawIndirect(buffer, offset)
                 | Command::DrawIndexedIndirect(buffer, offset) => {
                     let indexed = matches!(command, Command::DrawIndexedIndirect(..));
-                    let limits = self.check_draw(&state, &bound, &targets.attached, indexed)?;
+                    let limits =
+                        self.checked_draw(&mut state, &bound, &targets.attached, indexed)?;
                     let b = self.get(buffer)?;
                     let size = if indexed { 20 } else { 16 };
                     if !b.usage.contains(vk::BufferUsageFlags::INDIRECT_BUFFER)
@@ -1563,6 +1577,25 @@ impl Device {
         } else {
             Err(Error::Interface("a viewport outside the device's bounds"))
         }
+    }
+
+    /// [`Self::check_draw`], or its last answer while nothing it reads was bound anew.
+    fn checked_draw(
+        &self,
+        state: &mut Draws,
+        bound: &Bound<'_>,
+        attached: &Attached,
+        indexed: bool,
+    ) -> Result<Limits, Error> {
+        let at = usize::from(indexed);
+        if let Some(limits) = state.checked.get(at).copied().flatten() {
+            return Ok(limits);
+        }
+        let limits = self.check_draw(state, bound, attached, indexed)?;
+        if let Some(slot) = state.checked.get_mut(at) {
+            *slot = Some(limits);
+        }
+        Ok(limits)
     }
 
     /// The bindings of one draw, and how many elements its vertex and index buffers hold.
@@ -2032,7 +2065,13 @@ impl Device {
     ) -> Result<(), Error> {
         let mut bound = Bound::default();
         let mut pipeline = None;
+        // Nothing in a pass moves a layout back, so a draw with the bindings of the last one
+        // needs nothing.
+        let mut changed = true;
         for command in work.commands {
+            if matches!(command, Command::RenderPipeline(_) | Command::Group { .. }) {
+                changed = true;
+            }
             match *command {
                 Command::EndPass => break,
                 Command::RenderPipeline(id) => pipeline = Some(id),
@@ -2047,7 +2086,9 @@ impl Device {
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
                 | Command::DrawIndirect(..)
-                | Command::DrawIndexedIndirect(..) => {
+                | Command::DrawIndexedIndirect(..)
+                    if std::mem::take(&mut changed) =>
+                {
                     let pipeline = self
                         .dispatch
                         .render
@@ -2219,6 +2260,7 @@ impl Device {
         let raw = &self.raw;
         let cmd = work.cmd;
         let mut bound = Bound::default();
+        let mut sets = BoundSets::default();
         let mut layout = None;
         let mut slot = planned.draws.start as u64;
         // Vulkan wants a positive viewport width: an empty viewport draws nothing.
@@ -2231,15 +2273,12 @@ impl Device {
                     | Command::DrawIndirect(..)
                     | Command::DrawIndexedIndirect(..)
             ) {
-                // SAFETY: the groups match this pipeline's layout, checked for this draw.
+                // SAFETY: the groups match this pipeline's layout, checked for this draw or
+                // for an earlier one with the same bindings. Only this function binds
+                // graphics sets in the pass, all through `sets`.
                 unsafe {
-                    self.dispatch.bind_sets(
-                        raw,
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        layout.ok_or(ABSENT)?,
-                        &bound,
-                    )?;
+                    self.dispatch
+                        .bind_sets(raw, cmd, &mut sets, layout.ok_or(ABSENT)?, &bound)?;
                 }
             }
             // SAFETY: every id, range and count was validated against this device and the

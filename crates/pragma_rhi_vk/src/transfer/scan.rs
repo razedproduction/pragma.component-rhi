@@ -400,6 +400,7 @@ impl Device {
             .len()
             .saturating_add(self.scans.iter().filter(|s| s.buffer.is_some()).count())
             .saturating_add(self.dispatch.textures.images())
+            .saturating_add(self.staging.allocations())
     }
     /// Query this queue's optional operations before choosing a variant.
     pub fn scan_capabilities(&self) -> Capabilities {

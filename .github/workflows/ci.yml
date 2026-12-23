@@ -115,6 +115,7 @@ jobs:
           cargo test -p pragma_rhi_vk --test dispatch -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/dispatch.log
           cargo test -p pragma_rhi --no-default-features --features native --test compute -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/compute.log
           cargo test -p pragma_rhi --no-default-features --features native --test textures -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/textures.log
+          cargo test -p pragma_rhi --no-default-features --features native --test oracle -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/oracle.log
           grep -i llvmpipe target/scan.log
           grep -F 'scan restart: zero compiler starts' target/scan.log
           grep -F 'scan cold=1 warm=0 repaired=1 builds=8 alternating=8' target/scan.log
@@ -130,9 +131,19 @@ jobs:
           cargo test -p pragma_rhi --all-features --test admission -- --include-ignored --nocapture --test-threads=1 --skip wgpu_keeps_what_memory_holds 2>&1 | tee target/admission.log
           grep -F 'native against wgpu' target/admission.log
           cargo test -p pragma_rhi --all-features --test limits -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/limits.log
+          cargo test -p pragma_rhi --all-features --test object_cost -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/object-cost.log
+          grep -F 'picture objects=200 variant=change' target/object-cost.log
+          # Again as on a discrete GPU: every unmapped buffer is staged (DECISIONS #68), which
+          # lavapipe's single memory type would not do by itself.
+          for suite in headless oracle compute textures render limits; do
+            RUSTFLAGS="-D warnings --cfg pragma_staging" CARGO_TARGET_DIR=target/staged cargo test -p pragma_rhi --no-default-features --features native --test "$suite" -- --include-ignored --nocapture --test-threads=1 2>&1 | tee "target/staged-$suite.log"
+          done
+          for suite in dispatch render; do
+            RUSTFLAGS="-D warnings --cfg pragma_staging" CARGO_TARGET_DIR=target/staged cargo test -p pragma_rhi_vk --test "$suite" -- --include-ignored --nocapture --test-threads=1 2>&1 | tee "target/staged-leaf-$suite.log"
+          done
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/parity.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/object-cost.log target/parity.log target/oracle.log target/staged-*.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: |
@@ -152,6 +163,9 @@ jobs:
             target/textures.log
             target/admission.log
             target/limits.log
+            target/object-cost.log
+            target/oracle.log
+            target/staged-*.log
             target/parity.log
           if-no-files-found: warn
       - name: golden images (${{ matrix.adapter }})

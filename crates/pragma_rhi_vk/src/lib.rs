@@ -31,6 +31,7 @@ pub use transfer::render::{
     RenderPipelineSpec, StencilFaceSpec, StencilOp, Topology, VertexAttributeSpec,
     VertexBufferSpec, VertexFormat,
 };
+pub use transfer::staging::BufferMemory;
 pub use transfer::texture::{
     Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
     SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
