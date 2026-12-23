@@ -1761,6 +1761,119 @@ Windows 10, NVIDIA GeForce GTX 650, on `448ea05`.
    10000 group changes the host spends 20 ms of a 32 ms frame in submit, so the cost per group
    command comes first.
 
+### S9 facade surfaces on native review — 2026-12-23
+
+- Range `9b2cf3f..HEAD` on `codex/rhi-s9-surface`, pushed, no PR. The base is
+  `codex/rhi-s2d-device-local`, because `main` did not contain it. No checkbox is ticked here;
+  that is the coordinator's.
+- Scope. The facade's `Surface` presents through native Vulkan with the frame loop of the crate
+  docs (DECISIONS #69, #70; ledger L-33; `docs/architecture.md`, "Surfaces of the native
+  provider"). Window tests for Win32, Xlib, Xcb and Wayland on both GPU providers, and the
+  `rhi_window` example (#71). The closed clear profile of #49 is replaced.
+- API impact. Facade: no signature changes; semver-checks passes against the base.
+  `create_surface` on a native instance succeeds where it was `Unsupported`. Leaf: breaking,
+  semver-checks reports 8 failed lints, all in the presentation profile; L-33 names the
+  replacement of each item. No new dependency, also none for tests.
+- Unsafe: `present.rs` 18 to 22, `transfer.rs` 26 to 28, the test helper `tests/common/window.rs`
+  49, `tests/presentation.rs` (8) is gone. The facade library keeps `forbid(unsafe_code)`.
+
+#### Measurements
+
+lavapipe (Mesa 25.2.8, 4 cores), a 96x64 window, one cleared pass a frame, 4 seconds for each row,
+the first 100 frames left out, release build. Median / 95th percentile in µs of host time.
+`acquire` is `acquire_frame`, with its wait for a free image; `submit` one `Device::submit`;
+`present` is `Device::present`, in which lavapipe also copies the image to the window; `frame` from
+one acquire to the next. No GPU evidence. `tests/window.rs`, `measure_acquire_and_present`.
+
+| Window, mode | Provider | acquire | submit | present | frame |
+|---|---|---|---|---|---|
+| Xlib, `Immediate` | native | 1.0 / 1.9 | 14.9 / 20.1 | 126 / 160 | 178 / 227 |
+| | wgpu | 4.0 / 6.1 | 22.0 / 31.4 | 185 / 220 | 268 / 311 |
+| Xcb, `Immediate` | native | 1.1 / 1.9 | 15.0 / 21.1 | 128 / 162 | 179 / 227 |
+| | wgpu | 3.8 / 6.1 | 20.7 / 30.5 | 178 / 212 | 255 / 297 |
+| Xcb, `Mailbox` | native | 1.1 / 1.8 | 15.4 / 21.0 | 124 / 158 | 167 / 216 |
+| | wgpu | 3.9 / 5.9 | 20.9 / 29.0 | 177 / 211 | 254 / 296 |
+| Wayland, `Mailbox` | native | 1.2 / 2.4 | 14.6 / 19.7 | 130 / 161 | 176 / 211 |
+| | wgpu | 4.2 / 6.8 | 20.6 / 30.5 | 182 / 219 | 239 / 286 |
+
+- `Fifo` on the virtual X server does not wait for a display and equals `Mailbox`. Under Weston
+  both providers present 40 frames a second.
+- A counting allocator saw no allocation in `acquire_frame`, `submit_ref` and `present` after 297
+  frames, with and without a submission in the frame. That was a temporary test, not committed.
+- Ordinary frames: `tools/object_cost.py --base`, 2 alternating runs of 2 rounds. Native submit
+  against the base is 0.99 to 1.11 by variant, 1.03 in the middle, native frame time 0.91 to 1.06.
+  The wgpu rows, whose code did not change, have 0.95 to 1.08 and 0.96 to 1.02.
+
+#### Checks
+
+In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275, Xvfb, Weston 13
+headless.
+
+- fmt with the fuzz workspace; clippy `-D warnings`, workspace, all targets and features; rustdoc
+  `-D warnings`; cargo-deny; audit against the budget of the base; `rhi_sim --null`: pass.
+- Workspace tests, all features: 400 passed, 132 ignored. Facade with none, native, wgpu and both,
+  doctests included: 297, 324, 299, 327 passed. MSRV 1.88, workspace, all features: pass.
+- `tests/window.rs`, 15 programs: pass on Xlib, Xcb and Wayland, on native and on wgpu where the
+  program applies to it. Native is clean under synchronization validation, shutdown included, also
+  with every unmapped buffer staged. Pixels of acquired images equal those of an offscreen target
+  and of wgpu, byte for byte.
+- Leaf library tests with an instance without surface extensions and with an injected
+  inconclusive drain: 72 passed. The tracker's host tests pass under Miri.
+- Native steps of `ci.yml`, as they are and staged: every test passes, and `check_validation.py`
+  is clean for all logs but `textures`, with the four reports in `native_compressed` known from
+  `main`.
+- Windows: libraries, tests and examples of both crates pass `cargo check` for
+  `x86_64-pc-windows-gnu`. For the msvc target a C build script of a dev-dependency needs
+  `lib.exe`.
+- `rhi_golden --adapter lavapipe`: `textured` differs as before (Mesa version, #65).
+  `--compare-vulkan`: pass.
+- Null bench gate against `9b2cf3f`: 3 rounds, all 9 within the threshold, ratios
+  0.955 to 0.994.
+
+#### Found on the way
+
+- A surface can end on another thread while its device draws into the frame. The first version
+  recorded a destroyed image then. Two programs cover it now.
+- wgpu 30 panics when a surface is dropped with a frame acquired: `Surface` drops the wgpu surface
+  before the frame. Swapping two fields of the facade would probably avoid it (not tried). wgpu also breaks valid usage
+  when a surface moves to another device (`VUID-vkDestroySemaphore-semaphore-parent`,
+  `VUID-VkSwapchainCreateInfoKHR-commonparent`). Neither is touched: native does not need it. CI
+  therefore validates the window tests on native alone.
+
+#### Gaps
+
+- Nothing ran on Windows or on a GPU: Win32 windows, minimizing, the driver's present and the
+  measurement wait for the GTX 650.
+- Wayland is not in CI. A resize on Wayland only changes the swapchain.
+- `Timeout`, a full card at swapchain creation and a lost device in acquire or present were not
+  provoked; their mapping has a host test. Device loss is the simulated one.
+- A device without `VK_KHR_swapchain` and a family that cannot present were not at hand.
+- Vulkan 1.2 has no signal for the end of a present; an idle queue stands for it, as in #49.
+- Hosted CI had not run on this branch when this was written. The fuzz targets were not run: they
+  drive Null, whose code did not change.
+
+#### What loading progress and cancellation would need from the RHI
+
+Nothing was built for it. Progress: most of it is there. `upload_buffer`, `upload_texture` and
+`upload_async` are asynchronous, a `SubmissionIndex` tells when their copies are done, and
+`compile_render_pipeline` and `compile_compute_pipeline` can be polled and counted. A loader would want one number: bytes accepted by
+the staging belt and bytes whose submission retired, readable without a wait, and on native the
+same for the staging of #68, which today has no counters. Pipelines have no progress inside one
+compilation. Cancellation: giving up an upload or a pipeline that has not started would have to take it
+out of the queue, and tell that apart from work the driver already has,
+which cannot be stopped, only ignored and freed when it retires. A loading screen that keeps
+presenting needs no more than this review's surface, as long as uploads are spread over frames; a
+budget of upload bytes for each frame would be the one new control.
+
+#### Open questions
+
+1. A configured size that is not the window's gives `Outdated` for ever, where wgpu scales. Should
+   `SurfaceCapabilities` report the window's size, so an engine can follow it? That would be an
+   added field.
+2. After its window is destroyed, a surface has no capabilities, and configuring it is
+   `Unsupported`, on native as on wgpu. Would `Lost` serve engines better on both?
+3. Should the two wgpu findings above be fixed before V6, or are they left to the end of wgpu?
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
