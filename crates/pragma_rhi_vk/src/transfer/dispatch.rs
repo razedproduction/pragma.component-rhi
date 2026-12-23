@@ -1209,6 +1209,9 @@ impl Device {
     #[allow(unsafe_code)]
     pub fn create_bind_group(&mut self, layout: u64, entries: &[GroupEntry]) -> Result<u64, Error> {
         self.run(|d| {
+            // Held until the set is written: a surface may be ending a frame it names.
+            let queue = d.raw.queue();
+            d.dispatch.textures.purge(&d.raw, &queue);
             let set_layout = d
                 .dispatch
                 .set_layouts
@@ -1880,6 +1883,7 @@ impl Device {
         index: u64,
         plan: &mut render::Plan,
     ) -> Result<(), Error> {
+        self.dispatch.textures.purge(&self.raw, &self.raw.queue());
         let mut written = timestamps::Written::default();
         let indirect = self.validate_commands(commands, offsets, plan, &mut written)?;
         let draw_clamp = if plan.draws() > 0 {
@@ -1935,6 +1939,10 @@ impl Device {
         let mut textures = std::mem::take(&mut self.dispatch.textures);
         textures.begin();
         let record = |textures: &mut texture::State| -> Result<(), Error> {
+            // Held until the swapchains know of the submission: a surface on another thread
+            // may be retiring one of them.
+            let mut queue = self.raw.queue();
+            textures.purge(&self.raw, &queue);
             let zero = match textures.zero {
                 Some(id) => Some(self.get(id)?.raw),
                 None => None,
@@ -1966,7 +1974,8 @@ impl Device {
             // pools the stream writes are idle (waited above) and each written slot is reset
             // here, ahead of the first pass, before its queries are written outside a pass.
             //
-            // Swapchain images: `gate` refuses one that is not acquired now, and otherwise adds
+            // Swapchain images: the locked queue keeps those that `purge` found, and `touch`
+            // refuses the others before they are recorded. `gate` refuses one that is not acquired now, and otherwise adds
             // its pending semaphore, waited for at a stage every barrier starts from, and a
             // semaphore of the image that is free to be signaled.
             //
@@ -2190,9 +2199,6 @@ impl Device {
                 #[cfg(test)]
                 super::fault(super::Fault::Submit)?;
                 let buffers = [cmd];
-                // Held until the swapchains know of the submission: a surface on another
-                // thread may be retiring one of them.
-                let mut queue = self.raw.queue();
                 textures.gate(&mut queue, self.semaphore, index)?;
                 let gates = &textures.gates;
                 let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()

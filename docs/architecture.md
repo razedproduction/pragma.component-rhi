@@ -750,7 +750,7 @@ What a program can see that differs from wgpu:
 | Content of an acquired image | zero | zero the first time, then what the image last held |
 | Discarded frame | the next acquire returns its image | the image is lost to the swapchain until the next configuration |
 | `Lost` | ends the configuration, as on Null: configure again, or replace the surface | the configuration stays |
-| Dropping a surface, or configuring it on another device, with a frame acquired | allowed | wgpu 30 panics on the drop |
+| Dropping a surface, or configuring it on another device, with a frame acquired | allowed; using the frame afterwards is an error | wgpu 30 panics on the drop |
 | Reconfiguring | waits for the queue | waits for the device |
 | Formats | those of `TextureFormat` in the sRGB colour space, sRGB ones first | the same set and more |
 

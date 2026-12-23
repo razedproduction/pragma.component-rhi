@@ -706,6 +706,10 @@ impl State {
     fn touch(&mut self, id: u64) -> Result<&mut Image, Error> {
         let stream = self.stream;
         let image = self.images.get_mut(&id).ok_or(Error::ForeignOwner)?;
+        if image.dead {
+            // Live when the stream was validated: only a surface can end one meanwhile.
+            return Err(super::present::SurfaceFault::StaleFrame.into());
+        }
         if image.stamp != stream {
             image.pending.copy_from_slice(&image.layouts);
             image.stamp = stream;
@@ -748,8 +752,10 @@ impl State {
         }
     }
 
-    /// Release the entries of swapchains that surfaces retired since the last call.
-    fn purge(&mut self, core: &Core) {
+    /// Release the entries of swapchains that surfaces retired since the last call. A surface
+    /// can do that at any time and on any thread, but not while `queue` is locked: until then
+    /// every image that is not dead after this call exists.
+    pub(super) fn purge(&mut self, core: &Core, queue: &Queue) {
         if self.swapped.is_empty() {
             return;
         }
@@ -759,7 +765,7 @@ impl State {
         }
         let mut list = std::mem::take(&mut self.swapped);
         list.retain(|(id, at)| {
-            let there = core.has_chain(*at);
+            let there = queue.has(*at);
             if !there {
                 self.kill(*id);
             }
@@ -1739,6 +1745,8 @@ impl Device {
         let spec = *spec;
         self.run(|d| {
             let state = &mut d.dispatch.textures;
+            let queue = d.raw.queue();
+            state.purge(&d.raw, &queue);
             let image = state
                 .images
                 .get(&texture)
@@ -1803,8 +1811,9 @@ impl Device {
                 });
             state.views.try_reserve(1).map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
-            // SAFETY: a live image of this device; the view type, format, aspect and ranges
-            // were checked against it above.
+            // SAFETY: a live image of this device, which the locked queue keeps if it is a
+            // swapchain's; the view type, format, aspect and ranges were checked against it
+            // above.
             let raw = unsafe { d.raw.create_image_view(&info, None) }?;
             state.views.insert(
                 id,
@@ -1929,7 +1938,7 @@ impl Device {
         if self.lost {
             return;
         }
-        self.dispatch.textures.purge(&self.raw);
+        self.dispatch.textures.purge(&self.raw, &self.raw.queue());
         // Framebuffers go before the views they hold.
         self.dispatch
             .render

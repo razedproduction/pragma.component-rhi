@@ -427,6 +427,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   | `Device::frame_probe` | copy `frame.texture` to a buffer |
   | `Device::release_surface`, `Surface::in_use` | `Surface::unconfigure`, or configure it on the new device; `Surface::has_swapchain` |
   | `Device::surface_extent` | `SurfaceSupport::extent` |
+  | `SurfaceFault::{ZeroExtent, Format, ImageCount}` | `Occluded`; `Configuration`; none, the image count is chosen within the surface's bounds |
 - **Verify.** `cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture
   --test-threads=1` in a desktop session.
 - **Status.** open.

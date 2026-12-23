@@ -695,6 +695,11 @@ impl Queue {
             .ok_or(SurfaceFault::StaleFrame)
     }
 
+    /// Whether the swapchain still exists.
+    pub(super) fn has(&self, at: Swapped) -> bool {
+        self.chains.iter().any(|c| c.id == at.chain)
+    }
+
     pub(super) fn new(raw: vk::Queue) -> Self {
         Self {
             raw,
@@ -847,11 +852,6 @@ impl Core {
         for id in ids {
             self.retire_chain(id);
         }
-    }
-
-    /// Whether the swapchain still exists.
-    pub(super) fn has_chain(&self, at: Swapped) -> bool {
-        self.queue().chain(at.chain).is_ok()
     }
 
     /// Submit the prerecorded fill of the acquired image, which no submission used.

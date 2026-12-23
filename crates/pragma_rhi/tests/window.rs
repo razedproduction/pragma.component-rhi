@@ -727,6 +727,71 @@ fn everything_can_be_dropped_in_any_order() -> Result {
     })
 }
 
+/// The frame's handles outlive its surface, but nothing can be done with them.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_frame_is_dead_without_its_surface() -> Result {
+    for kind in kinds() {
+        let mut r = rig(Provider::Native, kind)?;
+        r.configure(SIZE)?;
+        let frame = acquire(&mut r.device, &mut r.surface)?;
+        let drawn = [clear(frame.view, BACK)];
+        r.device.submit_ref(&drawn)?;
+        drop(r.surface);
+        let refused = r.device.submit_ref(&drawn);
+        eprintln!("after the surface: {refused:?}");
+        assert!(refused.is_err());
+        // The device goes on, also with a new surface of the same window.
+        r.device.wait_idle()?;
+        r.surface = r.instance.create_surface(r.window.clone())?;
+        r.configure(SIZE)?;
+        let frame = acquire(&mut r.device, &mut r.surface)?;
+        r.device.submit([clear(frame.view, BACK)])?;
+        r.device.present(&mut r.surface)?;
+    }
+    Ok(())
+}
+
+/// A surface ends on another thread while its device draws into the frame.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_surface_ends_while_its_frame_is_drawn_to() -> Result {
+    for kind in kinds() {
+        let mut r = rig(Provider::Native, kind)?;
+        r.configure(SIZE)?;
+        let (mut drawn, mut refused) = (0, 0);
+        for round in 0..60 {
+            let frame = acquire(&mut r.device, &mut r.surface)?;
+            let config = *r.surface.configuration().as_ref().ok_or("configured")?;
+            let next = r.instance.create_surface(r.window.clone());
+            let old = std::mem::replace(&mut r.surface, next?);
+            let end = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_micros(round * 20));
+                drop(old);
+            });
+            for _ in 0..20 {
+                match r.device.submit([clear(frame.view, BACK)]) {
+                    Ok(_) => drawn += 1,
+                    Err(RhiError::DeviceLost) => return Err("the device was lost".into()),
+                    Err(_) => {
+                        refused += 1;
+                        break;
+                    }
+                }
+                let view = TextureViewDescriptor::default();
+                if let Ok(view) = r.device.create_texture_view(frame.texture, &view) {
+                    r.device.destroy_texture_view(view)?;
+                }
+            }
+            end.join().map_err(|_| "the other thread panicked")?;
+            r.device.configure_surface(&mut r.surface, &config)?;
+        }
+        eprintln!("{kind:?}: drawn {drawn}, refused {refused}");
+        assert!(drawn > 0 && refused > 0);
+    }
+    Ok(())
+}
+
 /// A lost device's surface goes on with a new device.
 #[test]
 #[ignore = "a display and a Vulkan driver"]
