@@ -1203,8 +1203,8 @@ Use a standalone consumer before integrating any solver.
   tests passed through); `Device::release` could release the draw clamp's argument buffer;
   the leaf accepted states and attachment counts and sizes the device refuses; the null
   provider accepted an indexed strip draw without `strip_index_format` (ledger L-28). The
-  native adapter still reports `Limits::default()`, so on a device with fewer than eight
-  colour attachments the facade accepts what the leaf then refuses.
+  native adapter still reported `Limits::default()` then, so on a device with fewer than eight
+  colour attachments the facade accepted what the leaf refused. Closed by #66 (S2c review).
 
 ### V5c local review: compute cost study and tick coupling harness — 2026-12-22
 
@@ -1518,6 +1518,90 @@ Windows 10, NVIDIA GeForce GTX 650, on `658f68c`; the measurements add `tests/ad
 2. Should wgpu and null refuse `loop-exit` too? A shader that hangs is accepted there today.
 3. Should arrays of cubes be added to the capability list? The renderer may want them for point
    light shadows.
+
+### S2c native limits review — 2026-12-23
+
+- Range `f23a195..HEAD` on `codex/rhi-s2c-limits`, pushed, no PR. No checkbox is ticked here; that
+  is the coordinator's.
+- Scope. A native adapter reports what the device and the leaf accept instead of
+  `Limits::default()` (DECISIONS #66). Mapping and differences to wgpu: `docs/architecture.md`,
+  "Limits of a native adapter". Ledger: L-31 new, L-15 updated. This closes the gap recorded in
+  the V5b part B review.
+- API impact. Facade: no signature changes; the values of `Adapter::limits` on native change, and
+  three errors are now `LimitExceeded` (L-31). Leaf, additive: `Adapter::limits`, `DeviceLimits`,
+  `Error::Limit`. semver-checks passes for both crates against `f23a195`; it does not see the
+  change of behaviour, which is breaking on devices below the defaults. Unsafe sites, unsafe
+  budget and dependencies unchanged. `1b13598` changed behaviour without its ledger entry; the
+  commit after it adds the entry.
+
+#### Values and tests
+
+lavapipe (Mesa 25.2.8). "Both sides" means the exact value works down to the driver and one more is
+the facade's typed error.
+
+| Limit | lavapipe | Tested |
+|---|---|---|
+| 1D, 2D, 3D size, array layers | 16384, 16384, 4096, 2048 | both sides, as thin textures |
+| buffer size | 268435456 | both sides |
+| uniform, storage binding size | 65536, 134217728 | both sides |
+| uniform, storage offset alignment | 16, 16 | the value works, smaller is refused |
+| bind groups, bindings per group | 8, 1000 | both sides |
+| groups plus vertex buffers | 24 | the value; one more on a device created with one less |
+| dynamic uniform, storage buffers | 8000, 8000 | the value; on a device created with one less it is refused |
+| resources per stage (five limits) | 8000 each | as the dynamic buffers: no layout holds 8001 |
+| vertex buffers, attributes, stride | 16, 32, 2048 | both sides, the stride by a word |
+| color attachments | 8 | both sides |
+| invocations; sides x, y, z | 1024; 1024 each | both sides |
+| workgroups per dimension | 65535 | both sides |
+
+The conversion is a pure function, tested with invented devices: the Vulkan 1.2 minimums, a
+desktop GPU, and `u32::MAX` everywhere. For each of them the fullest layout the facade accepts
+passes the leaf's layout check. A request above the adapter is tested for every limit by name.
+
+#### Checks
+
+In a container: Ubuntu 24.04, Rust 1.99.0, lavapipe, validation layer 1.3.275, `spirv-val` built
+from the commit CI pins. lavapipe is a software driver, not GPU evidence.
+
+- fmt; clippy `-D warnings`, workspace, all targets and features; rustdoc `-D warnings`;
+  cargo-deny; audit with the unchanged `layers.toml` of `main`; `rhi_sim --null`: pass.
+- Workspace tests, all features: 396 passed, 104 ignored. Facade with none, native, wgpu and both:
+  131, 156, 133, 159 passed. MSRV 1.88: all targets 207, doctests 189 passed. No failure.
+- Native steps of `ci.yml` under synchronization validation, with the new `limits` step: every
+  test passes. `check_validation.py` is clean for 13 of 14 logs. `textures` has the
+  `SYNC-HAZARD-WRITE-AFTER-WRITE` reports the shader admission review describes; `f23a195` gives
+  the same number here.
+- `spirv-val` on the registry modules, the admission tests and the mutation sample with seed 1:
+  pass. `rhi_golden --compare-vulkan`: pass. `rhi_golden --adapter lavapipe`: `textured` differs
+  from its golden, with the same hash at `f23a195` (Mesa version, #65).
+
+#### Gaps
+
+- No hardware run. On lavapipe almost every limit is the leaf's bound or far above the defaults,
+  so the device's own smaller values are covered by the invented devices only.
+- Not tried at full size: square and cube textures of the largest side, which do not fit the
+  leaf's memory budget; workgroup sides at naga's 16384.
+- Memory budget and object counts have no field in `Limits` and stay `OutOfMemory`. The facade
+  itself does not count objects.
+- Workgroup size and count errors stay `ShaderInterface` and `InvalidCommand`, as on every
+  provider; the text names the limit.
+- The indirect dispatch clamp is fixed at 65535, not at a lower limit the device was created with.
+- Older differences left alone: the leaf refuses a uniform range that is not a multiple of 4, and
+  an empty bind group layout is `NativeUnsupported`.
+- The checks of a set's bindings at a draw or dispatch are quadratic in its bindings. That was
+  bounded by 32 and is now bounded by 1000; its cost was not measured.
+- Hosted CI and the Null bench gate have not run on this branch.
+
+#### Open questions
+
+1. `DeviceDescriptor::default()` fails on a device at the Vulkan 1.2 minimums, by 1D, 2D and 3D
+   texture size, storage buffers per stage, uniform binding size, color attachments, invocations
+   and workgroup sizes x and y. Desktop GPUs are expected to have the defaults; that is not
+   verified on hardware. Should 2.0 offer a lower set of defaults for weak devices?
+2. Should `Limits` gain workgroup memory and combined fragment outputs, so that a program can read
+   them before it creates a pipeline?
+3. Drivers are known to misreport `maxFragmentCombinedOutputResources`, and wgpu ignores it for
+   some vendors. Native trusts it. If a real device reports a small value, is an exception wanted?
 
 ## V6 — Vulkan-only release
 

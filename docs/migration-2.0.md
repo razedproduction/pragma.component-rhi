@@ -132,7 +132,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   limit is an error (`Memory`), not a fallback. Layouts are checked against the device's
   descriptor limits before Vulkan sees them (`Error::Layout`: sets, per-stage and per-layout
   uniform and storage buffers, dynamic counts), so a layout valid on wgpu can be refused on a
-  device with smaller limits. A global memory barrier precedes every data-moving command (no
+  device with smaller limits. Since L-31 the facade refuses it first, with the limit's name. A
+  global memory barrier precedes every data-moving command (no
   per-range tracking). The stream is bounded (262144 commands, 262144 dynamic offsets per
   submission).
 - **Affects.** Consumers that create many distinct pipelines or groups per frame, or layouts
@@ -361,4 +362,25 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Write `module.into()` where a field is set directly; clone the spec where it was
   copied.
 - **Verify.** Workspace build of the user against 2.0.
+- **Status.** open.
+
+### L-31 Native adapters report the device's limits
+
+- **Change.** `Adapter::limits` on native is what the device and the leaf accept, no longer
+  `Limits::default()` (DECISIONS #66). `DeviceDescriptor::default()` asks for the defaults, so a
+  native device below them refuses it with `RhiError::LimitExceeded`. The Vulkan 1.2 minimums are
+  below them in: 1D and 2D textures (4096 against 8192), 3D textures (256 against 2048), storage
+  buffers per stage (4 against 8), uniform binding size (16 KiB against 64 KiB), color attachments
+  (4 against 8), invocations (128 against 256) and workgroup sizes x and y (128 against 256).
+  Native limits can also be below those of wgpu on the same device: buffers of 256 MiB, 2048 bytes
+  of vertex stride. On native, a fragment output at a location at or above `max_color_attachments`
+  is `LimitExceeded`, also without a color target; workgroup memory over the device, and fragment
+  outputs with storage buffers over the device, are `LimitExceeded` instead of `Backend`. In the
+  leaf: `Adapter::limits`, `DeviceLimits`, `Error::Limit`; a set takes 1000 bindings, was 32.
+- **Affects.** Every consumer that requests `Provider::Native`. One that passes
+  `Limits::default()` and must run on small devices; one that assumes the default limits after
+  asking for `adapter.limits()`, above all alignments, which are now the device's.
+- **Rework.** Ask for what the program needs, at most `*adapter.limits()`, and read
+  `Device::limits` instead of constants. Handle `LimitExceeded` from `request_device`.
+- **Verify.** `tests/limits.rs` on the target device (`--features native -- --ignored`).
 - **Status.** open.
