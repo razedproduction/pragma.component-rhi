@@ -1320,7 +1320,9 @@ impl Device {
         if interface.admitted && !self.adapter.robust {
             return Err(Error::Unavailable);
         }
-        if interface.draw_parameters && !self.adapter.draw_parameters {
+        if (interface.draw_parameters && !self.adapter.draw_parameters)
+            || (interface.robust_images && !self.adapter.robust_images)
+        {
             return Err(Error::Unavailable);
         }
         let pipeline_layout = self

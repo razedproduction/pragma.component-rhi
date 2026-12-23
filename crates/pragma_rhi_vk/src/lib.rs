@@ -11,7 +11,7 @@ mod transfer;
 #[cfg(test)]
 #[path = "../../pragma_rhi/tests/common/window.rs"]
 mod window;
-pub use admit::{AdmittedModule, Rejection, StageModule};
+pub use admit::{AdmittedModule, ImageLoadGuard, Rejection, StageModule};
 pub use registry::{Access, Interface, ModuleStage, Sampling, Scalar, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};

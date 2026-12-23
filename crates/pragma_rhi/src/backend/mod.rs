@@ -13,6 +13,14 @@ mod convert;
 mod gpu;
 #[cfg(all(test, feature = "native"))]
 #[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::print_stdout,
+    reason = "a test"
+)]
+mod guards;
+#[cfg(all(test, feature = "native"))]
+#[allow(
     clippy::unwrap_used,
     clippy::panic,
     clippy::indexing_slicing,
@@ -163,6 +171,7 @@ pub(crate) enum NativeShader {
 fn native_shader(
     source: ShaderSource<'_>,
     module: Option<&naga::Module>,
+    guard: pragma_rhi_vk::ImageLoadGuard,
 ) -> Result<NativeShader, RhiError> {
     let ShaderSource::SpirV(words) = source else {
         return Err(RhiError::UntrustedShader);
@@ -172,7 +181,7 @@ fn native_shader(
     }
     // Only a registry binary has no naga module.
     let module = module.ok_or(RhiError::UntrustedShader)?;
-    pragma_rhi_vk::AdmittedModule::new(module)
+    pragma_rhi_vk::AdmittedModule::with_guard(module, guard)
         .map(NativeShader::Admitted)
         .map_err(|refused| crate::screen::rejected(refused.rule, refused.message))
 }
@@ -706,8 +715,9 @@ impl DeviceBackend {
                     .map(ShaderModuleObj::Wgpu)
             }
             #[cfg(feature = "native")]
-            Self::Native(_) => {
-                native_shader(source, parsed.module.as_deref().ok()).map(ShaderModuleObj::Native)
+            Self::Native(d) => {
+                native_shader(source, parsed.module.as_deref().ok(), d.image_load_guard())
+                    .map(ShaderModuleObj::Native)
             }
             Self::Null(_) => Ok(ShaderModuleObj::Null),
         }

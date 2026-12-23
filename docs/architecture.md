@@ -520,9 +520,28 @@ textures in `rgba8unorm`, `rgba16float`, `r32float`, `rgba32float` or `r32uint`;
 Matrix, Shader, ImageQuery, DerivativeControl and DrawParameters.
 
 **What becomes defined.** An index out of range is clamped to the last element; a texel outside
-an image reads zero and is not written; a shift count is taken modulo 32; `x / 0` is `x` and
+an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
 `x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
 or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
+
+**Texel loads outside an image** (#79). The admission writes one of three guards;
+`Adapter::image_load_guard` of the leaf tells which one fits the adapter.
+
+| | `Device` | `Clamp` | `Zero` |
+|---|---|---|---|
+| used | where the adapter has `robustImageAccess` | everywhere else | only to compare |
+| x, y, z outside | zero | clamped to the last one; a negative one counts as large | zero |
+| array layer outside | zero | the last layer | zero |
+| mip level the view lacks | zero | the last level | zero |
+| alpha the format lacks | 0 or 1 | 1 | 0 |
+| sample | multisampled textures are refused | the same | the same |
+| storage write outside | discarded by Vulkan | the same | the same |
+| in the shader | nothing; for a level that is not constant zero one query, a comparison and two selects | two queries and three clamps | the same queries, comparisons and branches |
+
+wgpu chooses between the first two in the same way, so on one device both providers read the same.
+A program must not rely on more than "zero or a texel of this image".
+`cargo test --release -p pragma_rhi --all-features --lib guards::cost -- --ignored --nocapture`
+prints what each costs, next to wgpu.
 
 **Limits on every provider.**
 

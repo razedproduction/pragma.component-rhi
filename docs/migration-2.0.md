@@ -462,3 +462,18 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Verify.** `cargo test -p pragma_rhi --no-default-features --features native --lib background --
   --ignored`; `late_pipelines_are_not_cached` in `tests/lifetimes.rs`.
 - **Status.** open.
+
+### L-35 Texel loads outside an image
+
+- **Change.** On native, a texel load outside its image read zero in every component on every
+  device. Now it is what the device's own check returns, zero with an alpha of 0 or 1 where the
+  format has none; without that check it is a texel of the image (DECISIONS #79). wgpu always did
+  the same. Pass times start when the work before the pass has ended (#80). Leaf:
+  `ImageLoadGuard`, `AdmittedModule::with_guard`, `Adapter::image_load_guard` and
+  `Device::image_load_guard` are new; `AdmittedModule::new` writes `Clamp`, was zero.
+- **Affects.** Shaders on `Provider::Native` that load outside an image and count on zero. Those
+  who compare native pass times with older ones.
+- **Rework.** Compare coordinates with the image's size in the shader where the value outside
+  matters. A constant mip level of zero costs nothing; prefer it to one from a buffer.
+- **Verify.** `cargo test -p pragma_rhi --all-features --lib guards -- --ignored --nocapture`.
+- **Status.** open.

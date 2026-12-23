@@ -2607,7 +2607,10 @@ mod tests {
     #[test]
     #[ignore = "Vulkan hardware"]
     fn admitted_modules_need_robust_access_and_one_element() -> Result<(), Error> {
-        use crate::{AdmittedModule, BufferKind, BufferUse, GroupEntry, LayoutBinding, Stages};
+        use crate::{
+            AdmittedModule, BufferKind, BufferUse, GroupEntry, ImageLoadGuard, LayoutBinding,
+            Stages,
+        };
         let source = "struct P { head: vec4u, tail: array<vec4u> }
              @group(0) @binding(0) var<storage, read_write> p: P;
              var<workgroup> w: array<u32, 64>;
@@ -2615,8 +2618,8 @@ mod tests {
                  p.head = vec4u(arrayLength(&p.tail), w[p.head.x], 7u, 8u);
                  p.tail[p.head.x + 100u] = vec4u(9u);
              }";
-        let module = naga::front::wgsl::parse_str(source).map_err(|_| Error::Invalid)?;
-        let module = AdmittedModule::new(&module).map_err(|_| Error::Invalid)?;
+        let source = naga::front::wgsl::parse_str(source).map_err(|_| Error::Invalid)?;
+        let module = AdmittedModule::new(&source).map_err(|_| Error::Invalid)?;
         let stage = module
             .entry(ModuleStage::Compute, "main")
             .ok_or(Error::Invalid)?;
@@ -2633,6 +2636,18 @@ mod tests {
         let refused = d.create_compute_pipeline(layout, stage.clone());
         assert!(matches!(refused, Err(Error::Unavailable)));
         d.adapter.robust = true;
+        // Nor is code that leaves texel loads to a device which does not check them.
+        let bare = AdmittedModule::with_guard(&source, ImageLoadGuard::Device);
+        let bare = bare.map_err(|_| Error::Invalid)?;
+        let bare = bare.entry(ModuleStage::Compute, "main");
+        let bare = bare.ok_or(Error::Invalid)?;
+        let checks = std::mem::replace(&mut d.adapter.robust_images, false);
+        assert_eq!(d.image_load_guard(), ImageLoadGuard::Clamp);
+        let refused = d.create_compute_pipeline(layout, bare.clone());
+        assert!(matches!(refused, Err(Error::Unavailable)));
+        d.adapter.robust_images = checks;
+        let made = d.create_compute_pipeline(layout, bare);
+        assert_eq!(made.is_ok(), d.image_load_guard() == ImageLoadGuard::Device);
         let kernel = d.create_compute_pipeline(layout, stage)?;
         // Only the fixed part, four bytes short of an element, one element, and one and a
         // half: the array's length is what fits, and never zero.

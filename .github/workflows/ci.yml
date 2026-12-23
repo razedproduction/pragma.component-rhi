@@ -141,6 +141,9 @@ jobs:
           grep -F 'picture objects=200 variant=change' target/object-cost.log
           # Compilation away from the calling thread (DECISIONS.md #77).
           cargo test -p pragma_rhi --no-default-features --features native --lib background -- --ignored --nocapture --test-threads=1 2>&1 | tee target/background.log
+          # Loads outside an image with every guard, and what each costs (DECISIONS.md #79).
+          cargo test --release -p pragma_rhi --all-features --lib guards -- --ignored --nocapture --test-threads=1 2>&1 | tee target/guards.log
+          grep -F 'load-cost scene=loads variant=Device' target/guards.log
           # Surfaces, Xlib and Xcb, native alone: wgpu breaks rules of the layer when a surface
           # changes its device (DECISIONS #69). The next step compares the two.
           PRAGMA_PROVIDER=native window cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1 --skip measure 2>&1 | tee target/window.log
@@ -155,7 +158,7 @@ jobs:
           done
           cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
           grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/lifetimes.log target/empty-groups.log target/object-cost.log target/background.log target/window.log target/parity.log target/oracle.log target/staged-*.log
+          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/lifetimes.log target/empty-groups.log target/object-cost.log target/background.log target/guards.log target/window.log target/parity.log target/oracle.log target/staged-*.log
       - name: Reference headless transfers
         if: runner.os == 'Linux'
         run: |

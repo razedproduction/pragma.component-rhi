@@ -432,3 +432,34 @@ fn timestamps_are_bounded_and_read_after_completion() -> T {
     assert_eq!(d.read_timestamps(0, &mut ticks)?, Some(0));
     Ok(())
 }
+
+/// The first query of a pair waits for the work before it, which would otherwise count as part
+/// of what the pair measures (DECISIONS.md #80).
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_pair_does_not_measure_the_work_before_it() -> T {
+    let mut d = adapter()?.open()?;
+    if d.timestamp_period_ns().is_none() {
+        return Ok(());
+    }
+    const SIZE: u64 = 64 << 20;
+    let buffer = d.allocate_buffer(SIZE, storage())?;
+    d.enable_timestamps(1, 4)?;
+    let stamp = |query| Command::Timestamp { slot: 0, query };
+    d.record(stamp(2))?;
+    for _ in 0..8 {
+        d.record(Command::Clear(buffer, 0, SIZE))?;
+    }
+    // A pair around nothing.
+    d.record(stamp(0))?;
+    d.record(stamp(1))?;
+    d.submit_recorded(1)?;
+    d.poll(Some(1))?;
+    let mut ticks = [0u64; 3];
+    assert_eq!(d.read_timestamps(0, &mut ticks)?, Some(3));
+    let [begin, end, before] = ticks;
+    let (nothing, clears) = (end - begin, begin - before);
+    println!("ticks of nothing {nothing}, of the work before it {clears}");
+    assert!(nothing < clears, "the pair holds the work before it");
+    Ok(())
+}

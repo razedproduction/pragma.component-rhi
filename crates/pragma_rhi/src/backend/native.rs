@@ -18,13 +18,27 @@ use crate::{
 pub(crate) struct NativeDevice {
     device: Box<vk::Device>,
     unreferenced: Arc<Mutex<Vec<u64>>>,
+    /// Another guard than the device's own, to compare them.
+    #[cfg(test)]
+    pub(super) guard: Option<vk::ImageLoadGuard>,
 }
 
 impl NativeDevice {
+    /// What admission writes for texel loads (DECISIONS.md #79).
+    pub(super) fn image_load_guard(&self) -> vk::ImageLoadGuard {
+        #[cfg(test)]
+        if let Some(guard) = self.guard {
+            return guard;
+        }
+        self.device.image_load_guard()
+    }
+
     pub(crate) fn new(device: vk::Device) -> Self {
         Self {
             device: Box::new(device),
             unreferenced: Arc::default(),
+            #[cfg(test)]
+            guard: None,
         }
     }
 

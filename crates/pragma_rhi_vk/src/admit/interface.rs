@@ -110,6 +110,7 @@ pub(super) fn reflect(
             // Filled when the entry point is written.
             words: Vec::new(),
             draw_parameters: false,
+            robust_images: false,
             name,
             stage,
             workgroup: if stage == ModuleStage::Compute {

@@ -11,9 +11,17 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use pragma_rhi_vk::ImageLoadGuard;
+
 use super::{NativeShader, native_shader};
 use crate::RhiError;
 use crate::shader::{ShaderSource, parse};
+
+const GUARDS: [ImageLoadGuard; 3] = [
+    ImageLoadGuard::Device,
+    ImageLoadGuard::Clamp,
+    ImageLoadGuard::Zero,
+];
 
 const SEEDS: [&[u8]; 17] = [
     include_bytes!("../../tests/shaders/forward.spv"),
@@ -101,10 +109,10 @@ struct Counts {
 }
 
 /// The emitted modules of a mutant, if it was admitted.
-fn admit(words: &[u32], counts: &Counts) -> Vec<Vec<u32>> {
+fn admit(words: &[u32], counts: &Counts, guard: ImageLoadGuard) -> Vec<Vec<u32>> {
     let source = ShaderSource::SpirV(words);
-    let result =
-        parse(source, true).and_then(|parsed| native_shader(source, parsed.module.as_deref().ok()));
+    let result = parse(source, true)
+        .and_then(|parsed| native_shader(source, parsed.module.as_deref().ok(), guard));
     let counter = match &result {
         Ok(_) => &counts.admitted,
         Err(RhiError::ShaderRejected {
@@ -148,10 +156,14 @@ fn run(count: usize, seed: u64, threads: usize, check: impl Fn(&[u32], usize) + 
                 .spawn_scoped(scope, move || {
                     let mut random = Random(seed.wrapping_add((thread as u64) << 32));
                     for _ in 0..count / threads {
-                        for module in admit(&mutant(&mut random), counts) {
-                            let new = seen.lock().unwrap().insert(module.clone());
-                            if new {
-                                check(&module, thread);
+                        // One mutant with every guard for texel loads (DECISIONS #79).
+                        let mutant = mutant(&mut random);
+                        for guard in GUARDS {
+                            for module in admit(&mutant, counts, guard) {
+                                let new = seen.lock().unwrap().insert(module.clone());
+                                if new {
+                                    check(&module, thread);
+                                }
                             }
                         }
                     }
