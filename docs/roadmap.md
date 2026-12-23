@@ -2317,6 +2317,45 @@ before, 8.09 on wgpu) and `frame_budget`, whose prewarm took 200 ms on the calli
 3. Should the barriers of a pass be recorded before its first timestamp, as on wgpu? Their time
    would then belong to no pass.
 
+### S11 acceptance on the GTX 650 — 2026-12-24
+
+Windows 10, on `34f7117`; only a comment in the code and this record follow. S11 is accepted.
+
+- Under synchronization validation 22 test binaries: 323 passed, no report. Without it the leaf's and
+  the facade's suites pass too; four tests had failed there first, because the checkout lacked
+  `target/slang`, and pass with it. `rhi_golden --compare-vulkan`: no difference. fmt, clippy and
+  rustdoc pass.
+- The driver has `robustImageAccess`: `own=Device`.
+- `guards::cost`, 1024 by 1024 pixels, 361 loads a pixel, medians in ms:
+
+| Scene | `Zero`, as before | `Clamp` | `Device` | wgpu |
+|---|---:|---:|---:|---:|
+| Loads, level zero | 62.2 | 29.3 | 29.3 | 29.9 |
+| Loads, level from a buffer | 75.9 | 69.8 | 48.5 | 31.7 |
+| 361 buffer reads | 50.1 | 50.1 | 50.1 | 50.5 |
+| One load | 0.368 | 0.269 | 0.207 | 0.201 |
+
+- The renderer (`main` plus its S8b) built with a `[patch]` to this branch: `pass_images` and picks equal
+  to wgpu, 180 frame hashes of `views_pick` equal to those before, `churn` passes. Medians in ms:
+
+| | Before | This branch | wgpu |
+|---|---:|---:|---:|
+| `views_pick`, GPU passes | 9.51 | 8.41 | 8.09 |
+| `views_pick`, frame to frame | 9.64 | 8.54 | 8.34 |
+| 96 pipelines, on the calling thread | 13.5 | 9.5 | 5.5 |
+| 96 pipelines, all ready after | 14.4 | 10.6 | 27 |
+
+- **Not explained by #80:** small passes still take about 0.007 ms more than through wgpu, 0.021
+  against 0.007 ms for the smallest. The barriers inside the measured pass are the likely cause.
+  The three outline passes take 3% more.
+- **Left on the calling thread:** 9.5 ms for 96 pipelines. That the driver is not entered there is
+  tested; where the time goes was not measured.
+
+Answers to the questions above: 1. does not arise here, and the clamp is the accepted fallback. 2. No:
+buffer reads cost the same on both providers. 3. Yes, as a later change with its own decision: it
+makes pass times comparable. A level from a buffer costs half as much again as on wgpu; no shader of
+the renderer does that, so it stays.
+
 ## V6 — Vulkan-only release
 
 - [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration

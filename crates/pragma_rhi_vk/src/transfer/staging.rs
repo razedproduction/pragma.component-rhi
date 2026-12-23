@@ -207,7 +207,7 @@ impl Default for State {
 }
 
 impl State {
-    /// Allocations this holds, at most [`BLOCKS`] and one.
+    /// Bytes of device memory this holds.
     pub(super) fn bytes(&self) -> u64 {
         self.blocks
             .iter()
@@ -216,6 +216,7 @@ impl State {
             .fold(0, |sum, b| sum.saturating_add(b.bytes))
     }
 
+    /// Allocations this holds, at most [`BLOCKS`] and one.
     pub(super) fn allocations(&self) -> usize {
         self.blocks
             .len()
