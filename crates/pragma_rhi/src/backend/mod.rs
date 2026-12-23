@@ -4,10 +4,21 @@
 //! The front end has already validated every descriptor and every command when a call gets
 //! here; commands arrive resolved to backend objects ([`Op`]).
 
+#[cfg(all(test, feature = "native"))]
+#[allow(clippy::arithmetic_side_effects)]
+mod background;
 #[cfg(feature = "wgpu")]
 mod convert;
 #[cfg(feature = "wgpu")]
 mod gpu;
+#[cfg(all(test, feature = "native"))]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::print_stdout,
+    reason = "a test"
+)]
+mod guards;
 #[cfg(all(test, feature = "native"))]
 #[allow(
     clippy::unwrap_used,
@@ -160,6 +171,7 @@ pub(crate) enum NativeShader {
 fn native_shader(
     source: ShaderSource<'_>,
     module: Option<&naga::Module>,
+    guard: pragma_rhi_vk::ImageLoadGuard,
 ) -> Result<NativeShader, RhiError> {
     let ShaderSource::SpirV(words) = source else {
         return Err(RhiError::UntrustedShader);
@@ -169,7 +181,7 @@ fn native_shader(
     }
     // Only a registry binary has no naga module.
     let module = module.ok_or(RhiError::UntrustedShader)?;
-    pragma_rhi_vk::AdmittedModule::new(module)
+    pragma_rhi_vk::AdmittedModule::with_guard(module, guard)
         .map(NativeShader::Admitted)
         .map_err(|refused| crate::screen::rejected(refused.rule, refused.message))
 }
@@ -411,12 +423,9 @@ impl<'a> Batch<'a> {
 
 /// A pipeline compilation detached from the device: `Send + 'static`, so it can run on a
 /// blocking-pool thread or inline.
-#[cfg_attr(
-    feature = "wgpu",
-    expect(
-        clippy::large_enum_variant,
-        reason = "one job per compilation, moved once; the null variant is the rare one"
-    )
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one job per compilation, moved once; whether it fires depends on the features"
 )]
 pub(crate) enum RenderJob {
     #[cfg(feature = "wgpu")]
@@ -428,9 +437,9 @@ pub(crate) enum RenderJob {
         fragment: Option<wgpu::ShaderModule>,
         key: RenderKey,
     },
-    /// The pipeline was created on the native device when the job was prepared.
+    /// A pipeline that has its place on the native device, and what is left to compile.
     #[cfg(feature = "native")]
-    Native(native::NativePipeline),
+    Native(native::NativeJob),
     Null,
 }
 
@@ -449,7 +458,7 @@ impl RenderJob {
                 .compile_render(label.as_deref(), &layout, &vertex, fragment.as_ref(), &key)
                 .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
     }
@@ -465,9 +474,9 @@ pub(crate) enum ComputeJob {
         module: wgpu::ShaderModule,
         key: ComputeKey,
     },
-    /// The pipeline was created on the native device when the job was prepared.
+    /// A pipeline that has its place on the native device, and what is left to compile.
     #[cfg(feature = "native")]
-    Native(native::NativePipeline),
+    Native(native::NativeJob),
     Null,
 }
 
@@ -485,7 +494,7 @@ impl ComputeJob {
                 .compile_compute(label.as_deref(), &layout, &module, &key)
                 .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
     }
@@ -706,8 +715,9 @@ impl DeviceBackend {
                     .map(ShaderModuleObj::Wgpu)
             }
             #[cfg(feature = "native")]
-            Self::Native(_) => {
-                native_shader(source, parsed.module.as_deref().ok()).map(ShaderModuleObj::Native)
+            Self::Native(d) => {
+                native_shader(source, parsed.module.as_deref().ok(), d.image_load_guard())
+                    .map(ShaderModuleObj::Native)
             }
             Self::Null(_) => Ok(ShaderModuleObj::Null),
         }
@@ -875,6 +885,17 @@ impl DeviceBackend {
         }
     }
 
+    /// Makes a compiled pipeline usable: the native device learns from its jobs only when it
+    /// is asked to.
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn finish_pipeline<W>(&mut self, pipeline: &PipelineObj<W>) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), PipelineObj::Native(pipeline)) = (self, pipeline) {
+            return d.finish_pipeline(pipeline.id).map_err(native_error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn render_job(
         &mut self,
         label: Option<&str>,
@@ -905,7 +926,7 @@ impl DeviceBackend {
                 };
                 d.collect();
                 native_render::pipeline(d, native_id(layout)?, vertex, fragment, key)
-                    .map(|id| RenderJob::Native(d.pipeline(id)))
+                    .map(|begun| RenderJob::Native(d.job(begun)))
             }
             Self::Null(_) => Ok(RenderJob::Null),
         }
@@ -932,8 +953,8 @@ impl DeviceBackend {
                 let module =
                     native_render::stage(module, pragma_rhi_vk::ModuleStage::Compute, &key.stage)?;
                 d.collect();
-                d.create_compute_pipeline(native_id(layout)?, module)
-                    .map(|id| ComputeJob::Native(d.pipeline(id)))
+                d.begin_compute_pipeline(native_id(layout)?, module)
+                    .map(|begun| ComputeJob::Native(d.job(begun)))
                     .map_err(native_error)
             }
             Self::Null(_) => Ok(ComputeJob::Null),
@@ -1184,7 +1205,17 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "wgpu")]
             Self::Wgpu(device) => device.memory_report(),
-            _ => None,
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let (bytes, count) = d.memory_use();
+                Some(crate::MemoryReport {
+                    allocated: bytes,
+                    reserved: bytes,
+                    allocations: count,
+                    blocks: count,
+                })
+            }
+            Self::Null(_) => None,
         }
     }
 
@@ -1233,8 +1264,9 @@ fn native_execute(
     d: &mut pragma_rhi_vk::Device,
     batches: &[Batch<'_>],
     index: u64,
-    probe: Option<&mut crate::timing::Probe>,
+    mut probe: Option<&mut crate::timing::Probe>,
 ) -> Result<(), RhiError> {
+    let start = probe.is_some().then(std::time::Instant::now);
     let mut timer = probe.as_ref().and_then(|p| {
         let slot = u32::try_from(p.slot?).ok()?;
         d.forget_timestamps(slot);
@@ -1243,11 +1275,20 @@ fn native_execute(
     // The device owns the stream's storage, so a steady-state submission allocates nothing.
     d.record_reset();
     let result = native_record(d, batches, timer.as_mut());
-    if let (Some(probe), Some(timer)) = (probe, timer) {
+    let translated = start.map(|start| start.elapsed());
+    if let (Some(probe), Some(timer)) = (probe.as_mut(), timer) {
         probe.timed = timer.timed();
     }
     match result {
-        Ok(()) => d.submit_recorded(index).map_err(native_error),
+        Ok(()) => {
+            d.submit_recorded(index).map_err(native_error)?;
+            if let Some((probe, translated)) = probe.zip(translated) {
+                let times = d.submit_times();
+                probe.record = Some(translated.saturating_add(times.record));
+                probe.queue = Some(times.queue);
+            }
+            Ok(())
+        }
         Err(e) => {
             d.record_reset();
             Err(e)

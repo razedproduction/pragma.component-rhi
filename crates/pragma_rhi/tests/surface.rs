@@ -321,6 +321,39 @@ fn resizes_and_losses_are_reported_and_recovered_from() {
 }
 
 #[test]
+fn a_null_window_that_is_gone_cannot_be_configured() {
+    let (instance, mut surface, mut device) = setup(4, 4);
+    device
+        .configure_surface(&mut surface, &config(4, 4))
+        .expect("configured");
+    surface.simulate_window_loss().expect("a null surface");
+    let lost = |result| assert_eq!(surface_error(result), SurfaceError::Lost);
+    lost(device.acquire_frame(&mut surface).map(drop));
+    // Unlike a lost surface, it stays lost.
+    for _ in 0..2 {
+        lost(device.configure_surface(&mut surface, &config(4, 4)));
+        assert_eq!(
+            surface_error(device.acquire_frame(&mut surface)),
+            SurfaceError::NotConfigured
+        );
+    }
+    let mut next = instance.create_null_surface(4, 4).expect("a new window");
+    device
+        .configure_surface(&mut next, &config(4, 4))
+        .expect("the device is intact");
+    device.acquire_frame(&mut next).expect("a frame");
+
+    // A configuration alone notices it too, and ends the one before.
+    next.simulate_window_loss().expect("a null surface");
+    device.discard_frame(&mut next).expect("discarded");
+    lost(device.configure_surface(&mut next, &config(4, 4)));
+    assert_eq!(
+        surface_error(device.acquire_frame(&mut next)),
+        SurfaceError::NotConfigured
+    );
+}
+
+#[test]
 fn frames_and_surfaces_together() {
     let (_instance, mut surface, mut device) = setup(4, 4);
     device

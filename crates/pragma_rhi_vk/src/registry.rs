@@ -59,6 +59,8 @@ pub(crate) struct View<'a> {
     /// Bytes of workgroup memory; zero for registry modules, reviewed to be within limits.
     pub(crate) shared: u32,
     pub(crate) draw_parameters: bool,
+    /// The code relies on the device to check texel loads.
+    pub(crate) robust_images: bool,
     /// Whether the module is an application's.
     pub(crate) admitted: bool,
 }
@@ -390,6 +392,7 @@ impl TrustedModule {
             push_bytes: interface.push_bytes,
             shared: 0,
             draw_parameters: matches!(self.name(), "quadVS"),
+            robust_images: false,
             admitted: false,
         }
     }

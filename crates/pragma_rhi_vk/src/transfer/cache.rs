@@ -605,8 +605,9 @@ pub(crate) fn read(
     // The driver may grow the cache between the calls: bound the retries.
     for _ in 0..3 {
         let mut size = 0usize;
-        // SAFETY: live cache of this device, used only under the Device's exclusive `&mut`
-        // access (the cache is externally synchronized). The first call passes a null data
+        // SAFETY: live cache of this device. Compilations on other threads may add to it: the
+        // driver synchronizes a cache made without EXTERNALLY_SYNCHRONIZED itself, and only
+        // the Device, which the caller borrows, destroys it. The first call passes a null data
         // pointer to query the size. The second passes a buffer of exactly `size` bytes and
         // the driver writes at most `size`, updating it to the bytes written.
         let status = unsafe {
@@ -636,7 +637,7 @@ pub(crate) fn read(
 
 #[allow(unsafe_code)]
 pub(crate) fn destroy(d: &ash::Device, cache: vk::PipelineCache) {
-    // SAFETY: the owner destroys once, after the device drained its queue.
+    // SAFETY: the owner destroys once, after the device drained its queue and its jobs.
     unsafe { d.destroy_pipeline_cache(cache, None) }
 }
 

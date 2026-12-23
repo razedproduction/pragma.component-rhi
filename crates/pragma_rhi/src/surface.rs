@@ -311,6 +311,8 @@ pub(crate) struct NullSurface {
     width: u32,
     height: u32,
     lost: bool,
+    /// The window is gone, so no configuration brings the surface back.
+    gone: bool,
     presented: Option<Vec<u8>>,
 }
 
@@ -475,6 +477,19 @@ impl Surface {
     /// [`SurfaceError::Unsupported`] on a window surface.
     pub fn simulate_surface_loss(&mut self) -> Result<(), RhiError> {
         self.null_mut()?.lost = true;
+        Ok(())
+    }
+
+    /// Destroys a null surface's "window": from now on [`Device::acquire_frame`] and
+    /// [`Device::configure_surface`] fail with [`SurfaceError::Lost`] and drop the
+    /// configuration, as they do for a window that was closed. Only a new surface helps.
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceError::Unsupported`] on a window surface.
+    pub fn simulate_window_loss(&mut self) -> Result<(), RhiError> {
+        let surface = self.null_mut()?;
+        (surface.lost, surface.gone) = (true, true);
         Ok(())
     }
 
@@ -655,6 +670,7 @@ impl Instance {
             width,
             height,
             lost: false,
+            gone: false,
             presented: None,
         })))
     }
@@ -708,6 +724,9 @@ impl Device {
                 device.surface_capabilities(surface)?
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(surface)) => {
+                if surface.gone {
+                    return Err(SurfaceError::Lost.into());
+                }
                 null_surface_capabilities(surface)
             }
             #[cfg(any(feature = "wgpu", feature = "native"))]

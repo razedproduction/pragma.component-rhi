@@ -5,6 +5,7 @@ pub mod cache;
 pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
+pub(crate) mod jobs;
 mod lifetime;
 pub(crate) mod limits;
 mod pools;
@@ -160,6 +161,8 @@ pub struct Adapter {
     bias_clamp: bool,
     wave: bool,
     robust: bool,
+    /// Texel loads outside an image read zero by themselves (`robustImageAccess`).
+    robust_images: bool,
     bits: u32,
     family: u32,
     /// The device extension for swapchains exists.
@@ -223,11 +226,6 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
     let mut out = Vec::new();
     // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
     for physical in unsafe { i.enumerate_physical_devices() }? {
-        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-        let mut draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut draw)
-            .push_next(&mut timeline);
         let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
@@ -241,7 +239,25 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
         {
             continue;
         }
-        // SAFETY: core 1.2 queries, unique output chain and live device as above.
+        // SAFETY: as above, owned output. Without the list, only what needs an extension is
+        // missing.
+        let extensions =
+            unsafe { i.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let has = |name| {
+            extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+        };
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+        let mut images = vk::PhysicalDeviceImageRobustnessFeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut draw)
+            .push_next(&mut timeline);
+        if has(ash::ext::image_robustness::NAME) {
+            features = features.push_next(&mut images);
+        }
+        // SAFETY: core 1.2 queries and one of a listed extension, unique output chain and live device as above.
         let (families, memory) = unsafe {
             i.get_physical_device_features2(physical, &mut features);
             (
@@ -261,15 +277,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
         let full_index = features.features.full_draw_index_uint32 != 0;
         let independent_blend = features.features.independent_blend != 0;
         let bias_clamp = features.features.depth_bias_clamp != 0;
-        // SAFETY: as above, owned output. Without the list there is only no presentation.
-        let swapchain = runtime.surface.is_some()
-            && unsafe { i.enumerate_device_extension_properties(physical) }
-                .unwrap_or_default()
-                .iter()
-                .any(|e| {
-                    e.extension_name_as_c_str()
-                        .is_ok_and(|n| n == ash::khr::swapchain::NAME)
-                });
+        let swapchain = runtime.surface.is_some() && has(ash::khr::swapchain::NAME);
         if timeline.timeline_semaphore != 0
             && let Some(n) = families
                 .iter()
@@ -284,6 +292,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 independent_blend,
                 bias_clamp,
                 robust,
+                robust_images: images.robust_image_access != 0,
                 wave: subgroup
                     .supported_stages
                     .contains(vk::ShaderStageFlags::COMPUTE)
@@ -333,6 +342,16 @@ impl Adapter {
     pub fn timestamp_period_ns(&self) -> Option<f32> {
         let period = self.props.limits.timestamp_period;
         (self.bits > 0 && period > 0.0).then_some(period)
+    }
+    /// The cheapest guard for texel loads that is safe on this adapter: what a device of it
+    /// accepts, and what [`AdmittedModule::with_guard`](crate::AdmittedModule::with_guard)
+    /// should be given for one.
+    pub fn image_load_guard(&self) -> crate::ImageLoadGuard {
+        if self.robust_images {
+            crate::ImageLoadGuard::Device
+        } else {
+            crate::ImageLoadGuard::Clamp
+        }
     }
     /// The block-compressed families this adapter can enable for textures.
     pub fn compression(&self) -> texture::Compression {
@@ -395,14 +414,25 @@ impl Adapter {
             .depth_bias_clamp(self.bias_clamp)
             // Defense in depth for the reviewed kernels' own bounds guards (#53).
             .robust_buffer_access(self.robust);
-        let extensions = [ash::khr::swapchain::NAME.as_ptr()];
-        let info = vk::DeviceCreateInfo::default()
-            .enabled_extension_names(if self.swapchain { &extensions } else { &[] })
+        let mut images =
+            vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
+        let mut extensions = Vec::with_capacity(2);
+        if self.swapchain {
+            extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if self.robust_images {
+            extensions.push(ash::ext::image_robustness::NAME.as_ptr());
+        }
+        let mut info = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(&extensions)
             .push_next(&mut draw_features)
             .enabled_features(&enabled)
             .queue_create_infos(&queues)
             .push_next(&mut timeline);
-        // SAFETY: negotiated family, queue count and timeline support. Chain lives through call.
+        if self.robust_images {
+            info = info.push_next(&mut images);
+        }
+        // SAFETY: negotiated family, queue count, extensions and features. Chain lives through call.
         let raw = unsafe {
             self.runtime
                 .instance
@@ -436,6 +466,8 @@ impl Adapter {
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
+            gate: Arc::default(),
+            ended: Vec::new(),
             dispatch: Default::default(),
             staging: Default::default(),
         };
@@ -523,6 +555,9 @@ pub struct Device {
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
     scan_builds: u32,
+    /// Compilations on other threads, and the list they are settled from.
+    gate: Arc<jobs::Gate>,
+    ended: Vec<(lifetime::Kind, u64)>,
     dispatch: dispatch::State,
     graphics: Option<graphics::Resources>,
     cache: cache::Live,
@@ -548,7 +583,9 @@ impl Drop for Device {
     fn drop(&mut self) {
         // Surfaces keep what cannot be retired yet, and the Vulkan device with it.
         self.raw.retire_chains();
-        // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
+        // Jobs read the layouts and the pipeline cache that go below.
+        self.gate.drain();
+        // SAFETY: exclusive teardown only: no job is inside the driver or enters it again. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
             // The one requested queue owns every submission. Try that queue
@@ -767,9 +804,15 @@ impl Device {
     pub fn is_lost(&self) -> bool {
         self.lost
     }
+    /// See [`Adapter::image_load_guard`].
+    pub fn image_load_guard(&self) -> crate::ImageLoadGuard {
+        self.adapter.image_load_guard()
+    }
     /// End this device epoch for recovery tests.
     pub fn lose(&mut self) {
-        self.lost = true
+        self.lost = true;
+        // Compilations that have not begun would be for nothing.
+        self.gate.close();
     }
     fn run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         if self.lost {
@@ -777,7 +820,7 @@ impl Device {
         }
         let r = f(self);
         if matches!(r, Err(Error::Lost | Error::Flush(_))) {
-            self.lost = true
+            self.lose();
         }
         r
     }
@@ -824,7 +867,7 @@ impl Device {
             if size == 0 || size > MAX_SIZE {
                 return Err(Error::Memory(size));
             }
-            d.check_count(size)?;
+            d.check_count()?;
             d.buffers.try_reserve(1).map_err(|_| Error::Memory(size))?;
             if matches!(place, Place::Unmapped { .. }) {
                 d.wait_room()?;
@@ -840,8 +883,8 @@ impl Device {
             Ok((id, index))
         })
     }
-    /// One more allocation stays within the device's count.
-    fn check_count(&self, size: u64) -> Result<(), Error> {
+    /// One more allocation stays within the device's count: every buffer and texture has one.
+    pub(super) fn check_count(&self) -> Result<(), Error> {
         let limit = self
             .adapter
             .props
@@ -849,7 +892,11 @@ impl Device {
             .max_memory_allocation_count
             .min(4096);
         if self.allocation_count() >= limit as usize {
-            return Err(Error::Memory(size));
+            return Err(Error::Limit {
+                limit: "live_memory_allocations",
+                requested: u64::from(limit).saturating_add(1),
+                max: limit.into(),
+            });
         }
         Ok(())
     }
@@ -995,6 +1042,7 @@ impl Device {
     /// Query completion or wait for an accepted index.
     #[allow(unsafe_code)]
     pub fn poll(&mut self, wait: Option<u64>) -> Result<u64, Error> {
+        self.settle_pipelines();
         self.run(|d| {
             if let Some(n) = wait {
                 if n > d.submitted {
@@ -1170,6 +1218,8 @@ enum Fault {
     ScanPipeline,
     ScanDelay,
     ScanPoll,
+    /// The driver loses the device while it compiles a pipeline.
+    Pipeline,
     /// The driver has no device memory left.
     DeviceMemory,
     Staging,

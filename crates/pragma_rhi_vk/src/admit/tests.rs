@@ -18,7 +18,14 @@ fn admit(source: &str) -> AdmittedModule {
 
 /// Admits a module; with `PRAGMA_SPIRV_VAL` set, what was written must satisfy that validator.
 fn admit_module(module: &naga::Module) -> AdmittedModule {
-    let admitted = AdmittedModule::new(module).unwrap_or_else(|e| panic!("{e}"));
+    for guard in [ImageLoadGuard::Device, ImageLoadGuard::Zero] {
+        admit_guarded(module, guard);
+    }
+    admit_guarded(module, ImageLoadGuard::Clamp)
+}
+
+fn admit_guarded(module: &naga::Module, guard: ImageLoadGuard) -> AdmittedModule {
+    let admitted = AdmittedModule::with_guard(module, guard).unwrap_or_else(|e| panic!("{e}"));
     if let Some(validator) = std::env::var_os("PRAGMA_SPIRV_VAL") {
         for words in admitted.modules() {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -660,6 +667,7 @@ fn naga_still_needs_the_corrections() {
             &module,
             &validate(&module).unwrap(),
             &module.entry_points[0],
+            ImageLoadGuard::default(),
         )
         .unwrap()
     };
@@ -679,6 +687,7 @@ fn naga_still_needs_the_corrections() {
         &module,
         &validate(&module).unwrap(),
         &module.entry_points[0],
+        ImageLoadGuard::default(),
     )
     .unwrap();
     assert!(
@@ -732,7 +741,7 @@ fn naga_still_needs_the_corrections() {
 /// and workgroup memory.
 #[test]
 fn the_writer_output_is_known() {
-    let module = admit(&compute(
+    let module = wgsl(&compute(
         "@group(0) @binding(0) var<storage, read_write> o: array<i32>;
          @group(0) @binding(1) var<storage, read> f: array<f32>;
          @group(0) @binding(2) var t: texture_2d<f32>;
@@ -741,14 +750,27 @@ fn the_writer_output_is_known() {
          o[1] = i32(f[2]) / o[0] << u32(w[o[2]]);",
     ));
     // FNV-1a over the words.
-    let hash = words(&module)
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, w| {
-            (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3)
-        });
+    let known = |guard| {
+        let module = admit_guarded(&module, guard);
+        let hash = words(&module)
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, w| {
+                (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3)
+            });
+        (words(&module).len(), hash)
+    };
     assert_eq!(
-        (words(&module).len(), hash),
-        (876, 4_584_415_457_713_237_906),
+        [
+            ImageLoadGuard::Zero,
+            ImageLoadGuard::Clamp,
+            ImageLoadGuard::Device
+        ]
+        .map(known),
+        [
+            (876, 4_584_415_457_713_237_906),
+            (860, 17_834_443_984_515_887_959),
+            (861, 8_917_491_929_561_673_641)
+        ],
         "the SPIR-V writer changed"
     );
 }
@@ -777,4 +799,103 @@ fn stages_compare_by_content() {
     assert_eq!(entry(&first, "a"), entry(&second, "a"));
     assert_ne!(entry(&first, "a"), entry(&first, "b"));
     assert_eq!(entry(&first, "b").name(), c"b");
+}
+
+/// How often each instruction occurs in what is written for a load with these arguments.
+fn load(guard: ImageLoadGuard, texture: &str, arguments: &str) -> impl Fn(u32) -> usize + use<> {
+    let source = compute(
+        &format!(
+            "@group(0) @binding(0) var<storage, read_write> o: vec4f;
+             @group(0) @binding(1) var<storage, read> at: vec4i;
+             @group(0) @binding(2) var t: {texture};"
+        ),
+        &format!("o = vec4f(textureLoad(t, {arguments}));"),
+    );
+    let module = admit_guarded(&wgsl(&source), guard);
+    let words = words(&module).to_vec();
+    move |wanted| {
+        let mut found = 0;
+        let mut at = 5;
+        while let Some(word) = words.get(at) {
+            found += usize::from(word & 0xffff == wanted);
+            at += (word >> 16) as usize;
+        }
+        found
+    }
+}
+
+const FETCH: u32 = 95;
+const QUERY_SIZE: u32 = 103;
+const QUERY_LEVELS: u32 = 106;
+const SELECT: u32 = 169;
+const SELECTION: u32 = 247;
+
+/// What the guards cost in instructions (DECISIONS.md #79): the loads of a fragment shader are
+/// many, and nearly all of them name level zero.
+#[test]
+fn a_device_that_checks_loads_gets_them_bare() {
+    use ImageLoadGuard as G;
+    for level in [
+        "0",
+        "0u",
+        "vec3i(at.xy, 0).z",
+        "i32(0u)",
+        "array<i32, 2>(4, 0)[1]",
+    ] {
+        let count = load(G::Device, "texture_2d<f32>", &format!("at.xy, {level}"));
+        let guards = [QUERY_SIZE, QUERY_LEVELS, SELECT, SELECTION].map(&count);
+        assert_eq!((count(FETCH), guards), (1, [0; 4]), "{level}");
+    }
+    let count = load(G::Device, "texture_2d_array<f32>", "at.xy, at.z, 0");
+    assert_eq!((count(FETCH), count(QUERY_SIZE), count(SELECT)), (1, 0, 0));
+    // The device does not vouch for a level (Vulkan, "Integer Texel Coordinate Operations").
+    for level in ["at.z", "u32(at.z)", "1"] {
+        let count = load(G::Device, "texture_2d<f32>", &format!("at.xy, {level}"));
+        let guards = [QUERY_SIZE, QUERY_LEVELS, SELECT, SELECTION].map(&count);
+        assert_eq!((count(FETCH), guards), (1, [0, 1, 2, 0]), "{level}");
+    }
+    let count = load(G::Clamp, "texture_2d<f32>", "at.xy, 0");
+    assert_eq!(
+        (count(QUERY_SIZE), count(QUERY_LEVELS), count(SELECTION)),
+        (1, 1, 0)
+    );
+    let count = load(G::Zero, "texture_2d<f32>", "at.xy, 0");
+    assert_eq!(
+        (count(QUERY_SIZE), count(QUERY_LEVELS), count(SELECTION)),
+        (1, 1, 1)
+    );
+}
+
+/// naga clamps with a signed one whatever the coordinates are, which is invalid SPIR-V for
+/// unsigned ones, so it gets signed ones.
+#[test]
+fn clamped_coordinates_are_signed() {
+    const BITCAST: u32 = 124;
+    let clamp = |arguments| load(ImageLoadGuard::Clamp, "texture_2d<f32>", arguments)(BITCAST);
+    assert_eq!(clamp("at.xy, 0"), 0);
+    // The shader's own conversion to unsigned, and the one back.
+    assert_eq!(clamp("vec2u(at.xy), 0"), 2);
+}
+
+/// Every texture a load is admitted for, with a level nobody can vouch for.
+#[test]
+fn guarded_loads_of_every_dimension_are_valid() {
+    for guard in [
+        ImageLoadGuard::Device,
+        ImageLoadGuard::Clamp,
+        ImageLoadGuard::Zero,
+    ] {
+        for (texture, arguments) in [
+            ("texture_2d<f32>", "vec2u(at.xy), at.z"),
+            ("texture_2d<u32>", "at.xy, u32(at.z)"),
+            ("texture_2d_array<i32>", "at.xy, at.z, at.w"),
+            ("texture_2d_array<f32>", "at.xy, u32(at.z), u32(at.w)"),
+            ("texture_3d<f32>", "at.xyz, at.w"),
+            ("texture_3d<f32>", "vec3u(at.xyz), at.w"),
+            ("texture_depth_2d", "at.xy, at.z"),
+            ("texture_depth_2d_array", "vec2u(at.xy), at.z, at.w"),
+        ] {
+            assert_eq!(load(guard, texture, arguments)(FETCH), 1, "{texture}");
+        }
+    }
 }

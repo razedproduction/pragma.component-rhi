@@ -11,7 +11,7 @@ mod transfer;
 #[cfg(test)]
 #[path = "../../pragma_rhi/tests/common/window.rs"]
 mod window;
-pub use admit::{AdmittedModule, Rejection, StageModule};
+pub use admit::{AdmittedModule, ImageLoadGuard, Rejection, StageModule};
 pub use registry::{Access, Interface, ModuleStage, Sampling, Scalar, Slot, TrustedModule};
 pub use slang::{GoldenShaders, load_golden};
 pub use slang::{ScanKernel, load_integer, load_scan};
@@ -22,8 +22,9 @@ pub use transfer::compute::{IntegerKernel, Tile, TileFeatures};
 pub use transfer::dispatch::{
     BindingKind, BufferKind, BufferUse, Command, ComputeLimits, GroupEntry, GroupResource,
     INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_GROUPS, MAX_INDIRECT, MAX_OBJECTS,
-    MAX_OFFSETS, Stages,
+    MAX_OFFSETS, Stages, SubmitTimes,
 };
+pub use transfer::jobs::PipelineJob;
 pub use transfer::limits::DeviceLimits;
 pub use transfer::present::{
     AlphaKind, Frame, Instance, PresentModeKind, Surface, SurfaceConfig, SurfaceFault,

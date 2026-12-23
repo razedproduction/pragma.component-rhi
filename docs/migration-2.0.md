@@ -73,8 +73,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   clears and compute passes. Textures, views, samplers, render pipelines and render commands
   still return `NativeUnsupported`. Native bind group layouts accept buffer bindings only; empty
   layouts are accepted since S10 (`tests/empty_groups.rs`). There are no push constants (the facade
-  has none). Native compute pipelines are created synchronously when the job is prepared, so
-  `compile_compute_pipeline` does not run off thread on native.
+  has none). `compile_compute_pipeline` runs off thread on native since S11 (L-34).
 - **Affects.** Consumers that mix textures with compute on native: renderer, ui.
 - **Rework.** Keep graphics on wgpu until V5c/V6; use uniform buffers instead of push
   constants for compute parameters; use dynamic uniform offsets for per-dispatch values.
@@ -444,4 +443,52 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   | `SurfaceFault::{ZeroExtent, Format, ImageCount}` | `Occluded`; `Configuration`; none, the image count is chosen within the surface's bounds |
 - **Verify.** `cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture
   --test-threads=1` in a desktop session.
+- **Status.** open.
+
+### L-34 Native pipelines compile on the executor
+
+- **Change.** On native, `compile_render_pipeline` and `compile_compute_pipeline` validate on the
+  calling thread and compile on the executor's blocking pool, as on wgpu; they compiled before they
+  returned (DECISIONS #77). So a pending native pipeline is not ready at once, driver errors come
+  from `poll_*` and `wait_*` and not from `compile_*`, and so does `RhiError::Task` when the pool
+  is full. Compilations of one device run side by side. On every
+  provider a pipeline that arrives after its shader module was destroyed is no longer cached
+  (#78). Leaf: `begin_compute_pipeline`, `begin_render_pipeline`, `finish_pipeline`,
+  `settle_pipelines`, `pipeline_builds` and `PipelineJob` are new.
+- **Affects.** Consumers that request `Provider::Native` and took the result of the first poll for
+  granted; those that worked around the hitch or the growing cache.
+- **Rework.** Poll once a frame and draw with the old pipeline meanwhile. Remove calls of
+  `clear_pipeline_cache` that only served hot reload.
+- **Verify.** `cargo test -p pragma_rhi --no-default-features --features native --lib background --
+  --ignored`; `late_pipelines_are_not_cached` in `tests/lifetimes.rs`.
+- **Status.** open.
+
+### L-35 Texel loads outside an image
+
+- **Change.** On native, a texel load outside its image read zero in every component on every
+  device. Now it is what the device's own check returns, zero with an alpha of 0 or 1 where the
+  format has none; without that check it is a texel of the image (DECISIONS #79). wgpu always did
+  the same. Pass times start when the work before the pass has ended (#80). Leaf:
+  `ImageLoadGuard`, `AdmittedModule::with_guard`, `Adapter::image_load_guard` and
+  `Device::image_load_guard` are new; `AdmittedModule::new` writes `Clamp`, was zero.
+- **Affects.** Shaders on `Provider::Native` that load outside an image and count on zero. Those
+  who compare native pass times with older ones.
+- **Rework.** Compare coordinates with the image's size in the shader where the value outside
+  matters. A constant mip level of zero costs nothing; prefer it to one from a buffer.
+- **Verify.** `cargo test -p pragma_rhi --all-features --lib guards -- --ignored --nocapture`.
+- **Status.** open.
+
+### L-36 Too many allocations, memory and CPU times on native
+
+- **Change.** On native a buffer, texture or readback beyond the device's count of memory
+  allocations is `LimitExceeded` with `live_memory_allocations`, was `OutOfMemory`; in the leaf
+  `Error::Limit`, was `Error::Memory` (DECISIONS #81). `Device::memory_report` is `Some` there,
+  and `SubmitCpuTime::record` and `queue` are `Some`. On every provider the staging buffers of
+  small readbacks stay allocated, at most 4 MiB. New: `Surface::simulate_window_loss` on Null.
+- **Affects.** Code that matches `OutOfMemory` to ask again later, such as the renderer's picking;
+  tests that expect `None` from native, or that Null's `allocated_bytes` returns to its old value
+  after a readback.
+- **Rework.** Match `LimitExceeded` too. Compare live handles, or `allocated_bytes` after the first
+  readback.
+- **Verify.** `cargo test -p pragma_rhi --all-features --lib upload -- --include-ignored`.
 - **Status.** open.

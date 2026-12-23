@@ -11,23 +11,26 @@
 //!
 //! [`Device::read_buffer_async`] and [`Device::read_texture_async`] copy into a `MAP_READ`
 //! buffer as their own submission; [`Device::poll_readback`] returns the bytes once that
-//! submission has retired and the buffer is mapped, without blocking the frame.
+//! submission has retired and the buffer is mapped, without blocking the frame. Staging buffers
+//! up to 64 KiB are used again, so reading a few texels in every frame allocates no device
+//! memory once it runs (DECISIONS.md #81).
 
 use core::fmt;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pragma_core::tasks::{AsyncError, AsyncHandle, Executor};
 
-use crate::backend::{DeviceBackend, MapFlag, MapMode, MapState};
+use crate::backend::{BufferObj, DeviceBackend, MapFlag, MapMode, MapState};
 use crate::commands::{COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT};
 use crate::device::BufferEntry;
 use crate::frame::Garbage;
 use crate::handle::Table;
 use crate::resource::validate_buffer;
 use crate::{
-    Buffer, BufferDescriptor, BufferUsages, CommandBuffer, CommandEncoder, Device, Extent3d,
-    ResourceKind, RhiError, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    Buffer, BufferDescriptor, BufferInfo, BufferUsages, CommandBuffer, CommandEncoder, Device,
+    Extent3d, ResourceKind, RhiError, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
     TexelCopyTextureInfo,
 };
 
@@ -225,10 +228,50 @@ impl Belt {
     }
 }
 
-/// Staging buffers of readbacks still in progress, with a flag their [`PendingReadback`] sets
-/// when dropped unread; abandoned ones are destroyed on the next poll.
+/// The largest staging buffer of a readback that is kept for the next one, and the smallest.
+const KEPT_STAGING: u64 = 64 << 10;
+const LEAST_STAGING: u64 = 256;
+/// Most idle staging buffers: what a frame of many small reads needs, at most 4 MiB.
+const IDLE_STAGING: usize = 64;
+
+/// The staging buffer of a readback still in progress.
+#[derive(Debug)]
+struct Staging {
+    buffer: Buffer,
+    /// Set when the [`PendingReadback`] is dropped, read or not.
+    abandoned: Arc<AtomicBool>,
+    /// A mapping was requested.
+    mapped: bool,
+}
+
+/// Readbacks in progress, and staging buffers that wait for the next one (DECISIONS.md #81).
+/// Abandoned readbacks are ended on the next poll.
 #[derive(Debug, Default)]
-pub(crate) struct Readbacks(Vec<(Buffer, Arc<AtomicBool>)>);
+pub(crate) struct Readbacks {
+    pending: Vec<Staging>,
+    /// Oldest first: not in the table of buffers, unmapped, used by no submission.
+    idle: VecDeque<(BufferObj, BufferInfo)>,
+    #[cfg(test)]
+    made: usize,
+}
+
+impl Readbacks {
+    /// The size of the buffer a readback of `size` bytes uses: small ones come in few sizes,
+    /// so that one of a finished readback fits the next.
+    fn staging_size(size: u64, max: u64) -> u64 {
+        let class = size.max(LEAST_STAGING).next_power_of_two();
+        if size <= KEPT_STAGING && class <= max {
+            class
+        } else {
+            size
+        }
+    }
+
+    fn take_idle(&mut self, size: u64) -> Option<(BufferObj, BufferInfo)> {
+        let at = self.idle.iter().rposition(|(_, info)| info.size == size)?;
+        self.idle.remove(at)
+    }
+}
 
 /// Where [`Device::upload_async`] puts the bytes it produced.
 ///
@@ -859,6 +902,48 @@ impl Device {
 
     // -- asynchronous readback ------------------------------------------------------------
 
+    /// A staging buffer for a readback of `size` bytes: an idle one, or a new one.
+    fn staging(&mut self, size: u64) -> Result<Buffer, RhiError> {
+        let size = Readbacks::staging_size(size, self.limits.max_buffer_size);
+        self.alive()?;
+        self.buffers.reserve()?;
+        if let Some((obj, info)) = self.readbacks.take_idle(size) {
+            return self.buffers.insert(BufferEntry {
+                info,
+                users: 0,
+                obj,
+            });
+        }
+        #[cfg(test)]
+        {
+            self.readbacks.made = self.readbacks.made.saturating_add(1);
+        }
+        self.create_buffer(&BufferDescriptor {
+            label: Some("pragma_rhi readback"),
+            size,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        })
+    }
+
+    /// Keeps an unmapped staging buffer that no submission uses for the next readback, in
+    /// place of the one that is idle for longest if there are too many.
+    pub(crate) fn keep_staging(&mut self, obj: BufferObj, info: BufferInfo) {
+        let idle = &mut self.readbacks.idle;
+        let gone = if info.size > KEPT_STAGING || idle.try_reserve(1).is_err() {
+            Some((obj, info))
+        } else {
+            idle.push_back((obj, info));
+            if idle.len() > IDLE_STAGING {
+                idle.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some((obj, info)) = gone {
+            self.backend.destroy_buffer(obj, &info);
+        }
+    }
+
     fn begin_readback(
         &mut self,
         size: u64,
@@ -866,14 +951,10 @@ impl Device {
         record: impl FnOnce(&mut CommandEncoder, Buffer),
     ) -> Result<PendingReadback, RhiError> {
         self.readbacks
-            .0
+            .pending
             .try_reserve(1)
             .map_err(|_| RhiError::OutOfMemory { bytes: 16 })?;
-        let staging = self.create_buffer(&BufferDescriptor {
-            label: Some("pragma_rhi readback"),
-            size,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        })?;
+        let staging = self.staging(size)?;
         let mut encoder = CommandEncoder::new(Some("pragma_rhi readback"));
         record(&mut encoder, staging);
         let submission = match self.submit([encoder.finish()]) {
@@ -887,7 +968,11 @@ impl Device {
             }
         };
         let abandoned = Arc::new(AtomicBool::new(false));
-        self.readbacks.0.push((staging, Arc::clone(&abandoned)));
+        self.readbacks.pending.push(Staging {
+            buffer: staging,
+            abandoned: Arc::clone(&abandoned),
+            mapped: false,
+        });
         Ok(PendingReadback {
             device: self.id,
             staging: Some(staging),
@@ -1050,6 +1135,10 @@ impl Device {
             self.backend
                 .map_async(&obj, MapMode::Read, 0, pending.size, &pending.flag)?;
             pending.mapping = true;
+            let entry = self.readbacks.pending.iter_mut();
+            for entry in entry.filter(|s| s.buffer == staging) {
+                entry.mapped = true;
+            }
         }
         let bytes = match pending.flag.state() {
             MapState::Pending => return Ok(None),
@@ -1058,7 +1147,7 @@ impl Device {
         };
         pending.staging = None;
         self.backend.unmap(&obj);
-        self.end_readback(staging)?;
+        self.end_readback(staging, false)?;
         let bytes = bytes?;
         match pending.rows {
             Some((row, padded)) => strip_rows(&bytes, row, padded).map(Some),
@@ -1066,26 +1155,28 @@ impl Device {
         }
     }
 
-    /// Destroys a readback's staging buffer; destruction waits for its submission, and a
-    /// mapping still pending is cancelled.
-    fn end_readback(&mut self, staging: Buffer) -> Result<(), RhiError> {
-        self.readbacks.0.retain(|(buffer, _)| *buffer != staging);
+    /// Ends a readback. Its staging buffer is kept for the next one or destroyed, after its
+    /// submission; one that is still `mapped` is destroyed, which cancels the mapping.
+    fn end_readback(&mut self, staging: Buffer, mapped: bool) -> Result<(), RhiError> {
+        self.readbacks.pending.retain(|s| s.buffer != staging);
         let entry = self.buffers.remove(staging)?;
-        self.bury(Garbage::Buffer(entry.obj, entry.info))
+        self.bury(if mapped {
+            Garbage::Buffer(entry.obj, entry.info)
+        } else {
+            Garbage::Readback(entry.obj, entry.info)
+        })
     }
 
-    /// Destroys the staging buffers of readbacks dropped unread.
+    /// Ends the readbacks dropped unread.
     pub(crate) fn sweep_readbacks(&mut self) -> Result<(), RhiError> {
-        let abandoned: Vec<Buffer> = self
-            .readbacks
-            .0
-            .iter()
-            .filter(|(_, flag)| flag.load(Ordering::Acquire))
-            .map(|(buffer, _)| *buffer)
-            .collect();
-        for staging in abandoned {
-            self.end_readback(staging)?;
+        let dropped = |s: &Staging| s.abandoned.load(Ordering::Acquire);
+        while let Some(s) = self.readbacks.pending.iter().find(|s| dropped(s)) {
+            let (staging, mapped) = (s.buffer, s.mapped);
+            self.end_readback(staging, mapped)?;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

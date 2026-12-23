@@ -49,6 +49,33 @@ fn refuse<T>(rule: &'static str, message: impl Into<String>) -> Result<T, Reject
     })
 }
 
+/// What an admitted shader does with a texel load outside its image (DECISIONS.md #79).
+///
+/// Only loads differ. A filtered sample is defined for every coordinate, and Vulkan discards a
+/// write outside a storage image by itself.
+///
+/// ```
+/// use pragma_rhi_vk::ImageLoadGuard;
+/// // What works on every device.
+/// assert_eq!(ImageLoadGuard::default(), ImageLoadGuard::Clamp);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImageLoadGuard {
+    /// The device checks the coordinates, the layer among them, and the load reads zero; an
+    /// alpha the format lacks may read 1. The shader checks only a mip level that is not
+    /// constant zero. Pipelines need a device whose
+    /// [`Adapter::image_load_guard`](crate::Adapter::image_load_guard) says so.
+    Device,
+    /// The shader clamps the level, the coordinates and the layer: the load reads a texel of
+    /// the image.
+    #[default]
+    Clamp,
+    /// The shader compares the level, the coordinates and the layer, each with a branch: the
+    /// load reads zero in every component.
+    Zero,
+}
+
 /// One admitted entry point: its own SPIR-V module and its reflected host interface.
 ///
 /// Entry points do not share a module: a capability then belongs to the stage that needs it,
@@ -58,6 +85,7 @@ fn refuse<T>(rule: &'static str, message: impl Into<String>) -> Result<T, Reject
 struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
+    robust_images: bool,
     name: CString,
     stage: ModuleStage,
     workgroup: [u32; 3],
@@ -81,6 +109,14 @@ struct Entry {
 pub struct AdmittedModule(Vec<Arc<Entry>>);
 
 impl AdmittedModule {
+    /// [`Self::with_guard`] with [`ImageLoadGuard::Clamp`], which works on every device.
+    ///
+    /// # Errors
+    /// [`Rejection`] with the rule that refused the module.
+    pub fn new(module: &naga::Module) -> Result<Self, Rejection> {
+        Self::with_guard(module, ImageLoadGuard::default())
+    }
+
     /// Validates, guards and re-emits a module.
     ///
     /// A panic inside naga is caught and refused as `translator-panic`; the process's panic
@@ -89,8 +125,8 @@ impl AdmittedModule {
     ///
     /// # Errors
     /// [`Rejection`] with the rule that refused the module.
-    pub fn new(module: &naga::Module) -> Result<Self, Rejection> {
-        catch_unwind(AssertUnwindSafe(|| Self::build(module))).unwrap_or_else(|_| {
+    pub fn with_guard(module: &naga::Module, guard: ImageLoadGuard) -> Result<Self, Rejection> {
+        catch_unwind(AssertUnwindSafe(|| Self::build(module, guard))).unwrap_or_else(|_| {
             refuse(
                 "translator-panic",
                 "the shader translator panicked on this module",
@@ -98,20 +134,21 @@ impl AdmittedModule {
         })
     }
 
-    fn build(module: &naga::Module) -> Result<Self, Rejection> {
+    fn build(module: &naga::Module, guard: ImageLoadGuard) -> Result<Self, Rejection> {
         rewrite::subset(module)?;
         let info = validate(module)?;
         if module.entry_points.is_empty() {
             return refuse("no-entry-point", "the module has no entry point");
         }
-        let guarded = rewrite::rewrite(module, &info)?;
+        let guarded = rewrite::rewrite(module, &info, guard)?;
         // The rewrite is ours, so its result is checked like any other input.
         let info = validate(&guarded)?;
         let mut entries = interface::reflect(&guarded, &info)?;
         for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
-            let emitted = finish::finish(&emit(&guarded, &info, source)?)?;
+            let emitted = finish::finish(&emit(&guarded, &info, source, guard)?)?;
             entry.words = emitted.words;
             entry.draw_parameters = emitted.draw_parameters;
+            entry.robust_images = guard == ImageLoadGuard::Device;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
     }
@@ -169,6 +206,7 @@ impl StageModule {
                 push_bytes: 0,
                 shared: entry.shared,
                 draw_parameters: entry.draw_parameters,
+                robust_images: entry.robust_images,
                 admitted: true,
             },
         }
@@ -209,9 +247,9 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection>
     })
 }
 
-/// How naga writes an admitted module: every index clamped, every texel load checked, integer
+/// How naga writes an admitted module: every index clamped, texel loads guarded as asked, integer
 /// division defined, loops counted, all memory zeroed, and no debug information.
-fn options() -> naga::back::spv::Options<'static> {
+fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
     Options {
@@ -222,7 +260,12 @@ fn options() -> naga::back::spv::Options<'static> {
         bounds_check_policies: BoundsCheckPolicies {
             index: BoundsCheckPolicy::Restrict,
             buffer: BoundsCheckPolicy::Restrict,
-            image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+            image_load: match guard {
+                // The device checks, and the rewrite made the level exist.
+                ImageLoadGuard::Device => BoundsCheckPolicy::Unchecked,
+                ImageLoadGuard::Clamp => BoundsCheckPolicy::Restrict,
+                ImageLoadGuard::Zero => BoundsCheckPolicy::ReadZeroSkipWrite,
+            },
             binding_array: BoundsCheckPolicy::Restrict,
         },
         // By a loop at the start of the entry point: needs no device feature.
@@ -238,12 +281,13 @@ fn emit(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
     entry: &naga::EntryPoint,
+    guard: ImageLoadGuard,
 ) -> Result<Vec<u32>, Rejection> {
     let only = naga::back::spv::PipelineOptions {
         shader_stage: entry.stage,
         entry_point: entry.name.clone(),
     };
-    naga::back::spv::write_vec(module, info, &options(), Some(&only))
+    naga::back::spv::write_vec(module, info, &options(guard), Some(&only))
         .or_else(|err| refuse("translation", err.to_string()))
 }
 

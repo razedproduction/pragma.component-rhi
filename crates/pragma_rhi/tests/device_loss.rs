@@ -426,9 +426,13 @@ fn a_new_device_recovers_the_same_results() {
             "latency {latency}"
         );
         drop(first);
-        // The scene and the staging belt; nothing of the lost device is accounted here.
-        let belt = second.upload_stats().allocated;
-        assert_eq!(second.allocated_bytes(), Some(2048 + 1024 + 2 * 256 + belt));
+        // The scene, the staging belt and the readback's staging buffer, which is kept for the
+        // next one; nothing of the lost device is accounted here.
+        let staging = second.upload_stats().allocated + 2048;
+        assert_eq!(
+            second.allocated_bytes(),
+            Some(2048 + 1024 + 2 * 256 + staging)
+        );
     }
 }
 

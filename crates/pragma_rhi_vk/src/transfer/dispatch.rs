@@ -7,6 +7,7 @@
 //! groups live until their last handle, user and submission are gone (#72). Every object is
 //! named by an id that is never reused, so a foreign or destroyed id is rejected here even
 //! without the facade.
+use super::jobs::{Build, Made, PipelineJob, Recipe};
 use super::lifetime::{Kind, Life, Retiring, Turn};
 use super::pools;
 use super::render::{self, PassRecording};
@@ -21,6 +22,7 @@ use crate::registry::{Access, ModuleStage, Slot, View};
 use ash::vk;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Most live descriptor set layouts, pipeline layouts, compute pipelines and render pipelines
 /// per device, each counted alone (DECISIONS.md #72).
@@ -598,7 +600,7 @@ struct PipelineLayout {
 }
 
 struct Pipeline {
-    raw: vk::Pipeline,
+    made: Made,
     layout: u64,
     module: StageModule,
     life: Life,
@@ -627,6 +629,16 @@ impl Group {
 /// Bytes of the private indirect scratch: MAX_INDIRECT triples of three words.
 const SCRATCH_BYTES: u64 = 3072;
 
+/// The CPU time of an accepted stream; see [`Device::submit_times`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubmitTimes {
+    /// Recording the checked stream into a command buffer.
+    pub record: Duration,
+    /// The call that hands the command buffer to the queue.
+    pub queue: Duration,
+}
+
 /// The device's compute translator state.
 #[derive(Default)]
 pub(super) struct State {
@@ -652,6 +664,7 @@ pub(super) struct State {
     pub(super) render: render::State,
     /// Timestamp query pools.
     pub(super) timing: timestamps::State,
+    times: SubmitTimes,
 }
 
 /// What clamping indirect arguments owns: a private buffer of MAX_INDIRECT triples, a group
@@ -765,6 +778,17 @@ impl State {
         }
     }
 
+    /// A job no longer needs the pipeline it compiled.
+    fn job_ended(&mut self, kind: Kind, id: u64) {
+        if let Some(life) = self.life(kind, id) {
+            life.let_go();
+            if life.enqueue() {
+                let last = life.last;
+                self.retiring.push(last, kind, id);
+            }
+        }
+    }
+
     /// Destroys the unused pipelines and groups whose submissions are among those up to
     /// `completed`, and the layouts only they used.
     fn retire(&mut self, r: &ash::Device, completed: u64) {
@@ -781,15 +805,23 @@ impl State {
                     }
                     Kind::Compute => {
                         if let Some(pipeline) = self.pipelines.remove(&id) {
-                            self.pipeline_keys
-                                .remove(&(pipeline.layout, pipeline.module));
-                            Idle::Pipeline(pipeline.raw).destroy(r);
+                            // A failed one may have a successor.
+                            let key = (pipeline.layout, pipeline.module);
+                            if self.pipeline_keys.get(&key) == Some(&id) {
+                                self.pipeline_keys.remove(&key);
+                            }
+                            // Every job of it has ended, so what it made was settled.
+                            if let Some(raw) = pipeline.made.ready() {
+                                Idle::Pipeline(raw).destroy(r);
+                            }
                             self.leave_pipeline_layout(r, pipeline.layout);
                         }
                     }
                     Kind::Render => {
                         if let Some((raw, layout)) = self.render.remove_pipeline(id) {
-                            Idle::Pipeline(raw).destroy(r);
+                            if let Some(raw) = raw {
+                                Idle::Pipeline(raw).destroy(r);
+                            }
                             self.leave_pipeline_layout(r, layout);
                         }
                     }
@@ -941,7 +973,8 @@ impl State {
     ) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet), Error> {
         let pipeline = self.pipelines.get(&pipeline).ok_or(Error::ForeignOwner)?;
         let group = self.groups.get(&group).ok_or(Error::ForeignOwner)?;
-        Ok((pipeline.raw, self.raw_layout(pipeline.layout)?, group.set))
+        let raw = pipeline.made.ready().ok_or(Error::ForeignOwner)?;
+        Ok((raw, self.raw_layout(pipeline.layout)?, group.set))
     }
 
     /// Records a group command into the bound sets.
@@ -1054,8 +1087,10 @@ impl State {
             for pool in self.pools.drain() {
                 r.destroy_descriptor_pool(pool, None);
             }
-            for (_, pipeline) in self.pipelines.drain() {
-                r.destroy_pipeline(pipeline.raw, None);
+            for (_, mut pipeline) in self.pipelines.drain() {
+                // Jobs have left the driver, but the device may not have heard of all.
+                pipeline.made.settle();
+                r.destroy_pipeline(pipeline.made.ready().unwrap_or_default(), None);
             }
             for (_, layout) in self.pipeline_layouts.drain() {
                 r.destroy_pipeline_layout(layout.raw, None);
@@ -1297,7 +1332,9 @@ impl Device {
         if interface.admitted && !self.adapter.robust {
             return Err(Error::Unavailable);
         }
-        if interface.draw_parameters && !self.adapter.draw_parameters {
+        if (interface.draw_parameters && !self.adapter.draw_parameters)
+            || (interface.robust_images && !self.adapter.robust_images)
+        {
             return Err(Error::Unavailable);
         }
         let pipeline_layout = self
@@ -1401,13 +1438,40 @@ impl Device {
     /// compute stage, every binding of the module's interface with the matching kind.
     /// Equal requests share one id, and every creation is released on its own with
     /// [`Device::release_pipeline`]. The layout may be released before it.
-    #[allow(unsafe_code)]
     pub fn create_compute_pipeline(
         &mut self,
         layout: u64,
         module: impl Into<StageModule>,
     ) -> Result<u64, Error> {
+        let begun = self.begin_compute_pipeline(layout, module)?;
+        self.compile_here(begun)
+    }
+
+    /// Runs the job of a begun pipeline, if there is one, on this thread.
+    pub(super) fn compile_here(
+        &mut self,
+        (id, job): (u64, Option<PipelineJob>),
+    ) -> Result<u64, Error> {
+        // What became of it, the entry tells.
+        let _ = job.map(PipelineJob::run);
+        self.finish_pipeline(id).inspect_err(|_| {
+            self.release_pipeline(id);
+        })?;
+        Ok(id)
+    }
+
+    /// [`Self::create_compute_pipeline`] without the compilation: checks the request, gives
+    /// the pipeline its id and, unless an equal pipeline exists, a job that compiles it on
+    /// any thread. The pipeline can be used once [`Self::finish_pipeline`] accepted it. It
+    /// counts as live from now on, also while it compiles; giving its id back is safe at any
+    /// time.
+    pub fn begin_compute_pipeline(
+        &mut self,
+        layout: u64,
+        module: impl Into<StageModule>,
+    ) -> Result<(u64, Option<PipelineJob>), Error> {
         let module = module.into();
+        self.settle_pipelines();
         self.run(|d| {
             let interface = module.view();
             // A graphics stage given to the driver as a compute kernel is undefined
@@ -1437,9 +1501,14 @@ impl Device {
             let key = (layout, module);
             if let Some(id) = d.dispatch.pipeline_keys.get(&key).copied()
                 && let Some(pipeline) = d.dispatch.pipelines.get_mut(&id)
+                && !pipeline.made.failed()
             {
                 pipeline.life.acquire();
-                return Ok(id);
+                let job = PipelineJob::of(&d.gate, &pipeline.made, Kind::Compute, id);
+                if job.is_some() {
+                    pipeline.life.hold();
+                }
+                return Ok((id, job));
             }
             d.make_space(Table::Compute)?;
             d.dispatch.reserve_retirement()?;
@@ -1452,55 +1521,68 @@ impl Device {
                 .try_reserve(1)
                 .map_err(|_| Error::Memory(0))?;
             let id = next_id(&NEXT)?;
-            let module = &key.1;
-            let words = module.code();
-            let layout_raw = d.dispatch.raw_layout(layout)?;
-            // SAFETY: the words are a reviewed binary of the registry or were written by the
-            // admission from a validated module with its bounds checks (never the caller's);
-            // they declare the named entry point and only capabilities this device enabled.
-            // The layout is live in this device's table and fits the module's interface.
-            // The temporary shader module is destroyed once the pipeline exists or failed.
-            let raw = unsafe {
-                let shader = d.raw.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?;
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .layout(layout_raw)
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .module(shader)
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .name(module.name()),
-                    );
-                let made = d.raw.create_compute_pipelines(d.cache.raw, &[info], None);
-                d.raw.destroy_shader_module(shader, None);
-                match made {
-                    Ok(list) => *list
-                        .first()
-                        .ok_or(Error::Interface("the driver returned no pipeline"))?,
-                    Err((partial, e)) => {
-                        for p in partial {
-                            d.raw.destroy_pipeline(p, None);
-                        }
-                        return Err(Error::from(e));
-                    }
-                }
-            };
+            let raw = d.dispatch.raw_layout(layout)?;
+            let recipe = Recipe::Compute(key.1.clone());
+            let build = Build::new(Arc::clone(&d.raw), d.cache.raw, raw, recipe);
+            let made = Made::new(Arc::new(build));
+            let job = PipelineJob::of(&d.gate, &made, Kind::Compute, id);
             let module = key.1.clone();
+            let mut life = Life::new();
+            // The job, until it is dropped.
+            life.hold();
             d.dispatch.hold_pipeline_layout(layout);
             d.dispatch.pipeline_keys.insert(key, id);
             d.dispatch.pipelines.insert(
                 id,
                 Pipeline {
-                    raw,
+                    made,
                     layout,
                     module,
-                    life: Life::new(),
+                    life,
                 },
             );
-            Ok(id)
+            Ok((id, job))
         })
+    }
+
+    /// Whether a begun pipeline can be used now, or why its compilation failed. A failed one
+    /// keeps its id until it is released, and an equal request compiles again.
+    pub fn finish_pipeline(&mut self, id: u64) -> Result<(), Error> {
+        self.settle_pipelines();
+        self.run(|d| {
+            let made = match d.dispatch.pipelines.get(&id) {
+                Some(pipeline) => Some(&pipeline.made),
+                None => d.dispatch.render.made(id),
+            };
+            made.ok_or(Error::ForeignOwner)?.check()
+        })
+    }
+
+    /// Learns which jobs have ended since the last time: their pipelines become usable, or
+    /// go if nobody wants them any more, and the device is lost if one of them found out.
+    pub fn settle_pipelines(&mut self) {
+        let mut ended = std::mem::take(&mut self.ended);
+        self.gate.take_ended(&mut ended);
+        for (kind, id) in ended.drain(..) {
+            let made = match kind {
+                Kind::Compute => self.dispatch.pipelines.get_mut(&id).map(|p| &mut p.made),
+                Kind::Render => self.dispatch.render.made_mut(id),
+                Kind::Group => None,
+            };
+            if let Some(made) = made {
+                made.settle();
+                if made.lost() {
+                    self.lose();
+                }
+            }
+            self.dispatch.job_ended(kind, id);
+        }
+        self.ended = ended;
+    }
+
+    /// How many compilations have entered the driver so far, the private kernels included.
+    pub fn pipeline_builds(&self) -> u64 {
+        self.gate.builds()
     }
 
     /// A bind group: one resource for every binding of `layout`. Buffers must have the
@@ -1729,6 +1811,7 @@ impl Device {
         // Ids are unique among all objects, so only one table can know this one.
         self.dispatch.release(Kind::Compute, id);
         self.dispatch.release(Kind::Render, id);
+        self.settle_pipelines();
         self.retire_objects();
     }
 
@@ -2010,6 +2093,11 @@ impl Device {
         result
     }
 
+    /// The CPU time the last accepted stream took.
+    pub const fn submit_times(&self) -> SubmitTimes {
+        self.dispatch.times
+    }
+
     /// What the device allows layouts to declare.
     pub fn compute_limits(&self) -> ComputeLimits {
         ComputeLimits::from_vk(&self.adapter.props.limits)
@@ -2059,7 +2147,7 @@ impl Device {
                     self.dispatch
                         .pipelines
                         .get(&id)
-                        .filter(|p| p.life.named())
+                        .filter(|p| p.life.named() && p.made.ready().is_some())
                         .ok_or(Error::ForeignOwner)?;
                     pipeline = Some(id);
                 }
@@ -2271,7 +2359,8 @@ impl Device {
         // and come back whatever happens; only an accepted submission changes them.
         let mut textures = std::mem::take(&mut self.dispatch.textures);
         textures.begin();
-        let record = |textures: &mut texture::State| -> Result<(), Error> {
+        let record = |textures: &mut texture::State| -> Result<SubmitTimes, Error> {
+            let start = Instant::now();
             // Held until the swapchains know of the submission: a surface on another thread
             // may be retiring one of them.
             let mut queue = self.raw.queue();
@@ -2354,8 +2443,9 @@ impl Device {
                                 .pipelines
                                 .get(&id)
                                 .ok_or(Error::ForeignOwner)?;
+                            let raw = p.made.ready().ok_or(Error::ForeignOwner)?;
                             self.raw
-                                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.raw);
+                                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, raw);
                             pipeline = Some(id);
                         }
                         Command::Group {
@@ -2427,7 +2517,7 @@ impl Device {
                                 self.raw.cmd_bind_pipeline(
                                     cmd,
                                     vk::PipelineBindPoint::COMPUTE,
-                                    clamp_pipeline.raw,
+                                    clamp_pipeline.made.ready().ok_or(Error::ForeignOwner)?,
                                 );
                                 self.raw.cmd_bind_descriptor_sets(
                                     cmd,
@@ -2450,7 +2540,7 @@ impl Device {
                                 self.raw.cmd_bind_pipeline(
                                     cmd,
                                     vk::PipelineBindPoint::COMPUTE,
-                                    p.raw,
+                                    p.made.ready().ok_or(Error::ForeignOwner)?,
                                 );
                                 args = Some((scratch, at));
                                 used = used.saturating_add(1);
@@ -2543,15 +2633,21 @@ impl Device {
                     .wait_dst_stage_mask(&gates.stages)
                     .signal_semaphores(&gates.signals)
                     .push_next(&mut timeline);
+                let recorded = Instant::now();
                 self.raw
                     .queue_submit(queue.raw, &[info], vk::Fence::null())?;
+                let times = SubmitTimes {
+                    record: recorded.saturating_duration_since(start),
+                    queue: recorded.elapsed(),
+                };
                 textures.gates.passed(&mut queue, index);
+                Ok(times)
             }
-            Ok(())
         };
         let recorded = record(&mut textures);
-        if recorded.is_ok() {
+        if let Ok(times) = recorded {
             textures.commit(index);
+            self.dispatch.times = times;
         }
         self.dispatch.textures = textures;
         if let Err(e) = recorded {
@@ -2638,6 +2734,50 @@ impl Device {
             }
         }
         Ok(())
+    }
+}
+
+/// Compiles an admitted or reviewed kernel. Runs on any thread, inside the gate.
+#[allow(unsafe_code)]
+pub(super) fn compile(
+    r: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    module: &StageModule,
+) -> Result<vk::Pipeline, Error> {
+    let words = module.code();
+    // SAFETY: the words are a reviewed binary of the registry or were written by the
+    // admission from a validated module with its bounds checks (never the caller's);
+    // they declare the named entry point and only capabilities this device enabled.
+    // The layout fits the module's interface and is live: the table entry keeps it while a
+    // job may run, and the device's teardown waits for jobs inside the driver. The driver
+    // synchronizes the cache itself.
+    // The temporary shader module is destroyed once the pipeline exists or failed.
+    unsafe {
+        let shader =
+            r.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+        let info = vk::ComputePipelineCreateInfo::default()
+            .layout(layout)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .module(shader)
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .name(module.name()),
+            );
+        let made = r.create_compute_pipelines(cache, &[info], None);
+        r.destroy_shader_module(shader, None);
+        match made {
+            Ok(list) => list
+                .first()
+                .copied()
+                .ok_or(Error::Interface("the driver returned no pipeline")),
+            Err((partial, e)) => {
+                for p in partial {
+                    r.destroy_pipeline(p, None);
+                }
+                Err(Error::from(e))
+            }
+        }
     }
 }
 

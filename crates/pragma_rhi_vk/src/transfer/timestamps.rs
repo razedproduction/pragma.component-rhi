@@ -133,11 +133,9 @@ impl State {
         query: u32,
     ) {
         if let Some(pool) = self.pools.get(slot as usize) {
-            let stage = if query & 1 == 0 {
-                vk::PipelineStageFlags::TOP_OF_PIPE
-            } else {
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE
-            };
+            // At the top of the pipe the first of a pair would run ahead of the work before it,
+            // and a short pass would seem to take the end of a long one (#80).
+            let stage = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
             // SAFETY: the caller guarantees the recording state; the query is inside the
             // pool and was reset earlier in this command buffer.
             unsafe { r.cmd_write_timestamp(cmd, stage, pool.raw, query) }

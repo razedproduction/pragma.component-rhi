@@ -10,7 +10,11 @@
 //!   as WGSL defines it;
 //! - `OpConvertFToS` and `OpConvertFToU` of a value out of range is undefined behaviour: naga
 //!   clamps with `FClamp`, whose result for a NaN is undefined, so a NaN becomes zero first.
-//!   The test for it reads the bits, because `x != x` may be folded away.
+//!   The test for it reads the bits, because `x != x` may be folded away;
+//! - where the device checks texel loads itself ([`ImageLoadGuard::Device`]), it does not vouch
+//!   for the mip level, whose texels are poison if it does not exist: such a load goes to a
+//!   coordinate outside level zero instead, which reads zero. A level that is constant zero
+//!   always exists and costs nothing.
 //!
 //! It also corrects what naga's validator lets through and its writer gets wrong
 //! (found by `mutants.rs` of the facade):
@@ -19,6 +23,8 @@
 //!   empty case gets a body;
 //! - a barrier over no memory becomes one over workgroup memory, which is stronger;
 //! - a vector composed of a named constant vector is composed of its components;
+//! - a texel load that naga clamps gets signed coordinates of the same bits, because naga
+//!   subtracts a signed one from the size, whatever the coordinates are;
 //! - an array whose elements overlap, a constant vector that would need the same decomposition,
 //!   and a loop whose continuing block reads a value that a `continue` skipped, or discards,
 //!   are refused.
@@ -31,7 +37,7 @@ use naga::{
     Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner, VectorSize,
 };
 
-use super::{MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, refuse};
+use super::{ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, refuse};
 
 const INTERNAL: &str = "the module refers to something it does not contain";
 
@@ -84,6 +90,7 @@ pub(super) fn subset(module: &Module) -> Result<(), Rejection> {
 pub(super) fn rewrite(
     module: &Module,
     info: &naga::valid::ModuleInfo,
+    guard: ImageLoadGuard,
 ) -> Result<Module, Rejection> {
     check_expansion(module)?;
     let mut memory = 0u32;
@@ -96,7 +103,7 @@ pub(super) fn rewrite(
     }
     let mut whole_workgroup_array = false;
     for (handle, function) in module.functions.iter() {
-        let new = Rewriter::new(module, function, &info[handle], &mut memory)?
+        let new = Rewriter::new(module, function, &info[handle], guard, &mut memory)?
             .run(&mut whole_workgroup_array)?;
         out.functions.append(new, Span::UNDEFINED);
     }
@@ -105,6 +112,7 @@ pub(super) fn rewrite(
             module,
             &entry.function,
             info.get_entry_point(index),
+            guard,
             &mut memory,
         )?
         .run(&mut whole_workgroup_array)?;
@@ -272,6 +280,66 @@ fn is_constant_vector(module: &Module, expr: Handle<Expression>) -> bool {
         .is_ok_and(|ty| matches!(ty.inner, TypeInner::Vector { .. }))
 }
 
+/// Whether an integer is zero for certain: a literal, or a part of constants put together, as
+/// Slang writes `Load(int3(at, 0))`.
+fn is_zero(module: &Module, function: &Function, expr: Handle<Expression>) -> bool {
+    // An expression refers to earlier ones, so the walk ends; it follows one operand at a time.
+    let (mut global, mut at) = (false, expr);
+    // The component looked for, once a vector was entered.
+    let mut wanted = None;
+    loop {
+        let arena = if global {
+            &module.global_expressions
+        } else {
+            &function.expressions
+        };
+        let Ok(expr) = arena.try_get(at) else {
+            return false;
+        };
+        match expr {
+            Expression::Literal(Literal::I32(0) | Literal::U32(0)) => return wanted.is_none(),
+            // Any part of a zero is one. Its type was validated.
+            Expression::ZeroValue(_) => return true,
+            Expression::Constant(constant) => match module.constants.try_get(*constant) {
+                Ok(constant) => (global, at) = (true, constant.init),
+                Err(_) => return false,
+            },
+            Expression::As {
+                expr,
+                kind: ScalarKind::Sint | ScalarKind::Uint,
+                convert: None | Some(4),
+            } => at = *expr,
+            Expression::AccessIndex { base, index } if wanted.is_none() => {
+                (at, wanted) = (*base, Some(*index));
+            }
+            Expression::Splat { value, .. } if wanted.is_some() => (at, wanted) = (*value, None),
+            Expression::Compose { ty, components } => {
+                let Some(mut index) = wanted else {
+                    return false;
+                };
+                let size = module.types.get_handle(*ty).ok();
+                let Some(size) = size.and_then(|ty| vector_size(&ty.inner)) else {
+                    return false;
+                };
+                // A vector may be made of shorter ones. Then only its last component is found,
+                // which is where Slang puts the level.
+                if components.len() != size as usize {
+                    if index.saturating_add(1) != size as u32 {
+                        return false;
+                    }
+                    let last = components.len().saturating_sub(1);
+                    index = u32::try_from(last).unwrap_or(u32::MAX);
+                }
+                let Some(component) = components.get(index as usize) else {
+                    return false;
+                };
+                (at, wanted) = (*component, None);
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Elements and members may not overlap or leave their array or structure. naga checks neither
 /// an array's stride against its element nor the sum of an offset and a size for overflow. A
 /// type out of range is left to its validator.
@@ -329,6 +397,15 @@ struct Rewriter<'a> {
     magnitude: Handle<Expression>,
     infinity: Handle<Expression>,
     zero: Handle<Expression>,
+    guard: ImageLoadGuard,
+    /// For loads whose level the shader has to check, if there are any.
+    levels: Option<LevelLiterals>,
+}
+
+/// Level zero and a coordinate no image has, signed and unsigned.
+struct LevelLiterals {
+    zero: [Handle<Expression>; 2],
+    outside: [Handle<Expression>; 2],
 }
 
 type Expr = Handle<Expression>;
@@ -338,6 +415,7 @@ impl<'a> Rewriter<'a> {
         module: &'a Module,
         old: &'a Function,
         info: &'a naga::valid::FunctionInfo,
+        guard: ImageLoadGuard,
         memory: &mut u32,
     ) -> Result<Self, Rejection> {
         for (_, var) in old.local_variables.iter() {
@@ -351,6 +429,20 @@ impl<'a> Rewriter<'a> {
             literal(Literal::U32(0x7f80_0000)),
             literal(Literal::F32(0.0)),
         );
+        let unknown = |(_, e): (_, &Expression)| {
+            matches!(e, Expression::ImageLoad { level: Some(level), .. }
+                if !is_zero(module, old, *level))
+        };
+        let levels =
+            (guard == ImageLoadGuard::Device && old.expressions.iter().any(unknown)).then(|| {
+                LevelLiterals {
+                    zero: [literal(Literal::I32(0)), literal(Literal::U32(0))],
+                    outside: [
+                        literal(Literal::I32(i32::MAX)),
+                        literal(Literal::U32(i32::MAX.unsigned_abs())),
+                    ],
+                }
+            });
         Ok(Self {
             module,
             old,
@@ -364,6 +456,8 @@ impl<'a> Rewriter<'a> {
             magnitude,
             infinity,
             zero,
+            guard,
+            levels,
         })
     }
 
@@ -494,6 +588,76 @@ impl<'a> Rewriter<'a> {
             accept,
             reject: value,
         })
+    }
+
+    /// The same bits as a signed integer.
+    fn signed(&mut self, old: Expr, new: Expr) -> Expr {
+        if self.type_of(old).scalar_kind() == Some(ScalarKind::Sint) {
+            return new;
+        }
+        self.add(Expression::As {
+            expr: new,
+            kind: ScalarKind::Sint,
+            convert: None,
+        })
+    }
+
+    /// The coordinate and level of a load where the device checks everything but the level: a
+    /// level the image lacks becomes a coordinate outside level zero.
+    fn existing_level(
+        &mut self,
+        image: Expr,
+        old_coordinate: Expr,
+        coordinate: Expr,
+        old_level: Expr,
+        level: Expr,
+    ) -> (Expr, Expr) {
+        let Some(LevelLiterals {
+            zero: [zero_signed, zero_unsigned],
+            outside: [outside_signed, outside_unsigned],
+        }) = self.levels
+        else {
+            return (coordinate, level);
+        };
+        let signed = |ty: &TypeInner| ty.scalar_kind() == Some(ScalarKind::Sint);
+        let (bits, zero) = if signed(self.type_of(old_level)) {
+            // A negative level is a large unsigned one.
+            let bits = self.add(Expression::As {
+                expr: level,
+                kind: ScalarKind::Uint,
+                convert: None,
+            });
+            (bits, zero_signed)
+        } else {
+            (level, zero_unsigned)
+        };
+        let ty = self.type_of(old_coordinate);
+        let (size, outside) = (
+            vector_size(ty),
+            if signed(ty) {
+                outside_signed
+            } else {
+                outside_unsigned
+            },
+        );
+        let levels = self.add(Expression::ImageQuery {
+            image,
+            query: naga::ImageQuery::NumLevels,
+        });
+        let exists = self.binary(BinaryOperator::Less, bits, levels);
+        let outside = self.splat(outside, size);
+        let every = self.splat(exists, size);
+        let coordinate = self.add(Expression::Select {
+            condition: every,
+            accept: coordinate,
+            reject: outside,
+        });
+        let level = self.add(Expression::Select {
+            condition: exists,
+            accept: level,
+            reject: zero,
+        });
+        (coordinate, level)
     }
 
     /// Whether every component of a constant offset is within what Vulkan guarantees.
@@ -660,13 +824,33 @@ impl<'a> Rewriter<'a> {
                 array_index,
                 sample: None,
                 level,
-            } => E::ImageLoad {
-                image: self.at(image)?,
-                coordinate: self.at(coordinate)?,
-                array_index: self.option(array_index)?,
-                sample: None,
-                level: self.option(level)?,
-            },
+            } => {
+                let new_image = self.at(image)?;
+                let mut new_coordinate = self.at(coordinate)?;
+                let array_index = self.option(array_index)?;
+                let mut new_level = self.option(level)?;
+                if let (Some(old), Some(new)) = (level, new_level)
+                    && !is_zero(self.module, self.old, old)
+                {
+                    let (at, level) =
+                        self.existing_level(new_image, coordinate, new_coordinate, old, new);
+                    new_coordinate = at;
+                    new_level = Some(level);
+                }
+                if self.guard == ImageLoadGuard::Clamp {
+                    new_coordinate = self.signed(coordinate, new_coordinate);
+                    if let (Some(old), Some(new)) = (level, new_level) {
+                        new_level = Some(self.signed(old, new));
+                    }
+                }
+                E::ImageLoad {
+                    image: new_image,
+                    coordinate: new_coordinate,
+                    array_index,
+                    sample: None,
+                    level: new_level,
+                }
+            }
             E::ImageQuery { image, query } => E::ImageQuery {
                 image: self.at(image)?,
                 query: match query {

@@ -14,7 +14,7 @@ use crate::backend::{ComputePipelineObj, RenderPipelineObj};
 use crate::pipeline::{
     ComputeKey, ComputePipelineInfo, PipelineMeta, RenderKey, RenderPipelineInfo,
 };
-use crate::{PipelineLayout, RhiError};
+use crate::{PipelineLayout, RhiError, ShaderModule};
 
 enum State<O> {
     /// Served from the pipeline cache: nothing to compile.
@@ -23,9 +23,16 @@ enum State<O> {
     Taken,
 }
 
+/// The handles a pipeline was requested with. Any of them may be gone when it arrives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sources {
+    pub(crate) layout: PipelineLayout,
+    pub(crate) modules: [Option<ShaderModule>; 2],
+}
+
 /// What a finished compilation installs on the device.
 pub(crate) struct Finished<K, I, O> {
-    pub(crate) layout: PipelineLayout,
+    pub(crate) sources: Sources,
     pub(crate) key: K,
     pub(crate) info: I,
     pub(crate) obj: O,
@@ -34,28 +41,28 @@ pub(crate) struct Finished<K, I, O> {
 }
 
 pub(crate) struct Pending<K, I, O> {
-    layout: PipelineLayout,
+    sources: Sources,
     parts: Option<(K, I)>,
     state: State<O>,
 }
 
 impl<K, I, O> Pending<K, I, O> {
-    pub(crate) const fn cached(layout: PipelineLayout, key: K, info: I, obj: O) -> Self {
+    pub(crate) const fn cached(sources: Sources, key: K, info: I, obj: O) -> Self {
         Self {
-            layout,
+            sources,
             parts: Some((key, info)),
             state: State::Cached(obj),
         }
     }
 
     pub(crate) const fn compiling(
-        layout: PipelineLayout,
+        sources: Sources,
         key: K,
         info: I,
         task: AsyncHandle<Result<O, RhiError>>,
     ) -> Self {
         Self {
-            layout,
+            sources,
             parts: Some((key, info)),
             state: State::Compiling(task),
         }
@@ -113,7 +120,7 @@ impl<K, I, O> Pending<K, I, O> {
             .take()
             .ok_or(RhiError::Task(AsyncError::Consumed))?;
         Ok(Finished {
-            layout: self.layout,
+            sources: self.sources,
             key,
             info,
             obj,
@@ -125,7 +132,7 @@ impl<K, I, O> Pending<K, I, O> {
 impl<K, I, O> fmt::Debug for Pending<K, I, O> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pending")
-            .field("layout", &self.layout)
+            .field("layout", &self.sources.layout)
             .field("ready", &self.is_ready())
             .finish_non_exhaustive()
     }
