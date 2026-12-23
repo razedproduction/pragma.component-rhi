@@ -111,14 +111,14 @@ const fn component(component: BlendComponent) -> vk::BlendComponentSpec {
     }
 }
 
-/// Builds the pipeline of a validated key.
+/// Begins the pipeline of a validated key: all but the compilation.
 pub(super) fn pipeline(
     d: &mut vk::Device,
     layout: u64,
     vertex: vk::StageModule,
     fragment: Option<vk::StageModule>,
     key: &RenderKey,
-) -> Result<u64, RhiError> {
+) -> Result<(u64, Option<vk::PipelineJob>), RhiError> {
     let small = |value: u64| {
         u32::try_from(value).map_err(|_| RhiError::NativeUnsupported("vertex layout over 4 GiB"))
     };
@@ -201,7 +201,7 @@ pub(super) fn pipeline(
     spec.samples = key.multisample.count;
     spec.sample_mask = u32::try_from(key.multisample.mask & u64::from(u32::MAX)).unwrap_or(0);
     spec.alpha_to_coverage = key.multisample.alpha_to_coverage_enabled;
-    d.create_render_pipeline(&spec).map_err(native_error)
+    d.begin_render_pipeline(&spec).map_err(native_error)
 }
 
 const fn aspect<V: Copy>(ops: Operations<V>) -> vk::AspectOps<V> {

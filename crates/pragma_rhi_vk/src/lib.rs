@@ -24,6 +24,7 @@ pub use transfer::dispatch::{
     INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_GROUPS, MAX_INDIRECT, MAX_OBJECTS,
     MAX_OFFSETS, Stages,
 };
+pub use transfer::jobs::PipelineJob;
 pub use transfer::limits::DeviceLimits;
 pub use transfer::present::{
     AlphaKind, Frame, Instance, PresentModeKind, Surface, SurfaceConfig, SurfaceFault,

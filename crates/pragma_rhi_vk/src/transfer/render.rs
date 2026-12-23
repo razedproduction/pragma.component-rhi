@@ -3,7 +3,8 @@
 //! `Device::plan_pass`, before anything is recorded; cached render passes and framebuffers
 //! live until teardown, eviction or the release of a view they use.
 use super::dispatch::{Bound, BoundSets, Command, Table};
-use super::lifetime::Life;
+use super::jobs::{self, Build, Made, PipelineJob};
+use super::lifetime::{Kind, Life};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
 use super::{Device, Error, IdMap, NEXT, next_id};
 use crate::admit::StageModule;
@@ -496,7 +497,7 @@ struct Signature {
 }
 
 struct Pipeline {
-    raw: vk::Pipeline,
+    made: Made,
     /// Shared with the table that finds the pipeline.
     key: Arc<PipelineKey>,
     signature: Signature,
@@ -596,10 +597,22 @@ impl State {
     }
 
     /// Takes a pipeline out of the tables, to be destroyed: the object and its layout.
-    pub(super) fn remove_pipeline(&mut self, id: u64) -> Option<(vk::Pipeline, u64)> {
+    /// Every job of it has ended, so an object it made was settled.
+    pub(super) fn remove_pipeline(&mut self, id: u64) -> Option<(Option<vk::Pipeline>, u64)> {
         let pipeline = self.pipelines.remove(&id)?;
-        self.pipeline_keys.remove(&pipeline.key);
-        Some((pipeline.raw, pipeline.key.layout))
+        // A failed one may have a successor.
+        if self.pipeline_keys.get(&pipeline.key) == Some(&id) {
+            self.pipeline_keys.remove(&pipeline.key);
+        }
+        Some((pipeline.made.ready(), pipeline.key.layout))
+    }
+
+    pub(super) fn made(&self, id: u64) -> Option<&Made> {
+        self.pipelines.get(&id).map(|p| &p.made)
+    }
+
+    pub(super) fn made_mut(&mut self, id: u64) -> Option<&mut Made> {
+        self.pipelines.get_mut(&id).map(|p| &mut p.made)
     }
 
     /// Teardown after the device drained.
@@ -615,8 +628,10 @@ impl State {
             for (_, p) in self.passes.drain() {
                 r.destroy_render_pass(p.raw, None);
             }
-            for (_, p) in self.pipelines.drain() {
-                r.destroy_pipeline(p.raw, None);
+            for (_, mut p) in self.pipelines.drain() {
+                // Jobs have left the driver, but the device may not have heard of all.
+                p.made.settle();
+                r.destroy_pipeline(p.made.ready().unwrap_or_default(), None);
             }
         }
     }
@@ -709,7 +724,18 @@ impl Device {
     /// is released on its own with [`Device::release_pipeline`]. The layout may be released
     /// before it.
     pub fn create_render_pipeline(&mut self, spec: &RenderPipelineSpec<'_>) -> Result<u64, Error> {
-        self.run(|d| d.build_render_pipeline(spec))
+        let begun = self.begin_render_pipeline(spec)?;
+        self.compile_here(begun)
+    }
+
+    /// [`Self::create_render_pipeline`] without the compilation; see
+    /// [`Self::begin_compute_pipeline`](Device::begin_compute_pipeline).
+    pub fn begin_render_pipeline(
+        &mut self,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> Result<(u64, Option<PipelineJob>), Error> {
+        self.settle_pipelines();
+        self.run(|d| d.enter_render_pipeline(spec))
     }
 
     /// Appends the start of a pass to the recorded stream; [`Command::EndPass`] closes it.
@@ -939,8 +965,11 @@ impl Device {
         Ok(signature)
     }
 
-    #[allow(unsafe_code)]
-    fn build_render_pipeline(&mut self, spec: &RenderPipelineSpec<'_>) -> Result<u64, Error> {
+    /// Checks the request and gives it a place in the table.
+    fn enter_render_pipeline(
+        &mut self,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> Result<(u64, Option<PipelineJob>), Error> {
         // Vertex and index ranges are bounded against the buffers as far as the CPU sees
         // them; index values are covered only by the device's robust access.
         if !self.adapter.robust {
@@ -974,10 +1003,15 @@ impl Device {
         };
         let state = &mut self.dispatch.render;
         if let Some(id) = state.pipeline_keys.get(&key).copied()
-            && let Some(life) = state.pipeline_life(id)
+            && let Some(pipeline) = state.pipelines.get_mut(&id)
+            && !pipeline.made.failed()
         {
-            life.acquire();
-            return Ok(id);
+            pipeline.life.acquire();
+            let job = PipelineJob::of(&self.gate, &pipeline.made, Kind::Render, id);
+            if job.is_some() {
+                pipeline.life.hold();
+            }
+            return Ok((id, job));
         }
         self.make_space(Table::Render)?;
         self.dispatch.reserve_retirement()?;
@@ -992,297 +1026,37 @@ impl Device {
             .map_err(|_| Error::Memory(0))?;
         let id = next_id(&NEXT)?;
         let layout = self.dispatch.raw_layout(spec.layout)?;
-        let compatible = self.create_pass(&compatible_key(&signature))?;
-        let made = self.compile(spec, layout, compatible);
-        // SAFETY: only pipeline creation used this temporary pass and it has returned.
-        unsafe { self.raw.destroy_render_pass(compatible, None) };
-        let raw = made?;
         let key = Arc::new(key);
+        let recipe = Recipe {
+            key: Arc::clone(&key),
+            signature,
+            independent_blend: self.adapter.independent_blend,
+        };
+        let build = Build::new(
+            Arc::clone(&self.raw),
+            self.cache.raw,
+            layout,
+            jobs::Recipe::Render(recipe),
+        );
+        let made = Made::new(Arc::new(build));
+        let job = PipelineJob::of(&self.gate, &made, Kind::Render, id);
+        let mut life = Life::new();
+        // The job, until it is dropped.
+        life.hold();
         self.dispatch.hold_pipeline_layout(spec.layout);
         let state = &mut self.dispatch.render;
         state.pipeline_keys.insert(Arc::clone(&key), id);
         state.pipelines.insert(
             id,
             Pipeline {
-                raw,
+                made,
                 key,
                 signature,
-                life: Life::new(),
+                life,
             },
         );
-        Ok(id)
+        Ok((id, job))
     }
-
-    #[allow(unsafe_code)]
-    fn compile(
-        &self,
-        spec: &RenderPipelineSpec<'_>,
-        layout: vk::PipelineLayout,
-        pass: vk::RenderPass,
-    ) -> Result<vk::Pipeline, Error> {
-        let bindings: Vec<_> = (0u32..)
-            .zip(spec.buffers)
-            .map(|(binding, b)| {
-                vk::VertexInputBindingDescription::default()
-                    .binding(binding)
-                    .stride(b.stride)
-                    .input_rate(if b.instance {
-                        vk::VertexInputRate::INSTANCE
-                    } else {
-                        vk::VertexInputRate::VERTEX
-                    })
-            })
-            .collect();
-        let attributes: Vec<_> = (0u32..)
-            .zip(spec.buffers)
-            .flat_map(|(binding, b)| {
-                b.attributes.iter().map(move |a| {
-                    vk::VertexInputAttributeDescription::default()
-                        .binding(binding)
-                        .location(a.location)
-                        .format(a.format.vk())
-                        .offset(a.offset)
-                })
-            })
-            .collect();
-        let vertex = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attributes);
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(spec.topology.vk())
-            .primitive_restart_enable(spec.strip_wide.is_some());
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .line_width(1.0)
-            .front_face(if spec.clockwise {
-                vk::FrontFace::CLOCKWISE
-            } else {
-                vk::FrontFace::COUNTER_CLOCKWISE
-            })
-            .cull_mode(match spec.cull_front {
-                None => vk::CullModeFlags::NONE,
-                Some(true) => vk::CullModeFlags::FRONT,
-                Some(false) => vk::CullModeFlags::BACK,
-            });
-        let biased =
-            |d: &DepthStateSpec| d.bias_constant != 0 || f32::from_bits(d.bias_slope) != 0.0;
-        if let Some(d) = spec.depth.filter(biased) {
-            raster = raster
-                .depth_bias_enable(true)
-                .depth_bias_constant_factor(d.bias_constant as f32)
-                .depth_bias_slope_factor(f32::from_bits(d.bias_slope))
-                .depth_bias_clamp(f32::from_bits(d.bias_clamp));
-        }
-        let mask = [spec.sample_mask];
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(samples_flag(spec.samples))
-            .sample_mask(&mask)
-            .alpha_to_coverage_enable(spec.alpha_to_coverage);
-        let mut test = vk::PipelineDepthStencilStateCreateInfo::default();
-        if let Some(d) = spec.depth {
-            let face = |f: StencilFaceSpec| {
-                vk::StencilOpState::default()
-                    .compare_op(compare_op(f.compare))
-                    .fail_op(f.fail.vk())
-                    .depth_fail_op(f.depth_fail.vk())
-                    .pass_op(f.pass.vk())
-                    .compare_mask(d.read_mask)
-                    .write_mask(d.write_mask)
-            };
-            test = test
-                .depth_test_enable(d.write || d.compare != Compare::Always)
-                .depth_write_enable(d.write)
-                .depth_compare_op(compare_op(d.compare))
-                .stencil_test_enable(d.uses_stencil())
-                .front(face(d.front))
-                .back(face(d.back));
-        }
-        // One state per color attachment of the subpass, which `create_pass` counts alike.
-        let targets = spec
-            .targets
-            .get(..color_count(spec.targets))
-            .ok_or(Error::Invalid)?;
-        let mut blend: Vec<_> = targets
-            .iter()
-            .map(|target| target.map_or_else(Default::default, blend_state))
-            .collect();
-        // Without independent blending every state must be equal, gaps included.
-        if !self.adapter.independent_blend
-            && let Some(at) = targets.iter().position(Option::is_some)
-            && let Some(first) = blend.get(at).copied()
-        {
-            blend.iter_mut().for_each(|b| *b = first);
-        }
-        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::BLEND_CONSTANTS,
-        ]);
-        let words = [
-            Some(spec.vertex.code()),
-            spec.fragment.as_ref().map(StageModule::code),
-        ];
-        let names = [
-            spec.vertex.name(),
-            spec.fragment.as_ref().map_or(c"main", StageModule::name),
-        ];
-        let mut modules = [vk::ShaderModule::null(); 2];
-        // SAFETY: the words are reviewed registry binaries, or were written by the admission
-        // from validated modules with their bounds checks (never the caller's); their stage,
-        // capabilities, bindings, inputs and outputs were checked against this layout, the vertex buffers
-        // and the targets; the layout and the compatible render pass are live. Every borrowed
-        // array lives through the calls, and the temporary shader modules (null when unused)
-        // are destroyed once the pipeline exists or failed.
-        unsafe {
-            let made = (|| -> Result<vk::Pipeline, Error> {
-                for (slot, words) in modules.iter_mut().zip(&words) {
-                    if let Some(words) = words {
-                        *slot = self.raw.create_shader_module(
-                            &vk::ShaderModuleCreateInfo::default().code(words),
-                            None,
-                        )?;
-                    }
-                }
-                let [vs, fs] = modules;
-                let [vertex_name, fragment_name] = names;
-                let stage = |module, kind, name| {
-                    vk::PipelineShaderStageCreateInfo::default()
-                        .module(module)
-                        .stage(kind)
-                        .name(name)
-                };
-                let both = [
-                    stage(vs, vk::ShaderStageFlags::VERTEX, vertex_name),
-                    stage(fs, vk::ShaderStageFlags::FRAGMENT, fragment_name),
-                ];
-                let stages = both
-                    .get(..if spec.fragment.is_some() { 2 } else { 1 })
-                    .ok_or(Error::Invalid)?;
-                let info = vk::GraphicsPipelineCreateInfo::default()
-                    .layout(layout)
-                    .render_pass(pass)
-                    .stages(stages)
-                    .vertex_input_state(&vertex)
-                    .input_assembly_state(&assembly)
-                    .viewport_state(&viewport)
-                    .rasterization_state(&raster)
-                    .multisample_state(&multisample)
-                    .depth_stencil_state(&test)
-                    .color_blend_state(&blending)
-                    .dynamic_state(&dynamic);
-                match self
-                    .raw
-                    .create_graphics_pipelines(self.cache.raw, &[info], None)
-                {
-                    Ok(list) => list
-                        .first()
-                        .copied()
-                        .ok_or(Error::Interface("the driver returned no pipeline")),
-                    Err((partial, e)) => {
-                        for p in partial {
-                            self.raw.destroy_pipeline(p, None);
-                        }
-                        Err(Error::from(e))
-                    }
-                }
-            })();
-            for module in modules {
-                self.raw.destroy_shader_module(module, None);
-            }
-            made
-        }
-    }
-
-    /// One subpass over the attachments of `key`. The stream's own barriers order it, so it
-    /// declares no dependencies and moves no layouts.
-    #[allow(unsafe_code)]
-    fn create_pass(&self, key: &PassKey) -> Result<vk::RenderPass, Error> {
-        use vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout};
-        let load = |clear| if clear { Load::CLEAR } else { Load::LOAD };
-        let store = |keep| if keep { Store::STORE } else { Store::DONT_CARE };
-        let color = Layout::COLOR_ATTACHMENT_OPTIMAL;
-        let unused = vk::AttachmentReference::default()
-            .attachment(vk::ATTACHMENT_UNUSED)
-            .layout(color);
-        let mut attachments = Vec::new();
-        let mut colors = [unused; MAX_COLOR];
-        let mut resolves = [unused; MAX_COLOR];
-        let samples = samples_flag(key.samples);
-        let plain = |format, samples, layout| {
-            vk::AttachmentDescription::default()
-                .format(format)
-                .samples(samples)
-                .load_op(Load::DONT_CARE)
-                .store_op(Store::STORE)
-                .stencil_load_op(Load::DONT_CARE)
-                .stencil_store_op(Store::DONT_CARE)
-                .initial_layout(layout)
-                .final_layout(layout)
-        };
-        let next = |list: &Vec<vk::AttachmentDescription>| {
-            u32::try_from(list.len()).map_err(|_| Error::Invalid)
-        };
-        for (slot, reference) in key.colors.iter().zip(&mut colors) {
-            if let Some((format, clear, keep, _)) = slot {
-                *reference = unused.attachment(next(&attachments)?);
-                attachments.push(
-                    plain(*format, samples, color)
-                        .load_op(load(*clear))
-                        .store_op(store(*keep)),
-                );
-            }
-        }
-        for (slot, reference) in key.colors.iter().zip(&mut resolves) {
-            if let Some((format, _, _, true)) = slot {
-                *reference = unused.attachment(next(&attachments)?);
-                attachments.push(plain(*format, vk::SampleCountFlags::TYPE_1, color));
-            }
-        }
-        let depth_layout = Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        let mut depth = None;
-        if let Some((format, [depth_clear, depth_store, stencil_clear, stencil_store])) = key.depth
-        {
-            depth = Some(
-                vk::AttachmentReference::default()
-                    .attachment(next(&attachments)?)
-                    .layout(depth_layout),
-            );
-            attachments.push(
-                plain(format, samples, depth_layout)
-                    .load_op(load(depth_clear))
-                    .store_op(store(depth_store))
-                    .stencil_load_op(load(stencil_clear))
-                    .stencil_store_op(store(stencil_store)),
-            );
-        }
-        let used = color_count(&key.colors);
-        let mut subpass = vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(colors.get(..used).ok_or(Error::Invalid)?);
-        if key.colors.iter().flatten().any(|c| c.3) {
-            subpass = subpass.resolve_attachments(resolves.get(..used).ok_or(Error::Invalid)?);
-        }
-        if let Some(depth) = &depth {
-            subpass = subpass.depth_stencil_attachment(depth);
-        }
-        let subpasses = [subpass];
-        // SAFETY: formats and sample counts come from live images or from targets checked
-        // against the device; references index the attachment array; all borrowed arrays
-        // live through the call.
-        Ok(unsafe {
-            self.raw.create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&attachments)
-                    .subpasses(&subpasses),
-                None,
-            )
-        }?)
-    }
-
     /// Checks one pass and the commands up to its end; returns how many commands it took.
     /// Fills the plan the recording follows.
     pub(super) fn plan_pass(
@@ -1330,7 +1104,7 @@ impl Device {
                         .render
                         .pipelines
                         .get(&id)
-                        .filter(|p| p.life.named())
+                        .filter(|p| p.life.named() && p.made.ready().is_some())
                         .ok_or(Error::ForeignOwner)?;
                     check_compatible(pipeline, &targets.signature, spec.depth.as_ref())?;
                     state.pipeline = Some(id);
@@ -1769,7 +1543,7 @@ impl Device {
                     .passes
                     .try_reserve(1)
                     .map_err(|_| Error::Memory(0))?;
-                let raw = self.create_pass(&planned.pass)?;
+                let raw = create_pass(&self.raw, &planned.pass)?;
                 self.dispatch.render.passes.insert(
                     planned.pass,
                     Cached {
@@ -1907,6 +1681,287 @@ impl Device {
         };
         self.dispatch.render.clamp = Some(clamp);
         Ok(clamp)
+    }
+}
+
+/// One subpass over the attachments of `key`. The stream's own barriers order it, so it
+/// declares no dependencies and moves no layouts.
+#[allow(unsafe_code)]
+fn create_pass(r: &ash::Device, key: &PassKey) -> Result<vk::RenderPass, Error> {
+    use vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout};
+    let load = |clear| if clear { Load::CLEAR } else { Load::LOAD };
+    let store = |keep| if keep { Store::STORE } else { Store::DONT_CARE };
+    let color = Layout::COLOR_ATTACHMENT_OPTIMAL;
+    let unused = vk::AttachmentReference::default()
+        .attachment(vk::ATTACHMENT_UNUSED)
+        .layout(color);
+    let mut attachments = Vec::new();
+    let mut colors = [unused; MAX_COLOR];
+    let mut resolves = [unused; MAX_COLOR];
+    let samples = samples_flag(key.samples);
+    let plain = |format, samples, layout| {
+        vk::AttachmentDescription::default()
+            .format(format)
+            .samples(samples)
+            .load_op(Load::DONT_CARE)
+            .store_op(Store::STORE)
+            .stencil_load_op(Load::DONT_CARE)
+            .stencil_store_op(Store::DONT_CARE)
+            .initial_layout(layout)
+            .final_layout(layout)
+    };
+    let next = |list: &Vec<vk::AttachmentDescription>| {
+        u32::try_from(list.len()).map_err(|_| Error::Invalid)
+    };
+    for (slot, reference) in key.colors.iter().zip(&mut colors) {
+        if let Some((format, clear, keep, _)) = slot {
+            *reference = unused.attachment(next(&attachments)?);
+            attachments.push(
+                plain(*format, samples, color)
+                    .load_op(load(*clear))
+                    .store_op(store(*keep)),
+            );
+        }
+    }
+    for (slot, reference) in key.colors.iter().zip(&mut resolves) {
+        if let Some((format, _, _, true)) = slot {
+            *reference = unused.attachment(next(&attachments)?);
+            attachments.push(plain(*format, vk::SampleCountFlags::TYPE_1, color));
+        }
+    }
+    let depth_layout = Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    let mut depth = None;
+    if let Some((format, [depth_clear, depth_store, stencil_clear, stencil_store])) = key.depth {
+        depth = Some(
+            vk::AttachmentReference::default()
+                .attachment(next(&attachments)?)
+                .layout(depth_layout),
+        );
+        attachments.push(
+            plain(format, samples, depth_layout)
+                .load_op(load(depth_clear))
+                .store_op(store(depth_store))
+                .stencil_load_op(load(stencil_clear))
+                .stencil_store_op(store(stencil_store)),
+        );
+    }
+    let used = color_count(&key.colors);
+    let mut subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(colors.get(..used).ok_or(Error::Invalid)?);
+    if key.colors.iter().flatten().any(|c| c.3) {
+        subpass = subpass.resolve_attachments(resolves.get(..used).ok_or(Error::Invalid)?);
+    }
+    if let Some(depth) = &depth {
+        subpass = subpass.depth_stencil_attachment(depth);
+    }
+    let subpasses = [subpass];
+    // SAFETY: formats and sample counts come from live images or from targets checked
+    // against the device; references index the attachment array; all borrowed arrays
+    // live through the call.
+    Ok(unsafe {
+        r.create_render_pass(
+            &vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses),
+            None,
+        )
+    }?)
+}
+
+/// What compiles a render pipeline on any thread: everything its checked request said.
+pub(super) struct Recipe {
+    key: Arc<PipelineKey>,
+    signature: Signature,
+    independent_blend: bool,
+}
+
+impl Recipe {
+    /// Runs on any thread, inside the gate.
+    #[allow(unsafe_code)]
+    pub(super) fn compile(
+        &self,
+        r: &ash::Device,
+        cache: vk::PipelineCache,
+        layout: vk::PipelineLayout,
+    ) -> Result<vk::Pipeline, Error> {
+        let spec = &*self.key;
+        let bindings: Vec<_> = (0u32..)
+            .zip(&spec.buffers)
+            .map(|(binding, (stride, instance, _))| {
+                vk::VertexInputBindingDescription::default()
+                    .binding(binding)
+                    .stride(*stride)
+                    .input_rate(if *instance {
+                        vk::VertexInputRate::INSTANCE
+                    } else {
+                        vk::VertexInputRate::VERTEX
+                    })
+            })
+            .collect();
+        let attributes: Vec<_> = (0u32..)
+            .zip(&spec.buffers)
+            .flat_map(|(binding, (_, _, attributes))| {
+                attributes.iter().map(move |a| {
+                    vk::VertexInputAttributeDescription::default()
+                        .binding(binding)
+                        .location(a.location)
+                        .format(a.format.vk())
+                        .offset(a.offset)
+                })
+            })
+            .collect();
+        let vertex = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes);
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(spec.topology.vk())
+            .primitive_restart_enable(spec.strip_wide.is_some());
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .line_width(1.0)
+            .front_face(if spec.clockwise {
+                vk::FrontFace::CLOCKWISE
+            } else {
+                vk::FrontFace::COUNTER_CLOCKWISE
+            })
+            .cull_mode(match spec.cull_front {
+                None => vk::CullModeFlags::NONE,
+                Some(true) => vk::CullModeFlags::FRONT,
+                Some(false) => vk::CullModeFlags::BACK,
+            });
+        let biased =
+            |d: &DepthStateSpec| d.bias_constant != 0 || f32::from_bits(d.bias_slope) != 0.0;
+        if let Some(d) = spec.depth.filter(biased) {
+            raster = raster
+                .depth_bias_enable(true)
+                .depth_bias_constant_factor(d.bias_constant as f32)
+                .depth_bias_slope_factor(f32::from_bits(d.bias_slope))
+                .depth_bias_clamp(f32::from_bits(d.bias_clamp));
+        }
+        let mask = [spec.sample_mask];
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(samples_flag(spec.samples))
+            .sample_mask(&mask)
+            .alpha_to_coverage_enable(spec.alpha_to_coverage);
+        let mut test = vk::PipelineDepthStencilStateCreateInfo::default();
+        if let Some(d) = spec.depth {
+            let face = |f: StencilFaceSpec| {
+                vk::StencilOpState::default()
+                    .compare_op(compare_op(f.compare))
+                    .fail_op(f.fail.vk())
+                    .depth_fail_op(f.depth_fail.vk())
+                    .pass_op(f.pass.vk())
+                    .compare_mask(d.read_mask)
+                    .write_mask(d.write_mask)
+            };
+            test = test
+                .depth_test_enable(d.write || d.compare != Compare::Always)
+                .depth_write_enable(d.write)
+                .depth_compare_op(compare_op(d.compare))
+                .stencil_test_enable(d.uses_stencil())
+                .front(face(d.front))
+                .back(face(d.back));
+        }
+        // One state per color attachment of the subpass, which `create_pass` counts alike.
+        let targets = spec
+            .targets
+            .get(..color_count(&spec.targets))
+            .ok_or(Error::Invalid)?;
+        let mut blend: Vec<_> = targets
+            .iter()
+            .map(|target| target.map_or_else(Default::default, blend_state))
+            .collect();
+        // Without independent blending every state must be equal, gaps included.
+        if !self.independent_blend
+            && let Some(at) = targets.iter().position(Option::is_some)
+            && let Some(first) = blend.get(at).copied()
+        {
+            blend.iter_mut().for_each(|b| *b = first);
+        }
+        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ]);
+        let words = [
+            Some(spec.vertex.code()),
+            spec.fragment.as_ref().map(StageModule::code),
+        ];
+        let names = [
+            spec.vertex.name(),
+            spec.fragment.as_ref().map_or(c"main", StageModule::name),
+        ];
+        let pass = create_pass(r, &compatible_key(&self.signature))?;
+        let mut modules = [vk::ShaderModule::null(); 2];
+        // SAFETY: the words are reviewed registry binaries, or were written by the admission
+        // from validated modules with their bounds checks (never the caller's); their stage,
+        // capabilities, bindings, inputs and outputs were checked against this layout, the vertex buffers
+        // and the targets; the layout is live, because the table entry keeps it while a job may run
+        // and the device's teardown waits for jobs inside the driver; the compatible render
+        // pass is this function's; the driver synchronizes the cache itself. Every borrowed
+        // array lives through the calls, and the temporary shader modules (null when unused)
+        // and the pass are destroyed once the pipeline exists or failed.
+        unsafe {
+            let made = (|| -> Result<vk::Pipeline, Error> {
+                for (slot, words) in modules.iter_mut().zip(&words) {
+                    if let Some(words) = words {
+                        *slot = r.create_shader_module(
+                            &vk::ShaderModuleCreateInfo::default().code(words),
+                            None,
+                        )?;
+                    }
+                }
+                let [vs, fs] = modules;
+                let [vertex_name, fragment_name] = names;
+                let stage = |module, kind, name| {
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .module(module)
+                        .stage(kind)
+                        .name(name)
+                };
+                let both = [
+                    stage(vs, vk::ShaderStageFlags::VERTEX, vertex_name),
+                    stage(fs, vk::ShaderStageFlags::FRAGMENT, fragment_name),
+                ];
+                let stages = both
+                    .get(..if spec.fragment.is_some() { 2 } else { 1 })
+                    .ok_or(Error::Invalid)?;
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .layout(layout)
+                    .render_pass(pass)
+                    .stages(stages)
+                    .vertex_input_state(&vertex)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&test)
+                    .color_blend_state(&blending)
+                    .dynamic_state(&dynamic);
+                match r.create_graphics_pipelines(cache, &[info], None) {
+                    Ok(list) => list
+                        .first()
+                        .copied()
+                        .ok_or(Error::Interface("the driver returned no pipeline")),
+                    Err((partial, e)) => {
+                        for p in partial {
+                            r.destroy_pipeline(p, None);
+                        }
+                        Err(Error::from(e))
+                    }
+                }
+            })();
+            for module in modules {
+                r.destroy_shader_module(module, None);
+            }
+            r.destroy_render_pass(pass, None);
+            made
+        }
     }
 }
 
@@ -2334,7 +2389,8 @@ impl Device {
                             .pipelines
                             .get(&id)
                             .ok_or(Error::ForeignOwner)?;
-                        raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p.raw);
+                        let pipeline = p.made.ready().ok_or(Error::ForeignOwner)?;
+                        raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                         layout = Some(p.key.layout);
                     }
                     Command::Group {

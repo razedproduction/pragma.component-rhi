@@ -4,6 +4,9 @@
 //! The front end has already validated every descriptor and every command when a call gets
 //! here; commands arrive resolved to backend objects ([`Op`]).
 
+#[cfg(all(test, feature = "native"))]
+#[allow(clippy::arithmetic_side_effects)]
+mod background;
 #[cfg(feature = "wgpu")]
 mod convert;
 #[cfg(feature = "wgpu")]
@@ -411,12 +414,9 @@ impl<'a> Batch<'a> {
 
 /// A pipeline compilation detached from the device: `Send + 'static`, so it can run on a
 /// blocking-pool thread or inline.
-#[cfg_attr(
-    feature = "wgpu",
-    expect(
-        clippy::large_enum_variant,
-        reason = "one job per compilation, moved once; the null variant is the rare one"
-    )
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one job per compilation, moved once; whether it fires depends on the features"
 )]
 pub(crate) enum RenderJob {
     #[cfg(feature = "wgpu")]
@@ -428,9 +428,9 @@ pub(crate) enum RenderJob {
         fragment: Option<wgpu::ShaderModule>,
         key: RenderKey,
     },
-    /// The pipeline was created on the native device when the job was prepared.
+    /// A pipeline that has its place on the native device, and what is left to compile.
     #[cfg(feature = "native")]
-    Native(native::NativePipeline),
+    Native(native::NativeJob),
     Null,
 }
 
@@ -449,7 +449,7 @@ impl RenderJob {
                 .compile_render(label.as_deref(), &layout, &vertex, fragment.as_ref(), &key)
                 .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
     }
@@ -465,9 +465,9 @@ pub(crate) enum ComputeJob {
         module: wgpu::ShaderModule,
         key: ComputeKey,
     },
-    /// The pipeline was created on the native device when the job was prepared.
+    /// A pipeline that has its place on the native device, and what is left to compile.
     #[cfg(feature = "native")]
-    Native(native::NativePipeline),
+    Native(native::NativeJob),
     Null,
 }
 
@@ -485,7 +485,7 @@ impl ComputeJob {
                 .compile_compute(label.as_deref(), &layout, &module, &key)
                 .map(PipelineObj::Wgpu),
             #[cfg(feature = "native")]
-            Self::Native(pipeline) => Ok(PipelineObj::Native(pipeline)),
+            Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
     }
@@ -875,6 +875,17 @@ impl DeviceBackend {
         }
     }
 
+    /// Makes a compiled pipeline usable: the native device learns from its jobs only when it
+    /// is asked to.
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
+    pub(crate) fn finish_pipeline<W>(&mut self, pipeline: &PipelineObj<W>) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let (Self::Native(d), PipelineObj::Native(pipeline)) = (self, pipeline) {
+            return d.finish_pipeline(pipeline.id).map_err(native_error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn render_job(
         &mut self,
         label: Option<&str>,
@@ -905,7 +916,7 @@ impl DeviceBackend {
                 };
                 d.collect();
                 native_render::pipeline(d, native_id(layout)?, vertex, fragment, key)
-                    .map(|id| RenderJob::Native(d.pipeline(id)))
+                    .map(|begun| RenderJob::Native(d.job(begun)))
             }
             Self::Null(_) => Ok(RenderJob::Null),
         }
@@ -932,8 +943,8 @@ impl DeviceBackend {
                 let module =
                     native_render::stage(module, pragma_rhi_vk::ModuleStage::Compute, &key.stage)?;
                 d.collect();
-                d.create_compute_pipeline(native_id(layout)?, module)
-                    .map(|id| ComputeJob::Native(d.pipeline(id)))
+                d.begin_compute_pipeline(native_id(layout)?, module)
+                    .map(|begun| ComputeJob::Native(d.job(begun)))
                     .map_err(native_error)
             }
             Self::Null(_) => Ok(ComputeJob::Null),

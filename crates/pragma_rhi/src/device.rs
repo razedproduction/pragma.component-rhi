@@ -17,7 +17,7 @@ use crate::binding::{
 };
 use crate::frame::{Garbage, Timeline};
 use crate::handle::Table;
-use crate::pending::{Finished, Pending};
+use crate::pending::{Finished, Pending, Sources};
 use crate::pipeline::{
     ComputeKey, PipelineMeta, RenderKey, Stage, late_sizes, validate_compute, validate_render,
 };
@@ -1139,15 +1139,16 @@ impl Device {
     ) -> Result<RenderPipeline, RhiError> {
         self.alive()?;
         // The layout may have been destroyed while the pipeline compiled.
-        self.pipeline_layouts.get(finished.layout)?;
+        self.pipeline_layouts.get(finished.sources.layout)?;
         self.render_pipelines.reserve()?;
-        if finished.compiled {
+        self.backend.finish_pipeline(&finished.obj)?;
+        if finished.compiled && self.reachable(&finished.sources) {
             self.cache
                 .render
                 .entry(finished.key)
                 .or_insert_with(|| finished.obj.clone());
         }
-        let layout = self.pipeline_layouts.get_mut(finished.layout)?;
+        let layout = self.pipeline_layouts.get_mut(finished.sources.layout)?;
         layout.users = layout.users.saturating_add(1);
         let (info, meta) = finished.info;
         self.render_pipelines.insert(RenderEntry {
@@ -1199,17 +1200,22 @@ impl Device {
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipeline, RhiError> {
         let (key, info, prepared) = self.prepare_render(desc)?;
-        let (obj, compiled) = match prepared {
-            Prepared::Cached(obj) => (obj, false),
-            Prepared::Compile(job) => (job.run()?, true),
-        };
-        self.install_render(Finished {
+        let sources = Sources {
             layout: desc.layout,
+            modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
+        };
+        let made = match prepared {
+            Prepared::Cached(obj) => Ok((obj, false)),
+            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+        };
+        let finished = made.map(|(obj, compiled)| Finished {
+            sources,
             key,
             info,
             obj,
             compiled,
-        })
+        });
+        self.install(finished, Self::install_render)
     }
 
     /// Validates a render pipeline now and compiles it on `executor`'s blocking pool, off the
@@ -1226,10 +1232,14 @@ impl Device {
         executor: &Executor,
     ) -> Result<PendingRenderPipeline, RhiError> {
         let (key, info, prepared) = self.prepare_render(desc)?;
+        let sources = Sources {
+            layout: desc.layout,
+            modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
+        };
         Ok(PendingRenderPipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(desc.layout, key, info, obj),
+            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
             Prepared::Compile(job) => {
-                Pending::compiling(desc.layout, key, info, executor.unblock(move || job.run()))
+                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
             }
         }))
     }
@@ -1246,7 +1256,7 @@ impl Device {
         pending: &mut PendingRenderPipeline,
     ) -> Option<Result<RenderPipeline, RhiError>> {
         let finished = pending.0.poll()?;
-        Some(finished.and_then(|finished| self.install_render(finished)))
+        Some(self.install(finished, Self::install_render))
     }
 
     /// Blocks until a render pipeline is compiled and installs it. Only outside pool work
@@ -1260,8 +1270,8 @@ impl Device {
         &mut self,
         pending: PendingRenderPipeline,
     ) -> Result<RenderPipeline, RhiError> {
-        let finished = pending.0.wait()?;
-        self.install_render(finished)
+        let finished = pending.0.wait();
+        self.install(finished, Self::install_render)
     }
 
     /// A render pipeline's properties.
@@ -1278,7 +1288,7 @@ impl Device {
     }
 
     /// Destroys a render pipeline, releasing its layout. A cached copy stays in the cache until
-    /// its shader module or pipeline layout is destroyed, or, on the native provider, until a
+    /// one of its shader modules or its pipeline layout is destroyed, or, on the native provider, until a
     /// new pipeline needs its place.
     ///
     /// # Errors
@@ -1346,15 +1356,16 @@ impl Device {
         finished: Finished<ComputeKey, (ComputePipelineInfo, PipelineMeta), ComputePipelineObj>,
     ) -> Result<ComputePipeline, RhiError> {
         self.alive()?;
-        self.pipeline_layouts.get(finished.layout)?;
+        self.pipeline_layouts.get(finished.sources.layout)?;
         self.compute_pipelines.reserve()?;
-        if finished.compiled {
+        self.backend.finish_pipeline(&finished.obj)?;
+        if finished.compiled && self.reachable(&finished.sources) {
             self.cache
                 .compute
                 .entry(finished.key)
                 .or_insert_with(|| finished.obj.clone());
         }
-        let layout = self.pipeline_layouts.get_mut(finished.layout)?;
+        let layout = self.pipeline_layouts.get_mut(finished.sources.layout)?;
         layout.users = layout.users.saturating_add(1);
         let (info, meta) = finished.info;
         self.compute_pipelines.insert(ComputeEntry {
@@ -1375,17 +1386,22 @@ impl Device {
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipeline, RhiError> {
         let (key, info, prepared) = self.prepare_compute(desc)?;
-        let (obj, compiled) = match prepared {
-            Prepared::Cached(obj) => (obj, false),
-            Prepared::Compile(job) => (job.run()?, true),
-        };
-        self.install_compute(Finished {
+        let sources = Sources {
             layout: desc.layout,
+            modules: [Some(desc.module), None],
+        };
+        let made = match prepared {
+            Prepared::Cached(obj) => Ok((obj, false)),
+            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+        };
+        let finished = made.map(|(obj, compiled)| Finished {
+            sources,
             key,
             info,
             obj,
             compiled,
-        })
+        });
+        self.install(finished, Self::install_compute)
     }
 
     /// Compiles a compute pipeline off the frame thread; see
@@ -1400,10 +1416,14 @@ impl Device {
         executor: &Executor,
     ) -> Result<PendingComputePipeline, RhiError> {
         let (key, info, prepared) = self.prepare_compute(desc)?;
+        let sources = Sources {
+            layout: desc.layout,
+            modules: [Some(desc.module), None],
+        };
         Ok(PendingComputePipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(desc.layout, key, info, obj),
+            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
             Prepared::Compile(job) => {
-                Pending::compiling(desc.layout, key, info, executor.unblock(move || job.run()))
+                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
             }
         }))
     }
@@ -1418,7 +1438,7 @@ impl Device {
         pending: &mut PendingComputePipeline,
     ) -> Option<Result<ComputePipeline, RhiError>> {
         let finished = pending.0.poll()?;
-        Some(finished.and_then(|finished| self.install_compute(finished)))
+        Some(self.install(finished, Self::install_compute))
     }
 
     /// Blocks until a compute pipeline is compiled; see [`Self::wait_render_pipeline`].
@@ -1430,8 +1450,8 @@ impl Device {
         &mut self,
         pending: PendingComputePipeline,
     ) -> Result<ComputePipeline, RhiError> {
-        let finished = pending.0.wait()?;
-        self.install_compute(finished)
+        let finished = pending.0.wait();
+        self.install(finished, Self::install_compute)
     }
 
     /// A compute pipeline's properties.
@@ -1460,6 +1480,27 @@ impl Device {
         drop(entry);
         self.backend.collect_pipelines();
         Ok(())
+    }
+
+    /// Installs what a compilation came to. If that is nothing, what it held goes back, and
+    /// the device learns if the driver lost it meanwhile.
+    fn install<F, H>(
+        &mut self,
+        finished: Result<F, RhiError>,
+        with: impl FnOnce(&mut Self, F) -> Result<H, RhiError>,
+    ) -> Result<H, RhiError> {
+        let installed = finished.and_then(|finished| with(self, finished));
+        if installed.is_err() {
+            self.backend.collect_pipelines();
+        }
+        installed
+    }
+
+    /// Whether a pipeline may enter the cache. Serials are never reused, so once a module is
+    /// gone nothing asks for its pipelines again, and nothing would take them out.
+    fn reachable(&self, sources: &Sources) -> bool {
+        let mut modules = sources.modules.iter().flatten();
+        modules.all(|module| self.shader_modules.get(*module).is_ok())
     }
 
     // -- pipeline cache -------------------------------------------------------------------

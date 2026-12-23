@@ -69,7 +69,7 @@ impl Drop for Probe<'_> {
         if self.pending {
             // Close before release(id). No later operation may retire the buffer
             // against the unrelated transfer timeline or overwrite this slot.
-            self.d.lost = true;
+            self.d.lose();
             self.d.pending_probe = Some(handles);
         } else {
             handles.destroy(&self.d.raw);

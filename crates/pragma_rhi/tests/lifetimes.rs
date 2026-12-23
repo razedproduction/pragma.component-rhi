@@ -316,10 +316,63 @@ fn a_recording_does_not_keep_its_pipeline(d: &mut Device) -> Result {
     objects_die_in_flight(d, 1)
 }
 
+/// A hot reload that overtakes the compiler: the modules go before the pipelines arrive. Such
+/// a pipeline works, but nothing could ever ask the cache for it again.
+fn late_pipelines_are_not_cached(d: &mut Device, rounds: usize) -> Result {
+    use pragma_core::jobs::{PoolConfig, ThreadPool};
+    use pragma_core::tasks::{AsyncConfig, Executor};
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(2))?;
+    let executor = Executor::new(&pool, AsyncConfig::default())?;
+    let draw = Draw::new(d)?;
+    let kernel = module(d, &words(PARTICLE))?;
+    let base = Kernel::new(d, kernel, 0)?;
+    d.clear_pipeline_cache();
+    for n in 0..rounds {
+        // The vertex and the fragment module in turn: either is enough.
+        let mut reloaded = Draw { ..draw };
+        let old = if n % 2 == 0 {
+            reloaded.vertex = module(d, &words(VERTEX))?;
+            reloaded.vertex
+        } else {
+            reloaded.fragment = module(d, &words(FRAGMENT))?;
+            reloaded.fragment
+        };
+        let mut pending = d.compile_render_pipeline(&reloaded.descriptor(n), &executor)?;
+        d.destroy_shader_module(old)?;
+        let pipeline = loop {
+            match d.poll_render_pipeline(&mut pending) {
+                Some(pipeline) => break pipeline?,
+                None => std::thread::yield_now(),
+            }
+        };
+        assert!(d.render_pipeline_info(pipeline).is_ok());
+        d.destroy_render_pipeline(pipeline)?;
+        let old = module(d, &words(PARTICLE))?;
+        let desc = ComputePipelineDescriptor {
+            label: None,
+            layout: base.layout,
+            module: old,
+            entry_point: Some("main"),
+        };
+        let pending = d.compile_compute_pipeline(&desc, &executor)?;
+        d.destroy_shader_module(old)?;
+        let pipeline = d.wait_compute_pipeline(pending)?;
+        d.destroy_compute_pipeline(pipeline)?;
+    }
+    assert_eq!(d.pipeline_cache_stats().entries, 0);
+    // One that arrives in time is cached as before.
+    let pending = d.compile_render_pipeline(&draw.descriptor(0), &executor)?;
+    let pipeline = d.wait_render_pipeline(pending)?;
+    assert_eq!(d.pipeline_cache_stats().entries, 1);
+    d.destroy_render_pipeline(pipeline)?;
+    base.destroy(d)
+}
+
 fn all(provider: Provider, rounds: usize) -> Result {
     let mut d = device(provider)?;
     objects_come_and_go(&mut d, rounds)?;
     dropped_compilations_are_freed(&mut d, rounds)?;
+    late_pipelines_are_not_cached(&mut d, 50)?;
     objects_die_in_flight(&mut d, 300)?;
     a_recording_does_not_keep_its_pipeline(&mut d)
 }

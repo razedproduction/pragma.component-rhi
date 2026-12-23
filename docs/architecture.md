@@ -449,8 +449,22 @@ each data-moving command and a host barrier at the end, and submits on the timel
 Layouts and pipelines are structural: an equal description gives the same object. Bind groups
 of one layout share descriptor pools (below). Known tradeoffs: no per-range barriers,
 indirect counts are copied into private scratch and clamped on the device before the
-indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants, pipelines are built
-synchronously on native.
+indirect dispatch (counts above 65535 dispatch nothing, DECISIONS #55), no push constants.
+
+### Compilation on other threads
+
+Decision #77, `transfer/jobs.rs`. `begin_*_pipeline` validates, takes a place in the table and
+returns an id and a `PipelineJob`; whoever runs the job enters the driver. The device's owner learns
+of ended jobs in `settle_pipelines`, which `poll`, `begin_*` and `finish_pipeline` call, and nobody
+else touches the tables.
+
+| While a job is outstanding | What happens |
+|---|---|
+| pipeline and layout are released | both stay until the job is dropped |
+| the job is dropped before it ran | nothing is compiled, unless an equal request has a job too |
+| the device is lost | jobs that have not entered the driver end with `Lost` |
+| the device is dropped | it waits for jobs inside the driver, not for queued ones; those end with `Lost` |
+| the table is full | the job's pipeline counts; the next create is `LimitExceeded` |
 
 ### Lifetimes of layouts, pipelines and bind groups
 
@@ -460,7 +474,7 @@ Decisions #72 to #74 and #76, `transfer/lifetime.rs` and `transfer/pools.rs`. An
 |---|---|---|---|
 | Set layout | one for each create | pipeline layouts, bind groups | through its users |
 | Pipeline layout | one for each create | pipelines | through its pipelines |
-| Pipeline | one for each create; private kernels of the leaf | none | last accepted submission that names it |
+| Pipeline | one for each create; private kernels of the leaf | outstanding jobs (#77) | last accepted submission that names it |
 | Bind group | one for each create | none | last accepted submission that names it |
 
 Pipelines and groups that wait for the GPU sit in one heap ordered by submission, which `poll`
@@ -893,9 +907,10 @@ a backend compile.
 A compiled pipeline is cached per device under a key of everything it depends on (DECISIONS
 #14); layouts and modules are named in keys by serials never reused on the device, and an entry
 is dropped with its module or layout. `compile_*_pipeline` validates on the calling thread and
-runs only the backend compilation on the pragma.core executor's blocking pool; `poll_*` installs
-the result on the device at a point the frame thread chooses, so the device has a single owner
-and no locks.
+runs only the backend compilation on the pragma.core executor's blocking pool, on every provider
+(#77); `poll_*` installs the result on the device at a point the frame thread chooses, so the
+device has a single owner and no locks. A pipeline whose module was destroyed meanwhile works but
+is not cached (#78).
 
 ## 4. Command recording on the frame graph and submission
 

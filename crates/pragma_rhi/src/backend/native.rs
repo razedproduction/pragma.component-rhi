@@ -39,7 +39,16 @@ impl NativeDevice {
         }
     }
 
-    /// Gives the leaf back the pipelines whose last reference is gone.
+    /// What is left to do for a pipeline the leaf has begun.
+    pub(super) fn job(&self, (id, job): (u64, Option<vk::PipelineJob>)) -> NativeJob {
+        NativeJob {
+            job,
+            pipeline: self.pipeline(id),
+        }
+    }
+
+    /// Gives the leaf back the pipelines whose last reference is gone, and lets it learn
+    /// which compilations have ended.
     pub(super) fn collect(&mut self) {
         let mut ids = self
             .unreferenced
@@ -48,6 +57,8 @@ impl NativeDevice {
         for id in ids.drain(..) {
             self.device.release_pipeline(id);
         }
+        drop(ids);
+        self.device.settle_pipelines();
     }
 }
 
@@ -79,6 +90,23 @@ impl NativePipeline {
     /// Whether there is another reference to the same creation.
     pub(super) fn shared(&self) -> bool {
         Arc::strong_count(&self.hold) > 1
+    }
+}
+
+/// A pipeline on its way to another thread: its job, and a reference that gives it back when
+/// nobody takes the result.
+pub(crate) struct NativeJob {
+    job: Option<vk::PipelineJob>,
+    pipeline: NativePipeline,
+}
+
+impl NativeJob {
+    /// Compiles, unless an equal pipeline exists. Blocks for as long as the driver takes.
+    pub(super) fn run(self) -> Result<NativePipeline, RhiError> {
+        if let Some(job) = self.job {
+            job.run().map_err(super::native_error)?;
+        }
+        Ok(self.pipeline)
     }
 }
 

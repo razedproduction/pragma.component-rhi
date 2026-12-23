@@ -4,6 +4,18 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed (S11 renderer findings, breaking toward 2.0)
+
+- Native: `compile_render_pipeline` and `compile_compute_pipeline` compile on the executor's
+  blocking pool; they compiled on the calling thread (DECISIONS #77, ledger L-34).
+- Leaf: `begin_render_pipeline`, `begin_compute_pipeline` and `PipelineJob` compile on any thread;
+  `finish_pipeline`, `settle_pipelines`, `pipeline_builds`.
+
+### Fixed (S11 renderer findings)
+
+- A pipeline that arrives after its shader module was destroyed no longer stays in the pipeline
+  cache for good, on every provider (DECISIONS #78).
+
 ### Added (S10 lifetimes)
 
 - `SurfaceCapabilities::current_size`: the size to configure a surface with after

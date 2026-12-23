@@ -5,6 +5,7 @@ pub mod cache;
 pub(crate) mod compute;
 pub mod dispatch;
 pub mod graphics;
+pub(crate) mod jobs;
 mod lifetime;
 pub(crate) mod limits;
 mod pools;
@@ -436,6 +437,8 @@ impl Adapter {
             pending_probe: None,
             scans: Default::default(),
             scan_builds: 0,
+            gate: Arc::default(),
+            ended: Vec::new(),
             dispatch: Default::default(),
             staging: Default::default(),
         };
@@ -523,6 +526,9 @@ pub struct Device {
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
     scan_builds: u32,
+    /// Compilations on other threads, and the list they are settled from.
+    gate: Arc<jobs::Gate>,
+    ended: Vec<(lifetime::Kind, u64)>,
     dispatch: dispatch::State,
     graphics: Option<graphics::Resources>,
     cache: cache::Live,
@@ -548,7 +554,9 @@ impl Drop for Device {
     fn drop(&mut self) {
         // Surfaces keep what cannot be retired yet, and the Vulkan device with it.
         self.raw.retire_chains();
-        // SAFETY: exclusive teardown only. Drain even after simulated loss. Actual loss
+        // Jobs read the layouts and the pipeline cache that go below.
+        self.gate.drain();
+        // SAFETY: exclusive teardown only: no job is inside the driver or enters it again. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
             // The one requested queue owns every submission. Try that queue
@@ -769,7 +777,9 @@ impl Device {
     }
     /// End this device epoch for recovery tests.
     pub fn lose(&mut self) {
-        self.lost = true
+        self.lost = true;
+        // Compilations that have not begun would be for nothing.
+        self.gate.close();
     }
     fn run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         if self.lost {
@@ -777,7 +787,7 @@ impl Device {
         }
         let r = f(self);
         if matches!(r, Err(Error::Lost | Error::Flush(_))) {
-            self.lost = true
+            self.lose();
         }
         r
     }
@@ -995,6 +1005,7 @@ impl Device {
     /// Query completion or wait for an accepted index.
     #[allow(unsafe_code)]
     pub fn poll(&mut self, wait: Option<u64>) -> Result<u64, Error> {
+        self.settle_pipelines();
         self.run(|d| {
             if let Some(n) = wait {
                 if n > d.submitted {
@@ -1170,6 +1181,8 @@ enum Fault {
     ScanPipeline,
     ScanDelay,
     ScanPoll,
+    /// The driver loses the device while it compiles a pipeline.
+    Pipeline,
     /// The driver has no device memory left.
     DeviceMemory,
     Staging,
