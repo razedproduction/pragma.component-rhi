@@ -404,6 +404,13 @@ pub enum Command {
 /// The bind groups set while a stream is walked: group id and dynamic offsets per set.
 pub(super) type Bound<'a> = [Option<(u64, &'a [u32])>; MAX_SETS];
 
+/// The graphics sets a command buffer has bound, and the pipeline layout they were bound with.
+#[derive(Default)]
+pub(super) struct BoundSets<'a> {
+    layout: Option<u64>,
+    sets: Bound<'a>,
+}
+
 impl Command {
     /// The texture copy of the command, if it is one.
     fn image_copy(&self) -> Option<ImageCopy> {
@@ -701,42 +708,59 @@ impl State {
             .ok_or(Error::Interface("a module's texture is not bound"))
     }
 
-    /// Binds the sets of `layout` from `bound`.
+    /// Binds the sets of `layout` from `bound` for graphics, leaving out those that `current`
+    /// already holds. Vulkan keeps a bound set while later sets are bound with the same
+    /// pipeline layout; another layout starts over.
     ///
     /// # Safety
-    /// `cmd` is recording and `bound` was checked against `layout` for this draw or dispatch.
+    /// `cmd` is recording and `bound` was checked against `layout` for this draw. Every
+    /// graphics set of `cmd` since `current` was empty was bound by this method with it.
     #[allow(unsafe_code)]
-    pub(super) unsafe fn bind_sets(
+    pub(super) unsafe fn bind_sets<'a>(
         &self,
         raw: &ash::Device,
         cmd: vk::CommandBuffer,
-        point: vk::PipelineBindPoint,
+        current: &mut BoundSets<'a>,
         layout: u64,
-        bound: &Bound<'_>,
+        bound: &Bound<'a>,
     ) -> Result<(), Error> {
+        if current.layout != Some(layout) {
+            *current = BoundSets {
+                layout: Some(layout),
+                sets: Bound::default(),
+            };
+        } else if current.sets == *bound {
+            return Ok(());
+        }
         let layout = self
             .pipeline_layouts
             .get(&layout)
             .ok_or(Error::ForeignOwner)?;
-        for (index, set_index) in (0..layout.sets.len()).zip(0u32..) {
-            let (id, offsets) = bound
-                .get(index)
-                .copied()
-                .flatten()
-                .ok_or(Error::Interface("a bind group of the pipeline is not set"))?;
+        for ((wanted, has), set_index) in bound
+            .iter()
+            .zip(&mut current.sets)
+            .take(layout.sets.len())
+            .zip(0u32..)
+        {
+            let (id, offsets) =
+                wanted.ok_or(Error::Interface("a bind group of the pipeline is not set"))?;
+            if *has == *wanted {
+                continue;
+            }
             let group = self.groups.get(&id).ok_or(Error::ForeignOwner)?;
             // SAFETY: per the contract: the set matches the layout at this index and has one
             // offset per dynamic binding.
             unsafe {
                 raw.cmd_bind_descriptor_sets(
                     cmd,
-                    point,
+                    vk::PipelineBindPoint::GRAPHICS,
                     layout.raw,
                     set_index,
                     &[group.set],
                     offsets,
                 );
             }
+            *has = *wanted;
         }
         Ok(())
     }
@@ -2203,8 +2227,10 @@ impl Device {
                 }
                 Command::FromTexture { dst, .. } => touched[0] = Some(dst),
                 Command::Group { group, .. } => {
-                    if let Some(g) = self.dispatch.groups.get_mut(&group) {
-                        g.last = index;
+                    // Its resources were marked when the stream first named it.
+                    if let Some(g) = self.dispatch.groups.get_mut(&group)
+                        && std::mem::replace(&mut g.last, index) != index
+                    {
                         for entry in &g.entries {
                             match entry.resource {
                                 GroupResource::Buffer { buffer, .. } => {
