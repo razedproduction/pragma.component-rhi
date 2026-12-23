@@ -13,7 +13,7 @@ use core::fmt;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 #[cfg(feature = "wgpu")]
-use crate::backend::gpu_surface_capabilities;
+use crate::backend::GpuSurface;
 use crate::backend::{DeviceBackend, NullId, Obj};
 #[cfg(feature = "native")]
 use crate::backend::{native, native_error};
@@ -115,6 +115,19 @@ pub struct SurfaceCapabilities {
     pub alpha_modes: Vec<CompositeAlphaMode>,
     /// The usages a swapchain texture may have.
     pub usages: TextureUsages,
+    /// The window's size in pixels when this was asked, to configure the surface with after
+    /// [`SurfaceError::Outdated`]:
+    ///
+    /// - `Some((0, 0))` while the window has no area, as a minimized one on Windows. Such a
+    ///   size cannot be configured: skip frames until the window is back. X11 and Wayland do not
+    ///   change the size of a minimized window.
+    /// - `None` when nobody dictates a size. On Wayland the window takes that of the swapchain,
+    ///   so the application chooses, usually what its window library says. The wgpu provider
+    ///   always reports `None`, because wgpu keeps the size to itself.
+    ///
+    /// The window may change right after: a frame loop still has to expect
+    /// [`SurfaceError::Outdated`].
+    pub current_size: Option<(u32, u32)>,
 }
 
 impl SurfaceCapabilities {
@@ -194,9 +207,14 @@ impl Default for SurfaceConfiguration {
 /// fn acquire(device: &mut Device, surface: &mut Surface, config: &SurfaceConfiguration) -> Result<bool, RhiError> {
 ///     match device.acquire_frame(surface) {
 ///         Ok(_frame) => Ok(true),
-///         // The window was resized or the swapchain lost: configure again, skip this frame.
-///         Err(RhiError::Surface(SurfaceError::Outdated | SurfaceError::Lost)) => {
-///             device.configure_surface(surface, config)?;
+///         // The window was resized: configure again with its size, skip this frame.
+///         Err(RhiError::Surface(SurfaceError::Outdated)) => {
+///             // Where nobody dictates a size, `config` has the one the window library told.
+///             let now = device.surface_capabilities(surface).current_size;
+///             let (width, height) = now.unwrap_or((config.width, config.height));
+///             if width > 0 && height > 0 {
+///                 device.configure_surface(surface, &SurfaceConfiguration { width, height, ..*config })?;
+///             }
 ///             Ok(false)
 ///         }
 ///         // Minimized or a slow compositor: skip this frame.
@@ -215,8 +233,13 @@ pub enum SurfaceError {
     /// window's.
     #[error("the surface is outdated (the window changed); configure it again")]
     Outdated,
-    /// The surface was lost: create a new one from the window and configure it. On the native
-    /// provider, as on the null backend, this also ends the configuration.
+    /// The surface was lost: create a new one from the window and configure it. Where the
+    /// window is gone too, open one first. On the native provider, as on the null backend, this
+    /// also ends the configuration, and on every provider when configuring reports it.
+    ///
+    /// Configuring reports a destroyed window this way if this adapter, or a device of it, was
+    /// asked for the surface's capabilities or configured it while the window lived. Without
+    /// that a driver's answer can be the one for a surface it does not support.
     #[error("the surface was lost; create it again")]
     Lost,
     /// Acquiring the next frame timed out: skip this frame.
@@ -295,7 +318,7 @@ pub(crate) enum SurfaceBackend {
     #[cfg(feature = "native")]
     Native(Box<pragma_rhi_vk::Surface>),
     #[cfg(feature = "wgpu")]
-    Wgpu(wgpu::Surface<'static>),
+    Wgpu(GpuSurface),
     Null(NullSurface),
 }
 
@@ -494,13 +517,14 @@ const fn null_capabilities() -> (
     )
 }
 
-fn null_surface_capabilities() -> SurfaceCapabilities {
+fn null_surface_capabilities(surface: &NullSurface) -> SurfaceCapabilities {
     let (formats, present_modes, alpha_modes, usages) = null_capabilities();
     SurfaceCapabilities {
         formats: formats.to_vec(),
         present_modes: present_modes.to_vec(),
         alpha_modes: alpha_modes.to_vec(),
         usages,
+        current_size: Some((surface.width, surface.height)),
     }
 }
 
@@ -598,7 +622,7 @@ impl Instance {
             let surface = instance
                 .create_surface(window)
                 .map_err(|err| RhiError::backend(err.to_string()))?;
-            Ok(Surface::new(SurfaceBackend::Wgpu(surface)))
+            Ok(Surface::new(SurfaceBackend::Wgpu(GpuSurface::new(surface))))
         }
         #[cfg(not(feature = "wgpu"))]
         {
@@ -638,7 +662,7 @@ impl Instance {
 
 impl Adapter {
     /// What `surface` supports on this adapter; no formats when the adapter cannot present
-    /// to it. Pick an adapter for a window with this.
+    /// to it or its window was destroyed. Pick an adapter for a window with this.
     #[must_use]
     pub fn surface_capabilities(&self, surface: &Surface) -> SurfaceCapabilities {
         match (&self.inner, &surface.inner) {
@@ -649,9 +673,11 @@ impl Adapter {
                 .unwrap_or_default(),
             #[cfg(feature = "wgpu")]
             (AdapterInner::Wgpu(adapter), SurfaceBackend::Wgpu(surface)) => {
-                gpu_surface_capabilities(surface, adapter)
+                surface.capabilities(adapter).unwrap_or_default()
             }
-            (AdapterInner::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
+            (AdapterInner::Null(_), SurfaceBackend::Null(surface)) => {
+                null_surface_capabilities(surface)
+            }
             #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         }
@@ -679,9 +705,11 @@ impl Device {
             }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(surface)) => {
-                device.surface_capabilities(surface)
+                device.surface_capabilities(surface)?
             }
-            (DeviceBackend::Null(_), SurfaceBackend::Null(_)) => null_surface_capabilities(),
+            (DeviceBackend::Null(_), SurfaceBackend::Null(surface)) => {
+                null_surface_capabilities(surface)
+            }
             #[cfg(any(feature = "wgpu", feature = "native"))]
             _ => SurfaceCapabilities::default(),
         })
@@ -693,7 +721,8 @@ impl Device {
     /// # Errors
     ///
     /// [`SurfaceError::FrameAcquired`] while a frame of this device is acquired;
-    /// [`SurfaceError::Unsupported`]; [`SurfaceError::InvalidConfiguration`] or
+    /// [`SurfaceError::Unsupported`]; [`SurfaceError::Lost`] when the window was destroyed,
+    /// which also ends the configuration; [`SurfaceError::InvalidConfiguration`] or
     /// [`RhiError::LimitExceeded`] for a configuration the surface or the device does not
     /// support; [`RhiError::DeviceLost`]; [`RhiError::Backend`].
     pub fn configure_surface(
@@ -708,7 +737,15 @@ impl Device {
             }
             surface.frame = None;
         }
-        let caps = self.offered(surface)?;
+        let caps = match self.offered(surface) {
+            Ok(caps) => caps,
+            Err(err) => {
+                if err == RhiError::Surface(SurfaceError::Lost) {
+                    surface.configured = None;
+                }
+                return Err(err);
+            }
+        };
         if !caps.is_supported() {
             return Err(SurfaceError::Unsupported.into());
         }
@@ -726,7 +763,7 @@ impl Device {
             }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
-                device.configure_surface(inner, &config)?;
+                device.configure_surface(&inner.raw, &config)?;
             }
             (DeviceBackend::Null(_), SurfaceBackend::Null(inner)) => inner.lost = false,
             #[cfg(any(feature = "wgpu", feature = "native"))]
@@ -798,7 +835,7 @@ impl Device {
             }
             #[cfg(feature = "wgpu")]
             (DeviceBackend::Wgpu(device), SurfaceBackend::Wgpu(inner)) => {
-                let (texture, suboptimal) = device.acquire(inner)?;
+                let (texture, suboptimal) = device.acquire(&inner.raw)?;
                 (
                     Obj::Wgpu(texture.texture.clone()),
                     Acquired::Wgpu(texture),

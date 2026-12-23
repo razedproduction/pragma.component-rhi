@@ -216,7 +216,14 @@
 //!         self.device.end_frame()?;
 //!         match result {
 //!             Ok(()) => Ok(true),
-//!             Err(RhiError::Surface(SurfaceError::Outdated | SurfaceError::Lost)) => {
+//!             Err(RhiError::Surface(SurfaceError::Outdated)) => {
+//!                 match self.device.surface_capabilities(&self.surface).current_size {
+//!                     // Minimized: nothing to configure until the window is back.
+//!                     Some((0, _) | (_, 0)) => return Ok(false),
+//!                     Some(size) => (self.config.width, self.config.height) = size,
+//!                     // Nobody dictates a size (Wayland): keep the one the window library told.
+//!                     None => {}
+//!                 }
 //!                 self.device.configure_surface(&mut self.surface, &self.config)?;
 //!                 Ok(false)
 //!             }

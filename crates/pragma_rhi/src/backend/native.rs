@@ -194,6 +194,7 @@ pub(crate) fn surface_capabilities(support: &vk::SurfaceSupport) -> SurfaceCapab
         present_modes: support.modes.iter().filter_map(mode).collect(),
         alpha_modes: support.alphas.iter().filter_map(alpha).collect(),
         usages,
+        current_size: support.extent.map(|[width, height]| (width, height)),
     }
 }
 

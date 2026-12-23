@@ -24,7 +24,7 @@ use crate::{ImageKind, ImageUse, TexelFormat, TextureSpec};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
     ffi::CStr,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
 };
 
 /// Retired swapchains of one surface that may wait for a conclusive drain.
@@ -164,6 +164,9 @@ pub struct Surface {
     configured: Option<Configured>,
     /// Retired swapchains whose drain was inconclusive.
     parked: Vec<(Arc<Core>, u64)>,
+    /// The adapters that could present to it when they were asked. One that no longer can has
+    /// lost the window: drivers report a destroyed one as a surface they do not support.
+    presented_by: Mutex<Vec<vk::PhysicalDevice>>,
     /// Dropped last, or leaked with the Vulkan surface.
     window: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -379,6 +382,7 @@ impl Instance {
             raw,
             configured: None,
             parked: Vec::new(),
+            presented_by: Mutex::default(),
             window: Some(window),
         })
     }
@@ -1114,9 +1118,29 @@ impl Adapter {
     /// What the surface offers here. Fails with [`Error::ForeignOwner`] for a surface of
     /// another [`Instance`], and with [`SurfaceFault::QueueFamily`],
     /// [`SurfaceFault::Unsupported`] when the adapter cannot present to it: one queue family
-    /// does graphics, compute and presentation.
-    #[allow(unsafe_code)]
+    /// does graphics, compute and presentation. [`SurfaceFault::Lost`] when the window is gone:
+    /// the surface says so, or the adapter could present to it before and cannot any more.
     pub fn surface_support(&self, s: &Surface) -> Result<SurfaceSupport, Error> {
+        let support = self.query_support(s);
+        let mut known = s
+            .presented_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = known.contains(&self.physical);
+        match support {
+            Ok(_) if !before => known.push(self.physical),
+            Err(Error::Surface(SurfaceFault::Unsupported | SurfaceFault::QueueFamily))
+                if before =>
+            {
+                return Err(SurfaceFault::Lost.into());
+            }
+            _ => {}
+        }
+        support
+    }
+
+    #[allow(unsafe_code)]
+    fn query_support(&self, s: &Surface) -> Result<SurfaceSupport, Error> {
         if !Arc::ptr_eq(&s.runtime, &self.runtime) {
             return Err(Error::ForeignOwner);
         }

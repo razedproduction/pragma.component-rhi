@@ -77,6 +77,24 @@ fn capabilities_depend_on_the_adapter() {
 }
 
 #[test]
+fn capabilities_follow_the_size_of_the_window() {
+    let instance = Instance::new(&InstanceDescriptor::null());
+    let mut surface = instance.create_null_surface(8, 6).expect("null surface");
+    let adapter = instance.adapters().remove(0);
+    let device = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("null device");
+    // Zero is a minimized window.
+    for size in [(8, 6), (20, 10), (0, 0)] {
+        surface.set_null_size(size.0, size.1).expect("null surface");
+        let caps = device.surface_capabilities(&surface);
+        assert!(caps.is_supported());
+        assert_eq!(caps.current_size, Some(size));
+        assert_eq!(adapter.surface_capabilities(&surface), caps);
+    }
+}
+
+#[test]
 fn configurations_are_validated_against_the_capabilities() {
     let (_instance, mut surface, mut device) = setup(8, 8);
     let invalid = |device: &mut Device, surface: &mut Surface, config: SurfaceConfiguration| {

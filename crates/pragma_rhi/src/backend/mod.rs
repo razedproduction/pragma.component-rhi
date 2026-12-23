@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(all(feature = "wgpu", test))]
 pub(crate) use gpu::FailMap;
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::{GpuDevice, capabilities as gpu_surface_capabilities, map_backend};
+pub(crate) use gpu::{GpuDevice, GpuSurface, map_backend};
 pub(crate) use null::NullDevice;
 
 #[cfg(feature = "wgpu")]
