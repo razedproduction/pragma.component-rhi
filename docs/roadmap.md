@@ -770,9 +770,9 @@ Use a standalone consumer before integrating any solver.
 - [ ] Exercise Win32 and supported Linux surfaces, queue compatibility,
       minimized windows, resize, timeout, discard, outdated and lost surfaces.
       Verify safe semaphore reuse and old swapchain retirement.
-      *Open: Win32 is verified on GTX 650 and lavapipe; Xlib, Xcb and Wayland
-      creation only compiles (Linux target check and clippy). No hardware run
-      produced an acquire timeout, see the review record.*
+      *Open: Win32 runs on the GTX 650, Xlib, Xcb and Wayland on lavapipe (S9).
+      No run produced an acquire timeout or met a queue family that cannot
+      present.*
 - [x] Lose a device during compilation, pending uploads, readbacks and an
       acquired frame. Reject old handles and late results after recreation.
       Verify resource rebuild and surface takeover. *Loss is injected with
@@ -1840,10 +1840,36 @@ headless.
   `VUID-VkSwapchainCreateInfoKHR-commonparent`). Neither is touched: native does not need it. CI
   therefore validates the window tests on native alone.
 
+#### Acceptance on the GTX 650 — 2026-12-23
+
+Windows 10, NVIDIA GeForce GTX 650, on `276ff94`. This closes the first gap below.
+
+- Both crates, all features, hardware and window tests included: 531 passed, 0 failed, none
+  ignored; the mutation sample and the measurement were left out of that run. 18 test binaries
+  under synchronization validation, `window` on native alone: every test passes and
+  `check_validation.py` is clean.
+- fmt, clippy `-D warnings` (workspace, all targets and features) and the audit pass.
+- `measure_acquire_and_present`, one run, release build, nothing else running. Median / 95th
+  percentile in µs, as in the table above:
+
+| Win32, mode | Provider | acquire | submit | present | frame |
+|---|---|---|---|---|---|
+| `Immediate` | native | 1.6 / 2.1 | 50.9 / 60.5 | 154 / 196 | 209 / 255 |
+| | wgpu | 23.5 / 30.0 | 82.1 / 106 | 220 / 307 | 340 / 445 |
+| `Mailbox` | native | 1.6 / 2.3 | 50.7 / 66.9 | 159 / 212 | 214 / 271 |
+| | wgpu | 23.6 / 34.1 | 82.1 / 113 | 233 / 320 | 354 / 482 |
+| `Fifo` | native | 3.4 / 3.7 | 69.3 / 81.3 | 16584 / 16642 | 16662 / 16718 |
+| | wgpu | 30.1 / 36.6 | 106 / 117 | 16506 / 16552 | 16663 / 16711 |
+
+- With `Fifo` this driver waits for the display inside `present`, on both providers.
+- `rhi_window` on native, looked at on the screen: the square is drawn before the window is
+  minimized and after it is restored. While minimized, the loop skipped 181 frames and nothing
+  failed. The first acquire right after minimizing can still return a frame, which the window
+  test discards.
+
 #### Gaps
 
-- Nothing ran on Windows or on a GPU: Win32 windows, minimizing, the driver's present and the
-  measurement wait for the GTX 650.
+- The author's run had no Windows and no GPU; the acceptance above covers both.
 - Wayland is not in CI. A resize on Wayland only changes the swapchain.
 - `Timeout`, a full card at swapchain creation and a lost device in acquire or present were not
   provoked; their mapping has a host test. Device loss is the simulated one.
