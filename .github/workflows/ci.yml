@@ -51,11 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            adapter: warp
-          - os: ubuntu-latest
-            adapter: lavapipe
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # A hung test must fail fast rather than hang for the default 6 h.
     timeout-minutes: 30
@@ -71,23 +67,95 @@ jobs:
       # The vertical slice (roadmap M3) on the null backend: identical hashes on 1 and N workers.
       - run: cargo run -p pragma_rhi --example rhi_sim -- --null
       - run: cargo doc --workspace --no-deps --all-features
-      # The golden-image suite (roadmap M5, DECISIONS #20) on the runner's software adapter:
-      # WARP (D3D12) on Windows, lavapipe (Mesa's Vulkan llvmpipe) on Linux. The adapter is
-      # required, so a runner without it fails instead of passing silently.
-      - name: lavapipe
+
+  # The native provider on lavapipe, Mesa's software Vulkan driver (DECISIONS.md #86).
+  lavapipe:
+    name: lavapipe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            . -> target/staged
+      - name: Driver, validation layer and a virtual X server
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers xvfb xauth libx11-6 libx11-xcb1 libxcb1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers xvfb xauth libx11-6 libx11-xcb1 libxcb1
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+      # Both archives are pinned and checked. The jobs of a hosted runner are elevated, and the
+      # Vulkan loader then ignores VK_DRIVER_FILES, so the driver is registered as an installer
+      # would do it.
+      - name: Driver and Vulkan loader
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/driver && cd target/driver
+          curl -fsSL --retry 5 --retry-all-errors -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/25.2.8/mesa3d-25.2.8-release-msvc.7z
+          curl -fsSL --retry 5 --retry-all-errors -o loader.zip https://sdk.lunarg.com/sdk/download/1.4.328.1/windows/VulkanRT-X64-1.4.328.1-Components.zip
+          sha256sum -c <<'EOF'
+          e47cfe0be35f0c40c3d488c0e965d10656154ed55cfdfe4f4d79d4395672dc02 *mesa.7z
+          293efbb2c11e60429df7770f40e3c5c811a7fa42af81de0cc41e8718ddb2b373 *loader.zip
+          EOF
+          7z e -y mesa.7z x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json > /dev/null
+          7z e -y loader.zip VulkanRT-X64-1.4.328.1-Components/x64/vulkan-1.dll > /dev/null
+          ls -l
+          cygpath -w "$PWD" >> "$GITHUB_PATH"
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
       - name: Verify the packaged Slang distribution and compiler import closure
         run: python tools/package_slang.py
-      - name: Built SPIRV-Tools v2026.5
+      - name: Native tests with synchronization validation
         if: runner.os == 'Linux'
+        run: xvfb-run -a -s '-screen 0 1280x800x24 -noreset' python tools/native_tests.py
+      - name: Native tests with staged buffers
+        if: runner.os == 'Linux'
+        run: python tools/native_tests.py --staged
+      - name: Native tests
+        if: runner.os == 'Windows'
+        run: python tools/native_tests.py --no-validation
+      # The golden images (roadmap M5, DECISIONS #20). The adapter is required, so a runner
+      # without it fails instead of passing silently.
+      - name: golden images
+        run: cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --dump target/golden
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.os }}
+          path: |
+            target/native/*.log
+            target/golden
+          if-no-files-found: warn
+
+  spirv-val:
+    name: SPIR-V validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Built SPIRV-Tools v2026.5
         id: spirv-val
         uses: actions/cache@v4
         with:
           path: target/validator/tools/spirv-val
           key: spirv-val-340b4c41f92610d914abbf3754ba2354856a580f-fb1379425b16e58dcbdda7be0f8604a7f5cdce78
       - name: Build SPIRV-Tools v2026.5
-        if: runner.os == 'Linux' && steps.spirv-val.outputs.cache-hit != 'true'
+        if: steps.spirv-val.outputs.cache-hit != 'true'
         run: |
           set -eo pipefail
           mkdir -p target/spirv/external/spirv-headers
@@ -98,124 +166,17 @@ jobs:
           cmake -S target/spirv -B target/validator -DSPIRV-Headers_SOURCE_DIR="$PWD/target/spirv/external/spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
           cmake --build target/validator --target spirv-val --parallel 4
       - name: Validate Slang output with SPIRV-Tools v2026.5
-        if: runner.os == 'Linux'
         run: |
           set -eo pipefail
-          target/validator/tools/spirv-val --target-env vulkan1.2 target/slang/shaders/integer.spv
+          target/validator/tools/spirv-val --target-env vulkan1.2 crates/pragma_rhi_vk/shaders/integer.spv
           for variant in scan0 scan1 colorVS colorPS quadVS quadPS gradient reduce scanblock scanadd particle clampargs texsample texstore drawclamp colorUniformVS particleVS particlePS; do
-            target/validator/tools/spirv-val --target-env vulkan1.2 "target/slang/shaders/$variant.spv"
+            target/validator/tools/spirv-val --target-env vulkan1.2 "crates/pragma_rhi_vk/shaders/$variant.spv"
           done
           # What the native admission writes for its test shaders and for mutated ones
           # (DECISIONS #64). Fixed seed.
           export PRAGMA_SPIRV_VAL="$PWD/target/validator/tools/spirv-val"
           cargo test -p pragma_rhi_vk --lib admit
           PRAGMA_MUTANTS=100000 PRAGMA_SEED=1 cargo test --release -p pragma_rhi --all-features --lib mutants -- --ignored --nocapture
-      - name: Native headless transfers and compute with synchronization validation
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
-          VK_LOADER_DEBUG: layer
-        run: |
-          set -eo pipefail
-          export VK_LAYER_SETTINGS_PATH="$PWD/target"
-          cat > target/vk_layer_settings.txt <<'EOF'
-          khronos_validation.validate_sync = true
-          khronos_validation.report_flags = info,warn,error
-          khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
-          khronos_validation.log_filename = stdout
-          EOF
-          VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
-          test -f "$VK_DRIVER_FILES"
-          export VK_DRIVER_FILES
-          # A virtual X server for the swapchain tests. -noreset: it would restart after the
-          # last window of a test, while the next one connects.
-          window() { xvfb-run -a -s '-screen 0 1280x800x24 -noreset' "$@"; }
-          window cargo test -p pragma_rhi_vk --lib -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/native.log
-          cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture 2>&1 | tee target/headless.log
-          cargo test -p pragma_rhi --no-default-features --features native --test slang -- --ignored --nocapture 2>&1 | tee target/slang.log
-          cargo test -p pragma_rhi --no-default-features --features native --test scan -- --ignored --nocapture 2>&1 | tee target/scan.log
-          cargo test -p pragma_rhi_vk --test dispatch -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/dispatch.log
-          cargo test -p pragma_rhi --no-default-features --features native --test compute -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/compute.log
-          cargo test -p pragma_rhi --no-default-features --features native --test textures -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/textures.log
-          cargo test -p pragma_rhi --no-default-features --features native --test oracle -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/oracle.log
-          grep -i llvmpipe target/scan.log
-          grep -F 'scan restart: zero compiler starts' target/scan.log
-          grep -F 'scan cold=1 warm=0 repaired=1 builds=8 alternating=8' target/scan.log
-          grep -i llvmpipe target/slang.log
-          grep -F 'Bc1 exact' target/slang.log
-          cargo test -p pragma_rhi_vk --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/leaf-render.log
-          cargo test -p pragma_rhi --no-default-features --features native --test render -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/render.log
-          cargo test -p pragma_rhi --no-default-features --features native --test timing -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/timing.log
-          cargo test -p pragma_rhi --no-default-features --features native --test coupling -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/coupling.log
-          # naga lays out workgroup arrays for wgpu too, which the layer refuses
-          # (VUID-StandaloneSpirv-None-10684); only the native leaf corrects it (DECISIONS #64).
-          # That one wgpu test runs in the next step, without the layer.
-          cargo test -p pragma_rhi --all-features --test admission -- --include-ignored --nocapture --test-threads=1 --skip wgpu_keeps_what_memory_holds 2>&1 | tee target/admission.log
-          grep -F 'native against wgpu' target/admission.log
-          cargo test -p pragma_rhi --all-features --test limits -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/limits.log
-          # Null, wgpu and native run the same programs (DECISIONS.md #72 to #74).
-          cargo test -p pragma_rhi --all-features --test lifetimes -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/lifetimes.log
-          cargo test -p pragma_rhi --all-features --test empty_groups -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/empty-groups.log
-          cargo test -p pragma_rhi --all-features --test object_cost -- --include-ignored --nocapture --test-threads=1 2>&1 | tee target/object-cost.log
-          grep -F 'picture objects=200 variant=change' target/object-cost.log
-          # Compilation away from the calling thread (DECISIONS.md #77).
-          cargo test -p pragma_rhi --no-default-features --features native --lib background -- --ignored --nocapture --test-threads=1 2>&1 | tee target/background.log
-          # Loads outside an image with every guard, and what each costs (DECISIONS.md #79).
-          cargo test --release -p pragma_rhi --all-features --lib guards -- --ignored --nocapture --test-threads=1 2>&1 | tee target/guards.log
-          grep -F 'load-cost scene=loads variant=Device' target/guards.log
-          # Readbacks use their staging buffers again (DECISIONS.md #81).
-          cargo test -p pragma_rhi --all-features --lib upload -- --ignored --nocapture --test-threads=1 2>&1 | tee target/uploads.log
-          # Surfaces, Xlib and Xcb, native alone: wgpu breaks rules of the layer when a surface
-          # changes its device (DECISIONS #69). The next step compares the two.
-          PRAGMA_PROVIDER=native window cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1 --skip measure 2>&1 | tee target/window.log
-          grep -F 'Native on Xcb' target/window.log
-          # Again as on a discrete GPU: every unmapped buffer is staged (DECISIONS #68), which
-          # lavapipe's single memory type would not do by itself.
-          for suite in headless oracle compute textures render limits; do
-            RUSTFLAGS="-D warnings --cfg pragma_staging" CARGO_TARGET_DIR=target/staged cargo test -p pragma_rhi --no-default-features --features native --test "$suite" -- --include-ignored --nocapture --test-threads=1 2>&1 | tee "target/staged-$suite.log"
-          done
-          for suite in dispatch render; do
-            RUSTFLAGS="-D warnings --cfg pragma_staging" CARGO_TARGET_DIR=target/staged cargo test -p pragma_rhi_vk --test "$suite" -- --include-ignored --nocapture --test-threads=1 2>&1 | tee "target/staged-leaf-$suite.log"
-          done
-          cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang --adapter lavapipe 2>&1 | tee target/parity.log
-          grep -F 'Native llvmpipe' target/parity.log
-          python tools/check_validation.py target/native.log target/headless.log target/slang.log target/scan.log target/dispatch.log target/compute.log target/textures.log target/leaf-render.log target/render.log target/timing.log target/coupling.log target/admission.log target/limits.log target/lifetimes.log target/empty-groups.log target/object-cost.log target/background.log target/guards.log target/uploads.log target/window.log target/parity.log target/oracle.log target/staged-*.log
-      - name: Reference headless transfers
-        if: runner.os == 'Linux'
-        run: |
-          cargo test -p pragma_rhi --no-default-features --features wgpu --test headless -- --include-ignored --nocapture
-          cargo test -p pragma_rhi --all-features --test admission -- --ignored --exact --nocapture wgpu_keeps_what_memory_holds
-          xvfb-run -a -s '-screen 0 1280x800x24 -noreset' cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1 --skip measure
-      - if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-validation
-          path: |
-            target/native.log
-            target/headless.log
-            target/slang.log
-            target/scan.log
-            target/dispatch.log
-            target/compute.log
-            target/textures.log
-            target/admission.log
-            target/limits.log
-            target/object-cost.log
-            target/window.log
-            target/oracle.log
-            target/staged-*.log
-            target/parity.log
-          if-no-files-found: warn
-      - name: golden images (${{ matrix.adapter }})
-        run: cargo run -p pragma_rhi --example rhi_golden -- --adapter ${{ matrix.adapter }} --dump target/golden
-      # On a mismatch: every scene image (PPM) and the golden.txt the run would bless.
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: golden-${{ matrix.adapter }}
-          path: target/golden
-          if-no-files-found: ignore
 
   fuzz:
     name: fuzz (${{ matrix.target }}, 60 s)
@@ -270,6 +231,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   providers:
+    name: Null alone
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -277,17 +239,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Null, native, reference and combined facade
+      # The default features run in the jobs above; Null alone runs here.
+      - run: cargo clippy -p pragma_rhi --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p pragma_rhi --no-default-features
+      # Null alone needs no Vulkan, and no build of a user contains a WGSL front end
+      # (DECISIONS.md #83, #85). The lock files are the audit's.
+      - name: dependencies of a normal build
         shell: bash
         run: |
           set -euo pipefail
-          for features in "" native wgpu native,wgpu; do
-            cargo test -p pragma_rhi --no-default-features --features "$features" --lib --tests
-          done
-          tree=$(cargo tree -p pragma_rhi --no-default-features --features native -e normal --prefix none)
-          if grep -E '^(wgpu(-[^ ]+)?|pollster) ' <<< "$tree"; then
-            exit 1
-          fi
+          null=$(cargo tree -p pragma_rhi --no-default-features -e normal --prefix none)
+          if grep -E '^(ash|pragma_rhi_vk) ' <<< "$null"; then exit 1; fi
+          full=$(cargo tree -p pragma_rhi -e normal,features --target all)
+          grep -F 'naga feature "spv-in"' <<< "$full"
+          if grep -F 'naga feature "wgsl-in"' <<< "$full"; then exit 1; fi
 
   miri:
     name: Miri
