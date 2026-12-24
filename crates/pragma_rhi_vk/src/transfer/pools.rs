@@ -356,7 +356,8 @@ mod tests {
         let mut held: Vec<(u64, vk::DescriptorSet)> = Vec::new();
         let mut random = 1u32;
         let mut pools = std::collections::HashSet::new();
-        for id in 1..4000u64 {
+        // Miri is a few hundred times slower: there one time of growing and shrinking.
+        for id in 1..if cfg!(miri) { 1000 } else { 4000u64 } {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let layout = u64::from(random >> 8) % 3;
             // Grows for a while, then shrinks.

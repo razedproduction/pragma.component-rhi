@@ -456,6 +456,7 @@ mod tests {
     /// The leaf's own check takes the fullest layout the facade lets through: every class at
     /// its limit in every stage, no binding shared between stages.
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
     fn the_leaf_takes_every_layout_within_the_limits() {
         let mut tight = desktop();
         tight.max_descriptor_set_storage_buffers = 64;
