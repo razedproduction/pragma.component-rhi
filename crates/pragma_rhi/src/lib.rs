@@ -1,15 +1,15 @@
 //! A Render Hardware Interface for game engines and frameworks built on
 //! [`pragma_core`](https://docs.rs/pragma_core).
 //!
-//! An [`Instance`] enumerates [`Adapter`]s of the enabled backends — Vulkan and D3D12 through
-//! wgpu, and a headless, deterministic null backend — and an adapter creates a [`Device`]. The
+//! An [`Instance`] enumerates [`Adapter`]s of the enabled backends — native Vulkan 1.2,
+//! and a headless, deterministic null backend — and an adapter creates a [`Device`]. The
 //! device creates buffers, textures, texture views and samplers from descriptors it validates
 //! against its [`Limits`], and names them by `Copy` generational handles. Every failure,
 //! including device loss and out-of-memory, is an [`RhiError`]; nothing panics.
 //!
-//! Shader modules (WGSL or SPIR-V) are validated by naga on every backend, except that a
+//! Shader modules are SPIR-V, validated by naga on every backend, except that a
 //! build with the `native` feature describes a reviewed registry binary from the registry. The
-//! native provider takes SPIR-V only and writes the SPIR-V the driver gets itself
+//! native provider writes the SPIR-V the driver gets itself
 //! ([`Device::create_shader_module`]). Bind group layouts, bind groups, pipeline layouts and render and compute pipelines are checked against each
 //! other and the shaders' interfaces before a backend compiles anything. Pipelines are cached
 //! per device and can be compiled on a pragma.core executor's blocking pool
@@ -30,8 +30,15 @@
 //! `raw-window-handle` (or a null surface for tests) is configured, acquired and presented by the
 //! device; an outdated swapchain is a [`SurfaceError::Outdated`], never a panic.
 //!
-//! No wgpu type appears in the public API (DECISIONS.md #8); `docs/architecture.md` in the
-//! repository describes the design.
+//! No Vulkan type appears in the API of a device; `docs/architecture.md` in the repository
+//! describes the design.
+//!
+//! ## Cargo features
+//!
+//! `native` (default) compiles the Vulkan provider in. It opens the system's Vulkan library when
+//! an [`Instance`] asks for [`Backends::VULKAN`], so the same program also runs on a machine
+//! without one, where only the null adapter is listed. With `default-features = false` the crate
+//! has the null backend alone and no dependency on Vulkan.
 //!
 //! ```
 //! use pragma_rhi::{
@@ -76,8 +83,7 @@
 //! (DECISIONS.md #27). `pragma_core` types appear in the API ([`ThreadPool`](pragma_core::jobs::ThreadPool), `Resources`,
 //! `Executor`, the sources of [`RhiError::Graph`] and [`RhiError::Task`]); the crate re-exports
 //! the [`pragma_core`] it is built with, and a new major version of `pragma_core` means a new
-//! major version of `pragma_rhi`. wgpu is an implementation detail: changing its version is not
-//! a breaking change. The minimum supported Rust version (1.88) is raised only in a minor release.
+//! major version of `pragma_rhi`. The minimum supported Rust version (1.88) is raised only in a minor release.
 //!
 //! ## Integrating into an engine
 //!
@@ -125,7 +131,7 @@
 //!    any number of workers. The null backend executes copies, clears and resolves, keeps
 //!    texture bytes, and with [`NullConfig::latency`] keeps submissions in flight, so frame
 //!    pacing, deferred destruction and readback are testable without a GPU; pixel results are
-//!    checked on software adapters (WARP, lavapipe).
+//!    checked on a software adapter (lavapipe).
 //! 8. **Shutdown.** [`Device::wait_idle`], then drop the device before the executor and the
 //!    pool (struct fields drop in declaration order).
 //!
@@ -271,10 +277,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]
-// Proving that wgpu's pipeline handles are `Send` walks wgpu-core's registry types deeper than
-// the default 128; newer compilers turn that overflow into an error (rust-lang/rust#159228).
-#![recursion_limit = "256"]
 
+// A build with Null alone carries out the copies and clears and drops the rest of a submission.
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod backend;
 mod binding;
 mod commands;
@@ -294,6 +299,9 @@ mod submit;
 mod surface;
 mod timing;
 mod upload;
+#[cfg(test)]
+#[path = "../tests/common/wgsl.rs"]
+mod wgsl;
 
 pub use binding::{
     BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayoutDescriptor,
@@ -337,7 +345,7 @@ pub use resource::{
 };
 pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
-    ShaderStages, SourceLocation,
+    ShaderStages,
 };
 pub use surface::{
     CompositeAlphaMode, PresentMode, Surface, SurfaceCapabilities, SurfaceConfiguration,

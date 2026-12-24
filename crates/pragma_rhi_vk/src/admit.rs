@@ -80,7 +80,7 @@ pub enum ImageLoadGuard {
 ///
 /// Entry points do not share a module: a capability then belongs to the stage that needs it,
 /// and NVIDIA 475.14 (GTX 650) passed zero instead of a flat integer between two stages created
-/// from one module, whose SPIR-V was valid. wgpu writes one module per entry point too.
+/// from one module, whose SPIR-V was valid.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Entry {
     words: Vec<u32>,

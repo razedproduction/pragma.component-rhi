@@ -1,5 +1,5 @@
 //! Lifetimes of layouts, pipelines and bind groups (DECISIONS.md #72): the same program on
-//! every provider. Null runs always; run wgpu and native with `--ignored` on a Vulkan adapter.
+//! both providers. Null runs always; run native with `--ignored` on a Vulkan adapter.
 #![forbid(unsafe_code)]
 // Test arithmetic on small bounded sizes.
 #![allow(
@@ -380,13 +380,6 @@ fn all(provider: Provider, rounds: usize) -> Result {
 #[test]
 fn null_frees_what_nobody_needs() -> Result {
     all(Provider::Null, 600)
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "Vulkan hardware"]
-fn wgpu_frees_what_nobody_needs() -> Result {
-    all(Provider::Wgpu, 600)
 }
 
 #[cfg(feature = "native")]

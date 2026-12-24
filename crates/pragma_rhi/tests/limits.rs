@@ -418,7 +418,7 @@ fn native_requests_above_the_adapter_name_the_limit() -> Result {
     Ok(())
 }
 
-/// What lavapipe reports, read by both providers on 2026-12-24 before wgpu was removed
+/// What lavapipe reports, read alike by wgpu and the native provider on 2026-12-24
 /// (DECISIONS.md #83). These follow from the device's own limits by one rule, so another
 /// adapter prints them for a comparison by hand.
 #[test]
@@ -462,40 +462,6 @@ fn native_reads_the_device_as_expected() -> Result {
         ];
         assert_eq!(found.map(|(_, value)| value), expected);
     }
-    Ok(())
-}
-
-/// The same device through wgpu: equal where both read one Vulkan limit the same way. The
-/// others differ on purpose, see `docs/architecture.md`, "Limits of a native adapter".
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "Vulkan hardware"]
-fn native_reads_the_device_as_wgpu_does() -> Result {
-    let native = adapter()?;
-    let desc = InstanceDescriptor {
-        backends: Backends::VULKAN,
-        ..Default::default()
-    };
-    let wgpu = Instance::try_new(&desc, Provider::Wgpu)?
-        .try_adapters()?
-        .into_iter()
-        .find(|a| a.info().backend == Backend::Vulkan && a.info().name == native.info().name)
-        .ok_or("wgpu does not list this device")?;
-    eprintln!("wgpu: {:#?}", wgpu.limits());
-    let (n, w) = (native.limits(), wgpu.limits());
-    macro_rules! same {
-        ($($field:ident)*) => {$(
-            assert_eq!(n.$field, w.$field, stringify!($field));
-        )*};
-    }
-    same!(
-        max_texture_dimension_1d max_texture_dimension_2d max_texture_dimension_3d
-        max_texture_array_layers max_bind_groups max_bind_groups_plus_vertex_buffers
-        max_vertex_buffers max_color_attachments max_compute_invocations_per_workgroup
-        max_compute_workgroup_size_x max_compute_workgroup_size_y max_compute_workgroup_size_z
-    );
-    assert!(n.max_buffer_size <= w.max_buffer_size);
-    assert!(n.max_compute_workgroups_per_dimension <= w.max_compute_workgroups_per_dimension);
     Ok(())
 }
 

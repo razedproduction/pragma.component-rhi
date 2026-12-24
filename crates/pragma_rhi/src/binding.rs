@@ -270,7 +270,7 @@ pub struct BindGroupLayoutEntry {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BindGroupLayoutDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The bindings, in any order.
     pub entries: &'a [BindGroupLayoutEntry],
@@ -422,7 +422,7 @@ pub struct BindGroupEntry {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BindGroupDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// Exactly one entry for every entry of the layout, in any order.
     pub entries: &'a [BindGroupEntry],
@@ -486,7 +486,7 @@ pub struct BindGroupInfo {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PipelineLayoutDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The layout of bind group `i` is `bind_group_layouts[i]`; at most
     /// [`Limits::max_bind_groups`].

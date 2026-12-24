@@ -9,10 +9,3 @@ lavapipe msaa_resolve ed69ffd05ed61b7f
 lavapipe srgb 5d9a5b26c062f17f 84b9eafab49e4b84
 lavapipe textured 7d92ddd474574b4c
 lavapipe triangles 5517edf9594cc884
-warp blend 93c4aa22dd1b756d
-warp compute 9d51dc0715786836
-warp depth_cull 492e794b16462f81
-warp msaa_resolve 4cd1a9f3c1703ad6
-warp srgb 9f93bf6617f01d54
-warp textured c444e5d6d946a6f1
-warp triangles 5a5e5453f3d6527b

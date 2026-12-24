@@ -2,6 +2,9 @@
 //! same transfers on every GPU adapter present, and recording on the pragma.core frame graph.
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "common/wgsl.rs"]
+mod wgsl;
+
 use core::num::NonZeroU64;
 
 use pragma_rhi::pragma_core::graph::{GraphError, Resources};
@@ -31,10 +34,10 @@ fn null_device() -> Device {
         .expect("a null device")
 }
 
-/// A device on every Vulkan / D3D12 adapter of the machine (none on CI runners).
+/// A device on every Vulkan adapter of the machine (none on CI runners).
 fn gpu_devices() -> Vec<(String, Device)> {
     let instance = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     });
     instance
@@ -325,7 +328,7 @@ fn buffer_entry(binding: u32, buffer: Buffer) -> BindGroupEntry {
 fn shaded(device: &mut Device) -> Result<Shaded, RhiError> {
     let module = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("shaded"),
-        source: ShaderSource::Wgsl(SHADER),
+        source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
     })?;
     let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: None,
@@ -731,12 +734,12 @@ fn vertex_buffers_must_hold_every_drawn_element() {
     let module = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: None,
-            source: ShaderSource::Wgsl(
+            source: ShaderSource::SpirV(&wgsl::spirv(
                 "@vertex fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
                      return vec4<f32>(p, 0.0, 1.0);
                  }
                  @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
-            ),
+            )),
         })
         .expect("a module");
     let layout = device

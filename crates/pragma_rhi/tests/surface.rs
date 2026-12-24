@@ -64,7 +64,7 @@ fn capabilities_depend_on_the_adapter() {
 
     // GPU adapters cannot present to a null surface, and a GPU-only instance cannot make one.
     let gpus = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     });
     for adapter in gpus.adapters() {

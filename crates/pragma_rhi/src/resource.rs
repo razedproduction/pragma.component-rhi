@@ -64,7 +64,7 @@ bitflags! {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct BufferDescriptor<'a> {
-    /// A debug label, passed to the backend (graphics debuggers show it).
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The size in bytes; not zero, at most [`Limits::max_buffer_size`].
     pub size: u64,
@@ -451,7 +451,7 @@ bitflags! {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TextureDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The size; no dimension may be zero.
     pub size: Extent3d,
@@ -829,7 +829,7 @@ pub enum TextureAspect {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct TextureViewDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The view dimension; `None` picks the texture's own (`D2Array` for a 2D texture with
     /// several layers).
@@ -1090,7 +1090,7 @@ pub enum CompareFunction {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct SamplerDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// Addressing along `u`.
     pub address_mode_u: AddressMode,

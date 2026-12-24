@@ -4,7 +4,7 @@ use pragma_core::graph::GraphError;
 use pragma_core::tasks::AsyncError;
 
 use crate::handle::ResourceKind;
-use crate::shader::{ShaderStage, SourceLocation};
+use crate::shader::ShaderStage;
 use crate::surface::SurfaceError;
 
 /// An error of an RHI operation.
@@ -29,10 +29,6 @@ pub enum RhiError {
     /// The selected native provider does not implement this operation yet.
     #[error("unsupported native operation: {0}")]
     NativeUnsupported(&'static str),
-    /// The native provider takes no WGSL, only SPIR-V (DECISIONS.md #64). A SPIR-V module it
-    /// refuses is [`RhiError::ShaderRejected`].
-    #[error("the native provider takes SPIR-V shader modules only")]
-    UntrustedShader,
     /// The native queue wait failed with this Vulkan result. Recreate the device.
     #[error("native queue wait failed ({0}), device epoch closed")]
     NativeQueueWait(i32),
@@ -109,13 +105,11 @@ pub enum RhiError {
         dependents: u32,
     },
     /// A shader module failed to parse or to validate.
-    #[error("{}", shader_message(.message, .location.as_ref()))]
+    #[error("shader error: {message}")]
     #[non_exhaustive]
     Shader {
         /// What is wrong, as naga reports it.
         message: String,
-        /// Where in the WGSL source, when the error has a location (SPIR-V errors have none).
-        location: Option<SourceLocation>,
     },
     /// A SPIR-V module was refused before or during translation, by a named rule: its size or
     /// structure on every provider, or the subset the native provider admits
@@ -222,13 +216,6 @@ fn command_message(label: Option<&str>, command: &str, reason: &str) -> String {
     match label {
         Some(label) => format!("invalid command `{command}` in `{label}`: {reason}"),
         None => format!("invalid command `{command}`: {reason}"),
-    }
-}
-
-fn shader_message(message: &str, location: Option<&SourceLocation>) -> String {
-    match location {
-        Some(at) => format!("shader error at {}:{}: {message}", at.line, at.column),
-        None => format!("shader error: {message}"),
     }
 }
 

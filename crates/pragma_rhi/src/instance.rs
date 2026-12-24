@@ -1,7 +1,5 @@
 //! The instance, adapter enumeration and device creation.
 
-#[cfg(feature = "wgpu")]
-use crate::backend::{GpuDevice, map_backend};
 use bitflags::bitflags;
 
 use crate::backend::{DeviceBackend, NullDevice};
@@ -10,23 +8,27 @@ use crate::{Device, DeviceDescriptor, Limits, RhiError};
 bitflags! {
     /// The backends an [`Instance`] enumerates adapters of.
     ///
+    /// The values are stable, so a program may store them. Bit 1 was Direct3D 12 in version 1
+    /// and stays reserved: read a stored mask with [`Self::from_bits_truncate`], which drops it,
+    /// and choose a backend again if nothing is left.
+    ///
     /// ```
     /// use pragma_rhi::{Backends, Instance, InstanceDescriptor};
     ///
-    /// // The GPU backends only, without the null adapter.
+    /// // Vulkan only, without the null adapter.
     /// let gpus = Instance::new(&InstanceDescriptor {
-    ///     backends: Backends::VULKAN | Backends::DX12,
+    ///     backends: Backends::VULKAN,
     ///     ..InstanceDescriptor::default()
     /// });
     /// # let _ = gpus;
-    /// assert!(Backends::all().contains(Backends::NULL));
+    /// // A setting of version 1: Vulkan and Direct3D 12.
+    /// assert_eq!(Backends::from_bits_truncate(0b011), Backends::VULKAN);
     /// ```
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Backends: u8 {
         /// Vulkan (Windows, Linux).
         const VULKAN = 1 << 0;
-        /// Direct3D 12 (Windows).
-        const DX12 = 1 << 1;
+        // 1 << 1 was DX12 until 2.0 and is never used again (DECISIONS.md #84).
         /// The headless null backend (everywhere).
         const NULL = 1 << 2;
     }
@@ -54,10 +56,8 @@ impl Default for Backends {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
-    /// Vulkan, through wgpu or directly: see [`Instance::provider`].
+    /// Vulkan.
     Vulkan,
-    /// Direct3D 12, through wgpu.
-    Dx12,
     /// The headless null backend.
     Null,
 }
@@ -89,7 +89,7 @@ pub enum DeviceType {
     DiscreteGpu,
     /// A GPU of a virtual machine.
     VirtualGpu,
-    /// A software rasterizer (WARP, lavapipe) or the null backend.
+    /// A software rasterizer (lavapipe) or the null backend.
     Cpu,
 }
 
@@ -184,7 +184,7 @@ impl InstanceDescriptor {
     }
 }
 
-/// Implementation selected for hardware enumeration, or Null alone.
+/// An implementation that [`Instance::try_new`] opens alone.
 /// ```
 /// use pragma_rhi::{Instance, InstanceDescriptor, Provider};
 /// assert_eq!(Instance::new(&InstanceDescriptor::null()).provider(), Provider::Null);
@@ -194,9 +194,7 @@ impl InstanceDescriptor {
 pub enum Provider {
     /// Only the deterministic headless implementation.
     Null,
-    /// The 1.x Vulkan and DX12 reference implementation.
-    Wgpu,
-    /// Direct Vulkan.
+    /// Vulkan, on the device's own driver.
     Native,
 }
 
@@ -206,7 +204,7 @@ pub enum Provider {
 /// assert!(matches!(Instance::try_new(&InstanceDescriptor::null(), Provider::Native),
 ///     Err(ProviderError::Disabled(Provider::Native))));
 /// ```
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProviderError {
     /// No appropriate backend enabled by the descriptor.
@@ -285,6 +283,34 @@ impl NativeInstance {
     }
 }
 
+/// The Vulkan side of an instance.
+enum Hardware {
+    /// Not asked for.
+    None,
+    #[cfg(feature = "native")]
+    Native(NativeInstance),
+    /// Asked for, but not to be had: the adapters are missing for this reason.
+    Missing(ProviderError),
+}
+
+impl Hardware {
+    #[cfg(feature = "native")]
+    fn open() -> Self {
+        match pragma_rhi_vk::Loader::load() {
+            Ok(loader) => Self::Native(NativeInstance {
+                loader,
+                instance: std::sync::Mutex::new(None),
+            }),
+            Err(error) => Self::Missing(native_error(error)),
+        }
+    }
+
+    #[cfg(not(feature = "native"))]
+    const fn open() -> Self {
+        Self::Missing(ProviderError::NotCompiled(Provider::Native))
+    }
+}
+
 /// The entry point: enumerates adapters.
 ///
 /// ```
@@ -295,12 +321,12 @@ impl NativeInstance {
 /// for adapter in instance.adapters() {
 ///     println!("{:?}: {}", adapter.info().backend, adapter.info().name);
 /// }
+/// if let Err(why) = instance.try_adapters() {
+///     println!("no GPU: {why}");
+/// }
 /// ```
 pub struct Instance {
-    #[cfg(feature = "native")]
-    native: Option<NativeInstance>,
-    #[cfg(feature = "wgpu")]
-    pub(crate) wgpu: Option<wgpu::Instance>,
+    hardware: Hardware,
     pub(crate) null: Option<NullConfig>,
 }
 
@@ -314,37 +340,27 @@ impl core::fmt::Debug for Instance {
 }
 
 impl Instance {
-    /// Creates an instance. Loading a GPU API never fails here: a missing driver only means
-    /// that [`Self::adapters`] lists no adapter of that backend.
+    /// Opens every backend of `desc.backends`: Vulkan through the native provider (the Cargo
+    /// feature `native`, on by default), and the null backend. This is the way to open an
+    /// instance; [`Self::try_new`] is for a program that wants one provider or an error.
+    ///
+    /// It never fails: without a Vulkan library or driver, [`Self::adapters`] lists no GPU and
+    /// [`Self::try_adapters`] says why. No Vulkan is touched when [`Backends::VULKAN`] is not
+    /// asked for.
     #[must_use]
     pub fn new(desc: &InstanceDescriptor) -> Self {
-        #[cfg(feature = "wgpu")]
-        let wgpu = {
-            let mut gpu = wgpu::Backends::empty();
-            if desc.backends.contains(Backends::VULKAN) {
-                gpu |= wgpu::Backends::VULKAN;
-            }
-            if desc.backends.contains(Backends::DX12) {
-                gpu |= wgpu::Backends::DX12;
-            }
-            (!gpu.is_empty()).then(|| {
-                let mut instance = wgpu::InstanceDescriptor::new_without_display_handle();
-                instance.backends = gpu;
-                wgpu::Instance::new(instance)
-            })
-        };
         Self {
-            #[cfg(feature = "wgpu")]
-            wgpu,
-            #[cfg(feature = "native")]
-            native: None,
+            hardware: if desc.backends.contains(Backends::VULKAN) {
+                Hardware::open()
+            } else {
+                Hardware::None
+            },
             null: desc.backends.contains(Backends::NULL).then_some(desc.null),
         }
     }
 
-    /// Select exactly one provider. Hardware providers may also list Null
-    /// last if enabled. Native requires Vulkan and ignores the DX12 bit.
-    /// Use [`Self::try_adapters`] to retain enumeration diagnostics.
+    /// Opens exactly one provider and nothing else: a native instance has no null adapter,
+    /// whatever `desc.backends` says beside [`Backends::VULKAN`].
     ///
     /// # Errors
     /// Returns mask, feature or loader errors without trying another provider.
@@ -355,107 +371,75 @@ impl Instance {
     /// # Ok::<(), ProviderError>(())
     /// ```
     pub fn try_new(desc: &InstanceDescriptor, provider: Provider) -> Result<Self, ProviderError> {
-        let mask = match provider {
+        let backends = match provider {
             Provider::Null => Backends::NULL,
-            Provider::Wgpu => Backends::VULKAN | Backends::DX12,
             Provider::Native => Backends::VULKAN,
         };
-        if !desc.backends.intersects(mask) {
+        if !desc.backends.contains(backends) {
             return Err(ProviderError::Disabled(provider));
         }
-        match provider {
-            Provider::Null => Ok(Self::new(&InstanceDescriptor {
-                backends: Backends::NULL,
-                ..*desc
-            })),
-            #[cfg(feature = "wgpu")]
-            Provider::Wgpu => Ok(Self::new(desc)),
-            #[cfg(feature = "native")]
-            Provider::Native => Ok(Self {
-                native: Some(NativeInstance {
-                    loader: pragma_rhi_vk::Loader::load().map_err(native_error)?,
-                    instance: std::sync::Mutex::new(None),
-                }),
-                #[cfg(feature = "wgpu")]
-                wgpu: None,
-                null: desc.backends.contains(Backends::NULL).then_some(desc.null),
-            }),
-            #[cfg(not(feature = "native"))]
-            Provider::Native => Err(ProviderError::NotCompiled(provider)),
-            #[cfg(not(feature = "wgpu"))]
-            Provider::Wgpu => Err(ProviderError::NotCompiled(provider)),
+        let instance = Self::new(&InstanceDescriptor { backends, ..*desc });
+        match instance.hardware {
+            Hardware::Missing(why) => Err(why),
+            _ => Ok(instance),
         }
     }
 
-    /// The Vulkan instance of the native provider, if that is the selected one.
+    /// The Vulkan instance of the native provider, if its library is open.
     #[cfg(feature = "native")]
     pub(crate) fn native_instance(
         &self,
     ) -> Option<Result<pragma_rhi_vk::Instance, pragma_rhi_vk::Error>> {
-        self.native.as_ref().map(NativeInstance::get)
+        match &self.hardware {
+            Hardware::Native(instance) => Some(instance.get()),
+            _ => None,
+        }
     }
 
-    /// Selected implementation. Legacy construction only uses wgpu or Null.
+    /// [`Provider::Native`] when the Vulkan library is open, though it may have no adapter;
+    /// [`Provider::Null`] when there is no hardware behind this instance.
     #[must_use]
-    pub fn provider(&self) -> Provider {
-        #[cfg(feature = "native")]
-        if self.native.is_some() {
-            return Provider::Native;
+    pub const fn provider(&self) -> Provider {
+        match self.hardware {
+            #[cfg(feature = "native")]
+            Hardware::Native(_) => Provider::Native,
+            _ => Provider::Null,
         }
-        #[cfg(feature = "wgpu")]
-        if self.wgpu.is_some() {
-            return Provider::Wgpu;
-        }
-        Provider::Null
     }
 
-    /// Enumerate without mistaking a Null adapter for hardware success.
+    /// As [`Self::adapters`], but an error if Vulkan was asked for and has no adapter, so the
+    /// null adapter is never taken for a GPU.
     ///
     /// # Errors
-    /// Reports unavailable operations and empty hardware searches.
+    /// Why there is no Vulkan adapter: the feature is not compiled in, no Vulkan library, no
+    /// driver, or no device that meets the profile.
+    /// ```
+    /// use pragma_rhi::{Backend, Backends, Instance, InstanceDescriptor};
+    ///
+    /// let vulkan = InstanceDescriptor { backends: Backends::VULKAN, ..Default::default() };
+    /// match Instance::new(&vulkan).try_adapters() {
+    ///     Ok(gpus) => assert!(gpus.iter().all(|gpu| gpu.info().backend == Backend::Vulkan)),
+    ///     Err(why) => eprintln!("{why}"),
+    /// }
+    /// ```
     pub fn try_adapters(&self) -> Result<Vec<Adapter>, ProviderError> {
-        #[cfg(feature = "native")]
-        if let Some(instance) = self.native_instance() {
-            let adapters = instance.and_then(|i| i.adapters());
-            return adapters.map_err(native_error).map(|adapters| {
-                adapters
-                    .into_iter()
-                    .map(|a| {
-                        let (vendor, device, kind) = a.identity();
-                        let device_type = match kind {
-                            1 => DeviceType::IntegratedGpu,
-                            2 => DeviceType::DiscreteGpu,
-                            3 => DeviceType::VirtualGpu,
-                            4 => DeviceType::Cpu,
-                            _ => DeviceType::Other,
-                        };
-                        Adapter {
-                            info: AdapterInfo {
-                                name: a.name(),
-                                vendor,
-                                device,
-                                device_type,
-                                backend: Backend::Vulkan,
-                            },
-                            limits: Limits::from_native(&a.limits()),
-                            inner: AdapterInner::Native(Box::new(a)),
-                        }
-                    })
-                    .collect()
-            });
-        }
-        let adapters = self.reference_and_null();
-        if self.provider() != Provider::Null
-            && adapters.iter().all(|a| a.info.backend == Backend::Null)
-        {
-            return Err(ProviderError::Unsupported(self.provider()));
-        }
+        let mut adapters = match &self.hardware {
+            Hardware::None => Vec::new(),
+            #[cfg(feature = "native")]
+            Hardware::Native(instance) => {
+                let adapters = instance.get().and_then(|i| i.adapters());
+                let adapters = adapters.map_err(native_error)?;
+                adapters.into_iter().map(Adapter::native).collect()
+            }
+            Hardware::Missing(why) => return Err(why.clone()),
+        };
+        adapters.extend(self.null.map(Adapter::null));
         Ok(adapters)
     }
 
     /// Every adapter of the enabled backends: GPU adapters in the driver's order, then the null
-    /// adapter. A failed native enumeration yields an empty list. Use
-    /// [`Self::try_adapters`] for the cause.
+    /// adapter. Without a GPU only the null adapter is left; [`Self::try_adapters`] has the
+    /// cause.
     ///
     /// ```
     /// use pragma_rhi::{Backend, Instance, InstanceDescriptor};
@@ -466,30 +450,8 @@ impl Instance {
     /// ```
     #[must_use]
     pub fn adapters(&self) -> Vec<Adapter> {
-        #[cfg(feature = "native")]
-        if self.native.is_some() {
-            return self.try_adapters().unwrap_or_default();
-        }
-        self.reference_and_null()
-    }
-
-    fn reference_and_null(&self) -> Vec<Adapter> {
-        #[cfg(not(feature = "wgpu"))]
-        let mut adapters = Vec::new();
-        #[cfg(feature = "wgpu")]
-        let mut adapters: Vec<Adapter> = match &self.wgpu {
-            Some(instance) => {
-                pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
-                    .into_iter()
-                    .filter_map(Adapter::from_wgpu)
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        if let Some(config) = self.null {
-            adapters.push(Adapter::null(config));
-        }
-        adapters
+        self.try_adapters()
+            .unwrap_or_else(|_| self.null.map(Adapter::null).into_iter().collect())
     }
 }
 
@@ -497,8 +459,6 @@ impl Instance {
 pub(crate) enum AdapterInner {
     #[cfg(feature = "native")]
     Native(Box<pragma_rhi_vk::Adapter>),
-    #[cfg(feature = "wgpu")]
-    Wgpu(wgpu::Adapter),
     Null(NullConfig),
 }
 
@@ -551,30 +511,6 @@ bitflags::bitflags! {
     }
 }
 
-#[cfg(feature = "wgpu")]
-impl DeviceFeatures {
-    fn flags() -> [(Self, wgpu::Features); 3] {
-        [
-            (Self::PASS_TIMESTAMPS, wgpu::Features::TIMESTAMP_QUERY),
-            (
-                Self::TEXTURE_COMPRESSION_BC,
-                wgpu::Features::TEXTURE_COMPRESSION_BC,
-            ),
-            (
-                Self::TEXTURE_COMPRESSION_ASTC,
-                wgpu::Features::TEXTURE_COMPRESSION_ASTC,
-            ),
-        ]
-    }
-
-    pub(crate) fn to_wgpu(self) -> wgpu::Features {
-        Self::flags()
-            .into_iter()
-            .filter_map(|(flag, raw)| self.contains(flag).then_some(raw))
-            .fold(wgpu::Features::empty(), |set, flag| set | flag)
-    }
-}
-
 impl Adapter {
     /// Optional capabilities this adapter can enable. Null stores opaque blocks for both families.
     #[must_use]
@@ -596,39 +532,30 @@ impl Adapter {
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),
-            #[cfg(feature = "wgpu")]
-            AdapterInner::Wgpu(adapter) => {
-                let supported = adapter.features();
-                DeviceFeatures::flags()
-                    .into_iter()
-                    .filter_map(|(flag, raw)| supported.contains(raw).then_some(flag))
-                    .collect()
-            }
         }
     }
 
-    #[cfg(feature = "wgpu")]
-    fn from_wgpu(adapter: wgpu::Adapter) -> Option<Self> {
-        let info = adapter.get_info();
-        let backend = map_backend(info.backend)?;
-        let device_type = match info.device_type {
-            wgpu::DeviceType::IntegratedGpu => DeviceType::IntegratedGpu,
-            wgpu::DeviceType::DiscreteGpu => DeviceType::DiscreteGpu,
-            wgpu::DeviceType::VirtualGpu => DeviceType::VirtualGpu,
-            wgpu::DeviceType::Cpu => DeviceType::Cpu,
-            wgpu::DeviceType::Other => DeviceType::Other,
+    #[cfg(feature = "native")]
+    fn native(adapter: pragma_rhi_vk::Adapter) -> Self {
+        let (vendor, device, kind) = adapter.identity();
+        let device_type = match kind {
+            1 => DeviceType::IntegratedGpu,
+            2 => DeviceType::DiscreteGpu,
+            3 => DeviceType::VirtualGpu,
+            4 => DeviceType::Cpu,
+            _ => DeviceType::Other,
         };
-        Some(Self {
-            limits: Limits::from_wgpu(&adapter.limits()),
+        Self {
             info: AdapterInfo {
-                name: info.name,
-                vendor: info.vendor,
-                device: info.device,
+                name: adapter.name(),
+                vendor,
+                device,
                 device_type,
-                backend,
+                backend: Backend::Vulkan,
             },
-            inner: AdapterInner::Wgpu(adapter),
-        })
+            limits: Limits::from_native(&adapter.limits()),
+            inner: AdapterInner::Native(Box::new(adapter)),
+        }
     }
 
     fn null(config: NullConfig) -> Self {
@@ -712,14 +639,6 @@ impl Adapter {
                     .map_err(crate::backend::native_error)?,
                 ))
             }
-            #[cfg(feature = "wgpu")]
-            AdapterInner::Wgpu(adapter) => DeviceBackend::Wgpu(GpuDevice::request(
-                adapter,
-                self.info.backend,
-                desc.label,
-                &desc.required_limits,
-                features,
-            )?),
             AdapterInner::Null(config) => {
                 DeviceBackend::Null(NullDevice::new(config.memory_budget, config.latency))
             }

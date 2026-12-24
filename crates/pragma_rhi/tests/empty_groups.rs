@@ -1,6 +1,6 @@
 //! Bind group layouts without bindings: between two used groups, in a compute and in a render
-//! pipeline, the same on every provider. Null accepts the program without running it; run wgpu
-//! and native with `--ignored` on a Vulkan adapter.
+//! pipeline, the same on both providers. Null accepts the program without running it; run native
+//! with `--ignored` on a Vulkan adapter.
 #![forbid(unsafe_code)]
 use pragma_rhi::*;
 use std::error::Error;
@@ -240,14 +240,6 @@ fn an_empty_group_alone(provider: Provider) -> Result {
 fn null_takes_empty_groups() -> Result {
     an_empty_group_between_two(Provider::Null)?;
     an_empty_group_alone(Provider::Null)
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "Vulkan hardware"]
-fn wgpu_takes_empty_groups() -> Result {
-    an_empty_group_between_two(Provider::Wgpu)?;
-    an_empty_group_alone(Provider::Wgpu)
 }
 
 #[cfg(feature = "native")]

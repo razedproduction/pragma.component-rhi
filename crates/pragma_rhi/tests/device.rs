@@ -180,13 +180,12 @@ fn device_loss_is_an_error_everywhere() {
     );
 }
 
-/// Runs on every Vulkan / D3D12 adapter of the machine (none on CI runners, where this passes
-/// trivially): the same resources as on the null backend, and wgpu's own validation must agree
-/// with ours, so nothing valid here is rejected by the backend.
+/// Runs on every Vulkan adapter of the machine (without one it passes trivially): the same
+/// resources as on the null backend, so nothing valid here is rejected by the backend.
 #[test]
 fn gpu_adapters_create_and_destroy_resources() {
     let instance = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     });
     for adapter in instance.adapters() {

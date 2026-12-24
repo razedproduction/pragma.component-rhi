@@ -18,8 +18,9 @@ categories.workspace = true
 bench = false
 
 [features]
-default = ["wgpu"]
-wgpu = ["dep:wgpu", "dep:pollster"]
+# Vulkan through the native provider. Its library is opened at run time, so a build with it
+# also runs on a machine without Vulkan. Without the feature only the null backend is left.
+default = ["native"]
 native = ["dep:pragma_rhi_vk"]
 
 [dependencies]
@@ -27,15 +28,23 @@ pragma_rhi_vk = { workspace = true, optional = true }
 smallvec = { workspace = true }
 pragma_core = { workspace = true, features = ["jobs", "graph", "async"] }
 thiserror = { workspace = true }
-wgpu = { workspace = true, optional = true }
-naga = { workspace = true, features = ["wgsl-in", "spv-in"] }
-pollster = { workspace = true, optional = true }
+naga = { workspace = true, features = ["spv-in"] }
 raw-window-handle = { workspace = true }
 bitflags = { workspace = true }
 
 [dev-dependencies]
+# Test shaders written as WGSL become SPIR-V (tests/common/wgsl.rs); no user builds this.
+naga = { workspace = true, features = ["wgsl-in", "spv-out"] }
 proptest = { workspace = true }
 criterion = { workspace = true }
+
+[[example]]
+name = "rhi_golden"
+required-features = ["native"]
+
+[[example]]
+name = "rhi_window"
+required-features = ["native"]
 
 [[bench]]
 name = "resources"

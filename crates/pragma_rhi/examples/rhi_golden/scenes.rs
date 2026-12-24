@@ -1,12 +1,11 @@
-//! The V3 scenes drawn through the facade on the native provider from registry modules,
-//! to be compared byte for byte with the closed profile (DECISIONS.md #59, #60).
+//! The scenes, drawn through the facade from registry modules (DECISIONS.md #59, #60).
 use super::*;
 use pragma_rhi::{
     BlendComponent, BlendFactor, BlendOperation, ColorWrites, CompareFunction, DepthBiasState,
-    Provider, StencilFaceState, StencilState,
+    StencilFaceState, StencilState,
 };
 
-/// The fixture transform `colorVS` receives as push constants, for its uniform twin.
+/// The fixture transform the closed profile gives `colorVS` as push constants, for its uniform twin.
 const TRANSFORM: &[u8] = include_bytes!("../../../pragma_rhi_vk/shaders/transform.bin");
 
 macro_rules! spirv {
@@ -200,6 +199,32 @@ fn colored_scene(d: &mut Device, scene: &Colored<'_>) -> Res<Vec<u8>> {
     Ok(read_image(d, texture)?.bytes)
 }
 
+fn textured_layout(device: &mut Device) -> Res<BindGroupLayout> {
+    let sampler = |binding| BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+    };
+    Ok(device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("textured"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            },
+            sampler(1),
+            sampler(2),
+        ],
+    })?)
+}
+
+/// A checkerboard texture on two instances of an indexed quad — one sampled nearest, one
+/// bilinear — inside a viewport, clipped by a scissor rectangle.
 fn quad(d: &mut Device) -> Res<Vec<u8>> {
     let group_layout = textured_layout(d)?;
     let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -326,6 +351,8 @@ fn quad(d: &mut Device) -> Res<Vec<u8>> {
     Ok(read_image(d, texture)?.bytes)
 }
 
+/// A compute shader writing a gradient into a storage texture and mixed bits into a buffer;
+/// both are read back.
 fn gradient(d: &mut Device) -> Res<Vec<u8>> {
     let entry = |binding, ty| BindGroupLayoutEntry {
         binding,
@@ -411,27 +438,20 @@ fn gradient(d: &mut Device) -> Res<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A native facade device on the adapter the reference ran on.
-pub(super) fn device(name: &str) -> Res<Device> {
-    let instance = Instance::try_new(
-        &InstanceDescriptor {
-            backends: Backends::VULKAN,
-            ..InstanceDescriptor::default()
-        },
-        Provider::Native,
-    )?;
-    let adapter = instance
-        .try_adapters()?
-        .into_iter()
-        .find(|a| a.info().name == name)
-        .ok_or("missing native counterpart")?;
-    Ok(adapter.request_device(&DeviceDescriptor::default())?)
-}
+pub(super) const SCENES: [&str; 7] = [
+    "triangles",
+    "blend",
+    "depth_cull",
+    "msaa_resolve",
+    "textured",
+    "srgb",
+    "compute",
+];
 
 /// The scene `label` through the facade.
-pub(super) fn render(d: &mut Device, label: &str) -> Res<Vec<u8>> {
+pub(super) fn render(d: &mut Device, label: &str) -> Res<Output> {
     let gray = |v| Color::new(v, v, v, 1.0);
-    match label {
+    let bytes = match label {
         "triangles" => colored_scene(
             d,
             &Colored {
@@ -491,5 +511,9 @@ pub(super) fn render(d: &mut Device, label: &str) -> Res<Vec<u8>> {
         ),
         "compute" => gradient(d),
         _ => Err("unknown scene".into()),
-    }
+    }?;
+    Ok(Output {
+        bytes,
+        image: label != "compute",
+    })
 }

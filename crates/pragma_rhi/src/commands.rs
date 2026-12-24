@@ -253,7 +253,7 @@ pub struct RenderPassDepthStencilAttachment {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RenderPassDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The color attachments by index (`None` leaves one out); at most
     /// [`Limits::max_color_attachments`](crate::Limits::max_color_attachments).
@@ -276,7 +276,7 @@ pub struct RenderPassDescriptor<'a> {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ComputePassDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
 }
 
@@ -954,15 +954,10 @@ impl CommandBuffer {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let target = device.create_texture(&TextureDescriptor {
 ///     size: Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
@@ -1127,18 +1122,16 @@ impl RenderPass<'_> {
     ///     .adapters()
     ///     .remove(0)
     ///     .request_device(&DeviceDescriptor::default())?;
-    /// let module = device.create_shader_module(&ShaderModuleDescriptor {
-    ///     label: None,
-    ///     source: ShaderSource::Wgsl(
-    ///         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
-    ///          @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }",
-    ///     ),
-    /// })?;
+    /// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+    /// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    /// // The words of a module with the entry points `vs` and `fs`.
+    /// let source = ShaderSource::SpirV(&spirv);
+    /// let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
     /// let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
     /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
     ///     label: None,
     ///     layout,
-    ///     vertex: VertexState { module, entry_point: None, buffers: &[] },
+    ///     vertex: VertexState { module, entry_point: Some("vs"), buffers: &[] },
     ///     primitive: PrimitiveState::default(),
     ///     depth_stencil: None,
     ///     multisample: MultisampleState::default(),
@@ -1211,15 +1204,10 @@ impl Drop for RenderPass<'_> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor { label: None, layout, module, entry_point: Some("cs") })?;
 /// let mut encoder = CommandEncoder::new(Some("compute"));
@@ -1276,7 +1264,7 @@ impl ComputePass<'_> {
     /// above [`Limits::max_compute_workgroups_per_dimension`](crate::Limits::max_compute_workgroups_per_dimension)
     /// the whole dispatch does nothing (as if all three were zero); it is never an error and
     /// never reaches the driver. The native provider enforces this with a reviewed kernel
-    /// (DECISIONS.md #53) and so does wgpu's indirect validation (not measured here); the
+    /// (DECISIONS.md #53); the
     /// null backend runs no dispatches. A submission holds at most 256 indirect dispatches
     /// ([`InvalidCommand`](crate::RhiError::InvalidCommand) otherwise).
     pub fn dispatch_workgroups_indirect(&mut self, buffer: Buffer, offset: u64) {

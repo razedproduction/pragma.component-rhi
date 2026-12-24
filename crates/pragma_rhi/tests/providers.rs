@@ -2,52 +2,86 @@
 #![forbid(unsafe_code)]
 use pragma_rhi::*;
 
+/// `Instance::new` opens everything the mask asks for: the GPUs first, the null adapter last,
+/// and a cause instead of a silent fallback when there is no GPU.
 #[test]
-fn legacy_and_explicit_selection() {
-    let desc = InstanceDescriptor {
-        backends: Backends::all(),
-        null: NullConfig::default(),
-    };
-    let legacy = Instance::new(&desc);
-    eprintln!("legacy provider: {:?}", legacy.provider());
-    assert_eq!(
-        legacy.provider(),
-        if cfg!(feature = "wgpu") {
-            Provider::Wgpu
-        } else {
-            Provider::Null
+fn new_opens_every_backend_of_the_mask() {
+    let all = Instance::new(&InstanceDescriptor::default());
+    let adapters = all.adapters();
+    let null = adapters.last().map(|a| a.info().backend);
+    assert_eq!(null, Some(Backend::Null));
+    let gpus = adapters.len().saturating_sub(1);
+    eprintln!("{:?} with {gpus} GPUs", all.provider());
+    match all.try_adapters() {
+        Ok(found) => {
+            assert!(cfg!(feature = "native") && gpus > 0);
+            assert_eq!(all.provider(), Provider::Native);
+            assert_eq!(found.len(), adapters.len());
+            assert!(
+                found
+                    .iter()
+                    .take(gpus)
+                    .all(|a| a.info().backend == Backend::Vulkan)
+            );
         }
-    );
-    assert_eq!(
-        legacy.adapters().last().map(|a| a.info().backend),
-        Some(Backend::Null)
-    );
-    assert!(matches!(
-        Instance::try_new(&InstanceDescriptor::null(), Provider::Native),
-        Err(ProviderError::Disabled(Provider::Native))
-    ));
-    #[cfg(not(feature = "wgpu"))]
-    assert!(matches!(
-        Instance::try_new(&desc, Provider::Wgpu),
-        Err(ProviderError::NotCompiled(Provider::Wgpu))
-    ));
-    #[cfg(feature = "wgpu")]
-    {
-        assert!(matches!(
-            Instance::try_new(&desc, Provider::Wgpu),
-            Ok(i) if i.provider() == Provider::Wgpu
-        ));
-        let result = legacy.try_adapters();
-        assert!(
-            matches!(&result, Ok(list) if list.iter().any(|a| a.info().backend != Backend::Null))
-                || matches!(result, Err(ProviderError::Unsupported(Provider::Wgpu)))
-        );
+        Err(why) => {
+            eprintln!("{why}");
+            assert_eq!(gpus, 0);
+            assert_eq!(
+                cfg!(feature = "native"),
+                why != ProviderError::NotCompiled(Provider::Native)
+            );
+        }
     }
+    // Vulkan alone lists the same GPUs and nothing else.
+    let vulkan = Instance::new(&InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    });
+    assert_eq!(vulkan.adapters().len(), gpus);
+    assert_eq!(vulkan.try_adapters().is_ok(), gpus > 0);
+    // Without the bit no GPU is looked for, and that is no error.
+    let null = Instance::new(&InstanceDescriptor::null());
+    assert_eq!(null.provider(), Provider::Null);
+    assert_eq!(null.try_adapters().map(|a| a.len()), Ok(1));
+    let none = Instance::new(&InstanceDescriptor {
+        backends: Backends::empty(),
+        ..Default::default()
+    });
+    assert_eq!(none.try_adapters().map(|a| a.len()), Ok(0));
+}
+
+/// Stored masks keep their meaning: the values of 1.x, and the bit of Direct3D 12 reserved.
+#[test]
+fn backend_bits_are_stable() {
+    assert_eq!(Backends::VULKAN.bits(), 1);
+    assert_eq!(Backends::NULL.bits(), 4);
+    assert_eq!(Backends::all().bits(), 5);
+    assert_eq!(Backends::from_bits(2), None);
+    assert_eq!(Backends::from_bits_truncate(3), Backends::VULKAN);
+    // A setting of Direct3D 12 alone selects nothing, and a strict request says so.
+    let desc = InstanceDescriptor {
+        backends: Backends::from_bits_truncate(2),
+        ..Default::default()
+    };
+    assert_eq!(desc.backends, Backends::empty());
+    for provider in [Provider::Native, Provider::Null] {
+        let refused = Instance::try_new(&desc, provider).err();
+        assert_eq!(refused, Some(ProviderError::Disabled(provider)));
+    }
+}
+
+#[test]
+fn try_new_opens_exactly_one_provider() {
+    assert_eq!(
+        Instance::try_new(&InstanceDescriptor::null(), Provider::Native).err(),
+        Some(ProviderError::Disabled(Provider::Native))
+    );
     #[cfg(not(feature = "native"))]
-    assert!(matches!(
-        Instance::try_new(&desc, Provider::Native),
-        Err(ProviderError::NotCompiled(Provider::Native))
-    ));
+    assert_eq!(
+        Instance::try_new(&InstanceDescriptor::default(), Provider::Native).err(),
+        Some(ProviderError::NotCompiled(Provider::Native))
+    );
 }
 
 #[cfg(feature = "native")]

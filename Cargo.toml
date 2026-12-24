@@ -23,17 +23,11 @@ pragma_rhi = { path = "crates/pragma_rhi", version = "=1.2.0" }
 pragma_core = { version = "1.0.0", default-features = false }
 
 # External - pure Rust only (deny.toml).
-# The GPU backend (DECISIONS.md #8): only the Vulkan and D3D12 backends of the supported platforms
-# (DECISIONS.md #3); no GLES (EGL/ANGLE), Metal or WebGPU.
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "naga-ir"] }
-# Shaders are parsed and validated by `pragma_rhi` itself, on every backend, and handed to wgpu as
-# naga IR (DECISIONS.md #13); the version is the one wgpu 30 is built on. The native leaf also
-# writes SPIR-V with it (`spv-out`). Exact, because the leaf corrects what this version's writer
-# emits (DECISIONS.md #64).
+# Shaders are parsed and validated by `pragma_rhi` itself, on every backend (DECISIONS.md #13), and
+# the native leaf writes SPIR-V from the result (`spv-out`). Exact, because the leaf corrects what
+# this version's writer emits (DECISIONS.md #64).
 naga = { version = "=30.0.1", default-features = false }
-# Blocks on wgpu's adapter/device futures without an async runtime (DECISIONS.md #11).
-pollster = "0.4.0"
-# Window and display handles for surfaces (the crate opens no windows); the version wgpu 30 uses.
+# Window and display handles for surfaces (the crate opens no windows).
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
 bitflags = "2.13.2"
 thiserror = "2.0.21"

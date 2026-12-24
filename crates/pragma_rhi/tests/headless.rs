@@ -79,12 +79,6 @@ fn native_loss_and_rebuild() -> Result {
     assert!(old.is_lost());
     Ok(())
 }
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "requires wgpu Vulkan"]
-fn reference_transfer() -> Result {
-    exercise(Provider::Wgpu)
-}
 
 struct Input(Buffer);
 struct Output(Buffer);

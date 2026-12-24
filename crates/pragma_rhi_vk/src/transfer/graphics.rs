@@ -24,7 +24,7 @@ const AREA: vk::Rect2D = vk::Rect2D {
     },
 };
 
-/// Fixed input contracts matching the WGSL golden example in order.
+/// Fixed input contracts matching the scenes of the example `rhi_golden` in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scene {
     /// Nine XY + RGBA8 vertices.
@@ -84,8 +84,7 @@ pub struct Output {
     pub submit: Duration,
     /// Timestamp interval including the image copy, if supported.
     pub gpu_ns: Option<f64>,
-    /// Timestamp interval of the render pass alone, written like wgpu's beginning- and
-    /// end-of-pass timestamps. `None` without timestamps and for the compute scene.
+    /// Timestamp interval of the render pass alone. `None` without timestamps and for the compute scene.
     pub pass_ns: Option<f64>,
     /// Sum of live Vulkan memory allocations owned by this scene.
     pub allocated: u64,

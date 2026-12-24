@@ -6,6 +6,9 @@
 // Not every bench uses every item.
 #![allow(dead_code)]
 
+#[path = "../../tests/common/wgsl.rs"]
+mod wgsl;
+
 use std::collections::HashMap;
 use std::hint::black_box;
 
@@ -72,7 +75,7 @@ pub fn draw_scene(device: &mut Device, vertices: u64) -> DrawScene {
     let module = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: Some("bench"),
-            source: ShaderSource::Wgsl(SHADER),
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
         })
         .expect("a module");
     let layout = device

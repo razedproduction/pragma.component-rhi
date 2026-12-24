@@ -1,10 +1,10 @@
 //! Shader modules: parsed and validated by naga on every backend, then reflected.
 //!
-//! A module is parsed (WGSL or SPIR-V) and validated here, before any backend sees it, so the
-//! null backend rejects exactly the shaders wgpu would and a WGSL error carries its line and
-//! column. The reflection kept for each entry point — the resources it uses, its vertex inputs,
-//! fragment outputs and workgroup size — is what pipeline creation checks against the pipeline
-//! layout and the rest of the descriptor (DECISIONS.md #13).
+//! A module is parsed and validated here, before any backend sees it, so the null backend
+//! rejects a shader by the same rules as a GPU's. The reflection kept for each entry point —
+//! the resources it uses, its vertex inputs, fragment outputs and workgroup size — is what
+//! pipeline creation checks against the pipeline layout and the rest of the descriptor
+//! (DECISIONS.md #13).
 
 use core::fmt;
 use std::sync::Arc;
@@ -17,18 +17,25 @@ use crate::{RhiError, TextureFormat, TextureViewDimension};
 
 /// The source of a [`ShaderModule`](crate::ShaderModule).
 ///
+/// SPIR-V is the one input: compile Slang, HLSL, GLSL or WGSL to it when the application is
+/// built (DECISIONS.md #85).
+///
 /// ```
-/// # use pragma_rhi::*;
-/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
-/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// let wgsl = device.create_shader_module(&ShaderModuleDescriptor {
-///     label: Some("wgsl"),
-///     source: ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}"),
+/// use pragma_rhi::*;
+///
+/// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// // `include_bytes!` keeps a compiled module in the program; SPIR-V is little-endian words.
+/// let bytes = include_bytes!("../tests/shaders/docs.spv");
+/// let words: Vec<u32> = bytes.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+/// let module = device.create_shader_module(&ShaderModuleDescriptor {
+///     label: Some("triangle"),
+///     source: ShaderSource::SpirV(&words),
 /// })?;
-/// assert_eq!(device.shader_module_info(wgsl)?.entry_points[0].name, "main");
-/// // SPIR-V is validated like WGSL; these words are no module.
+/// assert_eq!(device.shader_module_info(module)?.entry_points[0].name, "vs");
+/// // Everything is validated; these words are no module.
 /// let result = device.create_shader_module(&ShaderModuleDescriptor {
-///     label: Some("spir-v"),
+///     label: Some("broken"),
 ///     source: ShaderSource::SpirV(&[0x0723_0203, 0]),
 /// });
 /// assert!(matches!(result, Err(RhiError::ShaderRejected { rule: "header", .. })));
@@ -37,17 +44,14 @@ use crate::{RhiError, TextureFormat, TextureViewDimension};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShaderSource<'a> {
-    /// WGSL text. Errors carry a [`SourceLocation`].
-    Wgsl(&'a str),
-    /// SPIR-V words, translated and validated by naga like WGSL (not passed through
-    /// unvalidated: that would need `unsafe`, DECISIONS.md #6).
+    /// SPIR-V words. No driver sees them unvalidated (DECISIONS.md #64).
     SpirV(&'a [u32]),
 }
 
 impl Default for ShaderSource<'_> {
-    /// An empty WGSL module (valid, with no entry points).
+    /// No words, which is no module: creating one is refused by the rule `header`.
     fn default() -> Self {
-        Self::Wgsl("")
+        Self::SpirV(&[])
     }
 }
 
@@ -57,21 +61,18 @@ impl Default for ShaderSource<'_> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
 /// let module = device.create_shader_module(&ShaderModuleDescriptor {
-///     label: Some("fullscreen"),
-///     source: ShaderSource::Wgsl(
-///         "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-///              let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-///              return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
-///          }",
-///     ),
+///     label: Some("triangle"),
+///     source: ShaderSource::SpirV(&spirv),
 /// })?;
 /// assert_eq!(device.shader_module_info(module)?.entry_points[0].stage, ShaderStage::Vertex);
 /// # Ok::<(), RhiError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ShaderModuleDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The source.
     pub source: ShaderSource<'a>,
@@ -105,12 +106,11 @@ bitflags! {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
 /// let module = device.create_shader_module(&ShaderModuleDescriptor {
 ///     label: None,
-///     source: ShaderSource::Wgsl(
-///         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(); }
-///          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
-///     ),
+///     source: ShaderSource::SpirV(&spirv),
 /// })?;
 /// let stages: Vec<ShaderStage> = device
 ///     .shader_module_info(module)?
@@ -118,7 +118,8 @@ bitflags! {
 ///     .iter()
 ///     .map(|entry| entry.stage)
 ///     .collect();
-/// assert_eq!(stages, [ShaderStage::Vertex, ShaderStage::Fragment]);
+/// use ShaderStage::{Compute, Fragment, Vertex};
+/// assert_eq!(stages, [Vertex, Vertex, Fragment, Compute]);
 /// # Ok::<(), RhiError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -154,45 +155,22 @@ impl fmt::Display for ShaderStage {
     }
 }
 
-/// A position in WGSL source text.
-///
-/// ```
-/// # use pragma_rhi::*;
-/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
-/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// let error = device
-///     .create_shader_module(&ShaderModuleDescriptor {
-///         label: Some("broken"),
-///         source: ShaderSource::Wgsl("@compute @workgroup_size(1)\nfn main() {\n    let x = ;\n}"),
-///     })
-///     .unwrap_err();
-/// let RhiError::Shader { location: Some(at), .. } = error else { panic!("{error}") };
-/// assert_eq!(at.line, 3);
-/// # Ok::<(), RhiError>(())
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct SourceLocation {
-    /// The 1-based line.
-    pub line: u32,
-    /// The 1-based column, in bytes.
-    pub column: u32,
-}
-
 /// An entry point of a shader module.
 ///
 /// ```
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
 /// let module = device.create_shader_module(&ShaderModuleDescriptor {
 ///     label: None,
-///     source: ShaderSource::Wgsl("@compute @workgroup_size(8, 8) fn blur() {}"),
+///     source: ShaderSource::SpirV(&spirv),
 /// })?;
 /// let info = device.shader_module_info(module)?;
-/// let blur = &info.entry_points[0];
-/// assert_eq!((blur.name.as_str(), blur.stage), ("blur", ShaderStage::Compute));
-/// assert_eq!(blur.workgroup_size, Some([8, 8, 1]));
+/// let kernel = &info.entry_points[3];
+/// assert_eq!((kernel.name.as_str(), kernel.stage), ("cs", ShaderStage::Compute));
+/// assert_eq!(kernel.workgroup_size, Some([64, 1, 1]));
 /// # Ok::<(), RhiError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -213,15 +191,19 @@ pub struct EntryPointInfo {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// let module = device.create_shader_module(&ShaderModuleDescriptor::default())?;
-/// // An empty WGSL module is valid and has no entry points.
-/// assert!(device.shader_module_info(module)?.entry_points.is_empty());
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// let module = device.create_shader_module(&ShaderModuleDescriptor {
+///     label: None,
+///     source: ShaderSource::SpirV(&spirv),
+/// })?;
+/// assert_eq!(device.shader_module_info(module)?.entry_points.len(), 4);
 /// # Ok::<(), RhiError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ShaderModuleInfo {
-    /// The entry points of the supported stages, in source order.
+    /// The entry points of the supported stages, in the order of the module.
     pub entry_points: Vec<EntryPointInfo>,
 }
 
@@ -309,12 +291,8 @@ pub(crate) struct EntryReflection {
 pub(crate) struct ParsedShader {
     /// The module for a backend that compiles from naga's representation, or why there is
     /// none: a trusted binary naga cannot read, or reads differently from the registry.
-    #[cfg_attr(not(any(feature = "wgpu", feature = "native")), allow(dead_code))]
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) module: Result<Arc<naga::Module>, String>,
-    /// Whether it reads the first vertex or instance of the draw, which only the native
-    /// provider passes to shaders.
-    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
-    pub(crate) draw_parameters: bool,
     pub(crate) info: ShaderModuleInfo,
     pub(crate) entries: Arc<[EntryReflection]>,
 }
@@ -349,40 +327,29 @@ impl ParsedShader {
 /// also checked against its subset first.
 #[cfg_attr(not(feature = "native"), allow(unused_variables))]
 pub(crate) fn parse(source: ShaderSource<'_>, native: bool) -> Result<ParsedShader, RhiError> {
+    let ShaderSource::SpirV(words) = source;
     #[cfg(feature = "native")]
-    if let ShaderSource::SpirV(words) = source
-        && let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words)
-    {
+    if let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words) {
         let entries = trusted_reflection(trusted)?;
-        let (module, draw_parameters) = match naga_reflection(source) {
-            Ok(read) if read.entries == entries => {
-                (Ok(Arc::new(read.module)), read.draw_parameters)
-            }
-            Ok(read) => (
-                Err("naga reads another interface than the registry's".to_owned()),
-                read.draw_parameters,
-            ),
-            Err(err) => (Err(err.to_string()), false),
+        let module = match naga_reflection(words) {
+            Ok(read) if read.entries == entries => Ok(Arc::new(read.module)),
+            Ok(_) => Err("naga reads another interface than the registry's".to_owned()),
+            Err(err) => Err(err.to_string()),
         };
-        return Ok(parsed(module, entries, draw_parameters));
+        return Ok(parsed(module, entries));
     }
     #[cfg(feature = "native")]
-    if native && let ShaderSource::SpirV(words) = source {
+    if native {
         screen::structure(words)?;
         screen::native_subset(words)?;
     }
-    let read = naga_reflection(source)?;
-    Ok(parsed(
-        Ok(Arc::new(read.module)),
-        read.entries,
-        read.draw_parameters,
-    ))
+    let read = naga_reflection(words)?;
+    Ok(parsed(Ok(Arc::new(read.module)), read.entries))
 }
 
 fn parsed(
     module: Result<Arc<naga::Module>, String>,
     entries: Vec<EntryReflection>,
-    draw_parameters: bool,
 ) -> ParsedShader {
     let info = ShaderModuleInfo {
         entry_points: entries
@@ -396,7 +363,6 @@ fn parsed(
     };
     ParsedShader {
         module,
-        draw_parameters,
         info,
         entries: entries.into(),
     }
@@ -414,7 +380,6 @@ fn trusted_reflection(
             message: "the module reads push constants, which this crate does not offer; \
                       colorUniformVS reads the same values from a uniform buffer"
                 .to_owned(),
-            location: None,
         });
     }
     let kinds = |list: &[(u32, Scalar)]| {
@@ -473,54 +438,36 @@ fn trusted_reflection(
     }])
 }
 
-fn naga_reflection(source: ShaderSource<'_>) -> Result<Read, RhiError> {
-    if let ShaderSource::SpirV(words) = source {
-        screen::structure(words)?;
-    }
-    screen::contained(|| translate(source))
+fn naga_reflection(words: &[u32]) -> Result<Read, RhiError> {
+    screen::structure(words)?;
+    screen::contained(|| translate(words))
 }
 
 /// What naga read.
 struct Read {
     module: naga::Module,
     entries: Vec<EntryReflection>,
-    draw_parameters: bool,
 }
 
-fn translate(source: ShaderSource<'_>) -> Result<Read, RhiError> {
-    let mut draw_parameters = false;
-    let (module, text) = match source {
-        ShaderSource::Wgsl(text) => {
-            let module = naga::front::wgsl::parse_str(text).map_err(|err| RhiError::Shader {
-                message: err.message().to_owned(),
-                location: err.location(text).map(location),
-            })?;
-            (module, Some(text))
-        }
-        ShaderSource::SpirV(words) => {
-            // wgpu's own options for SPIR-V input.
-            let options = naga::front::spv::Options {
-                adjust_coordinate_space: false,
-                strict_capabilities: true,
-                block_ctx_dump_prefix: None,
-            };
-            let stripped = screen::without_draw_parameters(words);
-            draw_parameters = stripped.is_some();
-            let words = stripped.as_deref().unwrap_or(words);
-            let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
-                .parse()
-                .map_err(|err| match err {
-                    naga::front::spv::Error::FunctionCallCycle(_) => {
-                        screen::rejected("recursion", error_chain(&err))
-                    }
-                    err => RhiError::Shader {
-                        message: error_chain(&err),
-                        location: None,
-                    },
-                })?;
-            (module, None)
-        }
+fn translate(words: &[u32]) -> Result<Read, RhiError> {
+    // Coordinates stay as the module has them, and no capability is ignored.
+    let options = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: true,
+        block_ctx_dump_prefix: None,
     };
+    let stripped = screen::without_draw_parameters(words);
+    let words = stripped.as_deref().unwrap_or(words);
+    let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
+        .parse()
+        .map_err(|err| match err {
+            naga::front::spv::Error::FunctionCallCycle(_) => {
+                screen::rejected("recursion", error_chain(&err))
+            }
+            err => RhiError::Shader {
+                message: error_chain(&err),
+            },
+        })?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::default(),
@@ -529,21 +476,9 @@ fn translate(source: ShaderSource<'_>) -> Result<Read, RhiError> {
         .validate(&module)
         .map_err(|err| RhiError::Shader {
             message: error_chain(err.as_inner()),
-            location: text.and_then(|text| err.location(text)).map(location),
         })?;
     let entries = reflect(&module, &info)?;
-    Ok(Read {
-        module,
-        entries,
-        draw_parameters,
-    })
-}
-
-const fn location(at: naga::SourceLocation) -> SourceLocation {
-    SourceLocation {
-        line: at.line_number,
-        column: at.line_position,
-    }
+    Ok(Read { module, entries })
 }
 
 /// An error and its sources, joined: naga's top-level messages name only the function.
@@ -637,7 +572,6 @@ fn reflect(
 fn reflection_error(message: &str) -> RhiError {
     RhiError::Shader {
         message: format!("reflection: {message}"),
-        location: None,
     }
 }
 
@@ -782,6 +716,7 @@ fn collect_io(
 )]
 mod tests {
     use super::*;
+    use crate::wgsl;
 
     const SHADER: &str = r"
 struct Globals { tint: vec4<f32> }
@@ -813,7 +748,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn reflects_entry_points() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
+        let parsed = parse(ShaderSource::SpirV(&wgsl::spirv(SHADER)), false).unwrap();
         let names: Vec<_> = parsed
             .info
             .entry_points
@@ -855,7 +790,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn entry_point_resolution() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
+        let parsed = parse(ShaderSource::SpirV(&wgsl::spirv(SHADER)), false).unwrap();
         assert!(matches!(
             parsed.entry_point(ShaderStage::Vertex, Some("fs")),
             Err(RhiError::ShaderInterface {
@@ -863,30 +798,28 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
                 ..
             })
         ));
-        let empty = parse(ShaderSource::default(), false).unwrap();
-        assert!(empty.info.entry_points.is_empty());
-        assert!(empty.entry_point(ShaderStage::Compute, None).is_err());
+        assert!(matches!(
+            parsed.entry_point(ShaderStage::Vertex, None),
+            Ok(entry) if entry.name == "vs"
+        ));
+        let kernel = wgsl::spirv("@compute @workgroup_size(1) fn main() {}");
+        let kernel = parse(ShaderSource::SpirV(&kernel), false).unwrap();
+        assert!(kernel.entry_point(ShaderStage::Vertex, None).is_err());
     }
 
+    /// Words that are SPIR-V, and a module naga finds wrong.
     #[test]
-    fn parse_errors_have_a_location() {
-        let err = parse(ShaderSource::Wgsl("fn main() {\n  let x = ;\n}"), false).unwrap_err();
-        match err {
-            RhiError::Shader {
-                location: Some(at), ..
-            } => assert_eq!(at.line, 2),
-            other => panic!("expected a located shader error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validation_errors_have_a_location() {
-        let source = "@compute @workgroup_size(1)\nfn main() {\n  let x: u32 = 1.5;\n}";
-        let err = parse(ShaderSource::Wgsl(source), false).unwrap_err();
-        assert!(
-            matches!(err, RhiError::Shader { .. }),
-            "expected a shader error, got {err:?}"
-        );
+    fn an_invalid_module_is_an_error() {
+        let words = wgsl::spirv("@compute @workgroup_size(1) fn main() {}");
+        // Without the execution mode that sets the size of the workgroup.
+        let cut = words
+            .iter()
+            .position(|word| *word == (6 << 16) | 16)
+            .unwrap();
+        let mut broken = words[..cut].to_vec();
+        broken.extend_from_slice(&words[cut + 6..]);
+        let err = parse(ShaderSource::SpirV(&broken), false).unwrap_err();
+        assert!(matches!(err, RhiError::Shader { .. }), "{err:?}");
     }
 
     /// `fn main() { main(); }`, which no compiler here writes.
@@ -1010,7 +943,7 @@ fn count(@builtin(global_invocation_id) id: vec3<u32>) {
             let parsed = parse(ShaderSource::SpirV(&words), false).unwrap();
             assert_eq!(parsed.entries.len(), 1, "{name}");
             assert_eq!(parsed.info.entry_points[0].name, "main", "{name}");
-            match naga_reflection(ShaderSource::SpirV(&words)) {
+            match naga_reflection(&words) {
                 Err(_) => unreadable.push(name),
                 Ok(read) if read.entries.as_slice() != &*parsed.entries => disagree.push(name),
                 Ok(_) => {}

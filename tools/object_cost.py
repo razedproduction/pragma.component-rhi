@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Object benchmark of the native provider against wgpu (crates/pragma_rhi/tests/object_cost.rs).
+"""Object benchmark of the native provider (crates/pragma_rhi/tests/object_cost.rs).
 
 Builds the ignored `object_cost::measure` test in release and runs it `--runs` times, every run
-a process of its own that measures both providers in turn. With --base, a second checkout that
-has the same benchmark is built too and the two alternate, so a clock that drifts reaches both:
-that is how two commits are compared.
+a process of its own. With --base, a second checkout that has the same benchmark is built too and
+the two alternate, so a clock that drifts reaches both: that is how two commits are compared.
 
 Cells are the median of the runs' medians, in brackets the lowest first and the highest third
-quartile of any run. Ratios are taken inside one run (or, against --base, between the runs of
-one round) and shown as median [lowest, highest]. Columns are explained in the test's header.
-Times are milliseconds.
+quartile of any run. Ratios against --base are taken between the runs of one round and shown as
+median [lowest, highest]. Columns are explained in the test's header. Times are milliseconds.
 
 With --lavapipe, the Vulkan loader is pointed at target/lvp/lvp_icd.x86_64.json through
-VK_ICD_FILENAMES (a native path) and target/lvp is prepended to PATH, as in golden_cost.py.
+VK_ICD_FILENAMES (a native path) and target/lvp is prepended to PATH; VK_DRIVER_FILES alone did
+not switch the driver on Windows.
 lavapipe is a software driver: its numbers are not GPU evidence.
 
 Usage:
@@ -128,13 +127,6 @@ def main():
             ["objects", "variant", "provider", *COLUMNS],
             [[str(k[0]), k[1], k[2], *(cell([r[k][c] for r in runs]) for c in COLUMNS)]
              for k in keys])
-        if any(k[2] == "wgpu" for k in keys) and any(k[2] == "native" for k in keys):
-            text += [f"### {name}, native over wgpu", ""] + table(
-                ["objects", "variant", *RATIOS],
-                [[str(k[0]), k[1],
-                  *(ratio([(r[k][c], r[(k[0], k[1], "wgpu")][c]) for r in runs])
-                    for c in RATIOS)]
-                 for k in keys if k[2] == "native"])
     if args.base:
         text += ["### head over base", ""] + table(
             ["objects", "variant", "provider", *RATIOS],
