@@ -7,5 +7,5 @@ lavapipe compute 9d51dc0715786836
 lavapipe depth_cull 492e794b16462f81
 lavapipe msaa_resolve ed69ffd05ed61b7f
 lavapipe srgb 5d9a5b26c062f17f 84b9eafab49e4b84
-lavapipe textured 7d92ddd474574b4c
+lavapipe textured 7d92ddd474574b4c a2716375038b04d4
 lavapipe triangles 5517edf9594cc884

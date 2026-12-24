@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/rhi-v6-vulkan-only] # temporary: the branch has no pull request yet
   pull_request:
 
 # A new push to a pull request ends the run of the one before. Runs of main always finish.
@@ -114,6 +114,12 @@ jobs:
           ls -l
           cygpath -w "$PWD" >> "$GITHUB_PATH"
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
+          # With AVX this driver crashes on Windows; without it every runner's CPU draws alike too.
+          echo "GALLIUM_OVERRIDE_CPU_CAPS=sse4.1" >> "$GITHUB_ENV"
+          # The default is a short name (RUNNER~1), which the check of Slang's imports refuses.
+          mkdir -p ../tmp
+          echo "TEMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
+          echo "TMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
       - name: Verify the packaged Slang distribution and compiler import closure
         run: python tools/package_slang.py
       - name: Native tests with synchronization validation

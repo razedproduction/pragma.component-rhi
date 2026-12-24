@@ -15,13 +15,15 @@ unmapped buffer is staged, as on a discrete GPU (DECISIONS.md #68), which the si
 of a software driver would not do by itself.
 
 `--driver NAME` (default llvmpipe) is part of the name the adapter must have; `--driver ""`
-takes any, for a run on a real GPU. `--only a,b` runs some suites, `--jobs N` so many at once.
+takes any, for a run on a real GPU. llvmpipe never reports that a Win32 window changed its size or
+is gone, so two window tests are left out there. `--only a,b` runs some suites, `--jobs N` so many at once.
 """
 
 import argparse
 import concurrent.futures
 import json
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -40,6 +42,9 @@ WINDOWS = {
     "window": (FACADE, "window", ["--ignored", "--skip", "measure"] + ONE,
                ["Native on Win32" if os.name == "nt" else "Native on Xcb"]),
 }
+# Window tests that wait for a report llvmpipe does not give on Win32 (DECISIONS.md #86).
+UNREPORTED = ["a_resized_window_is_outdated_until_configured",
+              "a_destroyed_window_is_a_surface_error"]
 SUITES = {
     # Null and native run the same programs (DECISIONS.md #72 to #74).
     "lifetimes": (FACADE, "lifetimes", ALL + ONE, []),
@@ -80,6 +85,15 @@ khronos_validation.report_flags = info,warn,error
 khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
 khronos_validation.log_filename = stdout
 """
+
+
+def processor():
+    """The CPU, which a software driver's pictures may depend on (DECISIONS.md #65)."""
+    try:
+        lines = Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines()
+        return next(line.split(":", 1)[1].strip() for line in lines if line.startswith("model name"))
+    except (OSError, StopIteration):
+        return platform.processor()
 
 
 def build(env):
@@ -151,7 +165,12 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    windows = {} if options.staged else WINDOWS
+    windows = {} if options.staged else dict(WINDOWS)
+    if windows and os.name == "nt" and options.driver == "llvmpipe":
+        package, target, arguments, expected = windows["window"]
+        skips = [word for name in UNREPORTED for word in ("--skip", name)]
+        windows["window"] = (package, target, arguments + skips, expected)
+        print(f"left out on this driver: {', '.join(UNREPORTED)}")
     suites = {n: SUITES[n] for n in STAGED} if options.staged else SUITES
     if options.only:
         unknown = set(options.only) - set(windows) - set(suites)
@@ -164,6 +183,7 @@ def main():
     if options.staged:
         env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} --cfg pragma_staging".strip()
         env["CARGO_TARGET_DIR"] = str(ROOT / "target" / "staged")
+    print(f"processor: {processor()}")
     start = time.monotonic()
     executables = build(env)
     print(f"built in {time.monotonic() - start:.1f} s", flush=True)
