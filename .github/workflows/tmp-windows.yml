@@ -1,70 +1,47 @@
-name: tmp-windows-drivers
+name: tmp-windows-crash
 on:
   push:
     branches: [codex/rhi-v6-vulkan-only]
 permissions:
   contents: read
 jobs:
-  try:
-    name: ${{ matrix.name }}
+  crash:
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: repeat-1, ref: "", caps: sse4.1 }
-          - { name: repeat-2, ref: "", caps: sse4.1 }
-          - { name: repeat-3, ref: "", caps: sse4.1 }
-          - { name: wgpu-avx, ref: f282827, caps: "" }
-          - { name: wgpu-sse, ref: f282827, caps: sse4.1 }
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - if: matrix.ref != ''
-        run: git checkout --detach ${{ matrix.ref }}
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - shell: bash
-        env:
-          MESA: 25.2.8
-          CAPS: ${{ matrix.caps }}
         run: |
           set -euo pipefail
-          mkdir -p target/driver target/tmp && cd target/driver
+          mkdir -p target/driver && cd target/driver
           curl -fsSL --retry 5 -o loader.zip https://sdk.lunarg.com/sdk/download/1.4.328.1/windows/VulkanRT-X64-1.4.328.1-Components.zip
           7z e -y loader.zip VulkanRT-X64-1.4.328.1-Components/x64/vulkan-1.dll > /dev/null
-          if [ -n "$MESA" ]; then
-            curl -fsSL --retry 5 -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA/mesa3d-$MESA-release-msvc.7z"
-            7z e -y mesa.7z x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json > /dev/null
-            icd=lvp_icd.x86_64.json
-          else
-            curl -fsSL --retry 5 -o s.zip https://storage.googleapis.com/chrome-for-testing-public/140.0.7339.82/win64/chrome-headless-shell-win64.zip
-            7z e -y s.zip chrome-headless-shell-win64/vk_swiftshader.dll chrome-headless-shell-win64/vk_swiftshader_icd.json > /dev/null
-            icd=vk_swiftshader_icd.json
-          fi
-          sha256sum *; cat "$icd"
+          curl -fsSL --retry 5 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/25.2.8/mesa3d-25.2.8-release-msvc.7z
+          7z e -y mesa.7z x64/vulkan_lvp.dll x64/lvp_icd.x86_64.json > /dev/null
           cygpath -w "$PWD" >> "$GITHUB_PATH"
-          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/$icd")" /t REG_DWORD /d 0 /f
-          echo "TEMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
-          echo "TMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
-          if [ -n "$CAPS" ]; then echo "GALLIUM_OVERRIDE_CPU_CAPS=$CAPS" >> "$GITHUB_ENV"; fi
-      - if: matrix.ref == ''
-        run: python tools/package_slang.py
-      - if: matrix.ref == ''
-        run: python tools/native_tests.py --no-validation
-      - if: matrix.ref == ''
-        run: python tools/native_tests.py --no-validation
-      - if: matrix.ref == ''
-        run: python tools/native_tests.py --no-validation
-      - if: always()
-        run: cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --dump target/golden
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: |
-            target/native/*.log
-            target/golden
-          if-no-files-found: warn
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
+          echo "cpu: $PROCESSOR_IDENTIFIER"; powershell -c "(Get-CimInstance Win32_Processor).Name"
+      - shell: bash
+        run: |
+          cargo build -p pragma_rhi --example rhi_golden
+          cp target/debug/examples/rhi_golden.exe target/native.exe
+          git worktree add ../base f282827
+          (cd ../base && cargo build -p pragma_rhi --example rhi_golden)
+          cp ../base/target/debug/examples/rhi_golden.exe target/wgpu.exe
+          for i in 1 2 3; do
+            echo "== wgpu $i"; target/wgpu.exe --adapter lavapipe; echo "exit $?"
+            echo "== native $i"; target/native.exe --adapter lavapipe; echo "exit $?"
+          done || true
+      - shell: pwsh
+        run: |
+          $cdb = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
+          Test-Path $cdb
+          & $cdb -g -G -lines -y "target\debug\examples" -c "r; .echo ---; u @rip-20 L12; .echo ---; k 40; .echo ---; !address @rip; .echo ---; ~*k 12; lm; q" target\native.exe --adapter lavapipe
