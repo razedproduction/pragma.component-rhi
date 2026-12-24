@@ -816,6 +816,50 @@ fn gpus(counts: &[usize]) -> Result<Vec<Gpu>> {
 
 // ---- Measurement ------------------------------------------------------------------------
 
+/// Blocks of the target, `BLOCK` pixels a side.
+const BLOCK: usize = 40;
+
+/// The mean colour of every block, which does not depend on where a rasterizer puts an edge.
+fn blocks(picture: &[u8]) -> Vec<u8> {
+    let (pixels, _) = picture.as_chunks::<4>();
+    let (width, height) = (TARGET.width as usize, TARGET.height as usize);
+    let mut means = Vec::new();
+    for top in (0..height).step_by(BLOCK) {
+        for left in (0..width).step_by(BLOCK) {
+            for channel in 0..3 {
+                let sum: usize = (0..BLOCK * BLOCK)
+                    .map(|i| (top + i / BLOCK) * width + left + i % BLOCK)
+                    .map(|at| usize::from(pixels[at][channel]))
+                    .sum();
+                means.push(((sum + BLOCK * BLOCK / 2) / (BLOCK * BLOCK)) as u8);
+            }
+        }
+    }
+    means
+}
+
+/// The blocks of the scene of 200 objects are those both providers drew on lavapipe on
+/// 2026-12-24, before wgpu was removed (DECISIONS.md #83), within two steps of 255 on any
+/// adapter. `PRAGMA_BLESS=1` writes the file instead.
+fn check_expected(variant: Variant, picture: &[u8]) -> Result {
+    let name = match variant {
+        Variant::Instanced => "objects-instanced.bin",
+        _ => "objects.bin",
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/expected");
+    let found = blocks(picture);
+    if std::env::var_os("PRAGMA_BLESS").is_some() {
+        return Ok(std::fs::write(path.join(name), found)?);
+    }
+    let expected = std::fs::read(path.join(name))?;
+    assert_eq!(found.len(), expected.len());
+    let steps = found.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+    let largest = steps.max().unwrap_or(0);
+    println!("expected variant={} largest={largest}", variant.name());
+    assert!(largest <= 2, "{variant:?} is not the expected picture");
+    Ok(())
+}
+
 /// Every variant's picture is drawn, and is the same from every provider (see the header).
 fn compare(gpus: &mut [Gpu], scene: usize, count: usize) -> Result {
     for variant in Variant::ALL {
@@ -823,6 +867,11 @@ fn compare(gpus: &mut [Gpu], scene: usize, count: usize) -> Result {
             .iter_mut()
             .map(|g| g.picture(scene, variant))
             .collect::<Result<Vec<_>>>()?;
+        if count == 200 {
+            for picture in &pictures {
+                check_expected(variant, picture)?;
+            }
+        }
         let first = pictures.first().ok_or("no picture")?;
         let (pixels, _) = first.as_chunks::<4>();
         let covered = pixels.iter().filter(|p| **p != pixels[0]).count();

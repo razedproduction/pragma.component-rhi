@@ -418,6 +418,53 @@ fn native_requests_above_the_adapter_name_the_limit() -> Result {
     Ok(())
 }
 
+/// What lavapipe reports, read by both providers on 2026-12-24 before wgpu was removed
+/// (DECISIONS.md #83). These follow from the device's own limits by one rule, so another
+/// adapter prints them for a comparison by hand.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn native_reads_the_device_as_expected() -> Result {
+    let adapter = adapter()?;
+    let l = adapter.limits();
+    let found = [
+        ("max_texture_dimension_1d", l.max_texture_dimension_1d),
+        ("max_texture_dimension_2d", l.max_texture_dimension_2d),
+        ("max_texture_dimension_3d", l.max_texture_dimension_3d),
+        ("max_texture_array_layers", l.max_texture_array_layers),
+        ("max_bind_groups", l.max_bind_groups),
+        (
+            "max_bind_groups_plus_vertex_buffers",
+            l.max_bind_groups_plus_vertex_buffers,
+        ),
+        ("max_vertex_buffers", l.max_vertex_buffers),
+        ("max_color_attachments", l.max_color_attachments),
+        (
+            "max_compute_invocations_per_workgroup",
+            l.max_compute_invocations_per_workgroup,
+        ),
+        (
+            "max_compute_workgroup_size_x",
+            l.max_compute_workgroup_size_x,
+        ),
+        (
+            "max_compute_workgroup_size_y",
+            l.max_compute_workgroup_size_y,
+        ),
+        (
+            "max_compute_workgroup_size_z",
+            l.max_compute_workgroup_size_z,
+        ),
+    ];
+    eprintln!("read: {found:?}");
+    if adapter.info().name.starts_with("llvmpipe") {
+        let expected = [
+            16384, 16384, 4096, 2048, 8, 24, 16, 8, 1024, 1024, 1024, 1024,
+        ];
+        assert_eq!(found.map(|(_, value)| value), expected);
+    }
+    Ok(())
+}
+
 /// The same device through wgpu: equal where both read one Vulkan limit the same way. The
 /// others differ on purpose, see `docs/architecture.md`, "Limits of a native adapter".
 #[cfg(feature = "wgpu")]

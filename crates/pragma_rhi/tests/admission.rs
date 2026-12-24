@@ -1201,11 +1201,69 @@ fn check(frame: &Frame) {
     assert!(frame.mask.iter().any(|w| *w != 0));
 }
 
+/// The frame both providers drew on lavapipe on 2026-12-24, before wgpu was removed: colour, ids
+/// as bytes, outline and mask (DECISIONS.md #83).
+const FRAME: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/expected/renderer-frame.bin"
+);
+
+/// Ids are the expected ones and each channel is within one step of 255 on a software adapter. A
+/// GPU may put an edge elsewhere, so there the differences are only printed.
+/// `PRAGMA_BLESS=1` writes the file instead.
+fn check_expected(adapter: &AdapterInfo, frame: &Frame) -> Result {
+    let ids = frame
+        .ids
+        .iter()
+        .map(|id| u8::try_from(*id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let found = [
+        le(&frame.color),
+        ids.clone(),
+        le(&frame.outlined),
+        le(&frame.mask),
+    ]
+    .concat();
+    if std::env::var_os("PRAGMA_BLESS").is_some() {
+        return Ok(std::fs::write(FRAME, found)?);
+    }
+    let expected = std::fs::read(FRAME)?;
+    assert_eq!(found.len(), expected.len());
+    let at = frame.color.len() * 4;
+    let ids = ids
+        .iter()
+        .zip(&expected[at..])
+        .filter(|(a, b)| a != b)
+        .count();
+    let steps = found.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+    let (different, largest) = (
+        steps.clone().filter(|s| *s != 0).count(),
+        steps.max().unwrap_or(0),
+    );
+    eprintln!(
+        "expected frame on {}: {ids} ids and {different} bytes differ, by at most {largest}",
+        adapter.name
+    );
+    assert!(adapter.device_type != DeviceType::Cpu || (ids == 0 && largest <= 1));
+    Ok(())
+}
+
+/// The first adapter of a hardware provider, as [`device`] takes it.
+fn adapter_info(provider: Provider) -> Result<AdapterInfo> {
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::try_new(&desc, provider)?.try_adapters()?;
+    Ok(adapters.first().ok_or("no adapter")?.info().clone())
+}
+
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_draws_renderer_shaders() -> Result {
-    check(&frame(&mut device(Provider::Native)?)?);
-    Ok(())
+    let frame = frame(&mut device(Provider::Native)?)?;
+    check(&frame);
+    check_expected(&adapter_info(Provider::Native)?, &frame)
 }
 
 /// Both providers on the same Vulkan adapter: ids are equal, and each colour channel is
@@ -1218,6 +1276,7 @@ fn native_matches_wgpu() -> Result {
     let mut wgpu = device(Provider::Wgpu)?;
     let reference = frame(&mut wgpu)?;
     check(&reference);
+    check_expected(&adapter_info(Provider::Wgpu)?, &reference)?;
     assert!(native.ids == reference.ids, "the object ids differ");
     let (mut different, mut largest) = (0, 0);
     for (a, b) in [

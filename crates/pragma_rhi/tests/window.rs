@@ -332,8 +332,50 @@ fn picture(d: &mut Device, quad: &Quad, target: (Texture, TextureView)) -> Resul
     texels(d, out, SIZE)
 }
 
-/// What is rendered into an acquired image is what the same commands render offscreen, and
-/// what wgpu renders.
+/// The picture as the commands define it: the cleared colour, and a quad over 48 x 32 pixels
+/// whose colour runs from corner to corner. Each channel is within one step of 255.
+fn check_drawn(format: TextureFormat, picture: &[u8]) {
+    let (swapped, srgb) = match format {
+        TextureFormat::Bgra8Unorm => (true, false),
+        TextureFormat::Bgra8UnormSrgb => (true, true),
+        TextureFormat::Rgba8Unorm => (false, false),
+        TextureFormat::Rgba8UnormSrgb => (false, true),
+        other => return eprintln!("{other:?}: the picture is compared, not computed"),
+    };
+    let encode = |c: f64| {
+        let c = match (srgb, c <= 0.003_130_8) {
+            (false, _) => c,
+            (true, true) => c * 12.92,
+            (true, false) => 1.055 * c.powf(1.0 / 2.4) - 0.055,
+        };
+        (c * 255.0).round()
+    };
+    let (pixels, _) = picture.as_chunks::<4>();
+    for (at, pixel) in (0..).zip(pixels) {
+        let (x, y) = (at % SIZE.0, at / SIZE.0);
+        let color = if (12..60).contains(&x) && (8..40).contains(&y) {
+            let across = (f64::from(x - 12) + 0.5) / 48.0;
+            let up = 1.0 - (f64::from(y - 8) + 0.5) / 32.0;
+            [1.0, across, up]
+        } else {
+            [BACK.r, BACK.g, BACK.b]
+        };
+        let mut expected = color.map(encode);
+        if swapped {
+            expected.reverse();
+        }
+        for (found, expected) in pixel.iter().zip(expected) {
+            assert!(
+                (f64::from(*found) - expected).abs() <= 1.0,
+                "{format:?} at {x}, {y}: {pixel:?}, not {expected:?}"
+            );
+        }
+        assert_eq!(pixel[3], 255);
+    }
+}
+
+/// What is rendered into an acquired image is what the commands define, what they render
+/// offscreen, and what wgpu renders.
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn pixels_are_those_of_an_offscreen_target_and_of_wgpu() -> Result {
@@ -361,6 +403,7 @@ fn pixels_are_those_of_an_offscreen_target_and_of_wgpu() -> Result {
         let corner = &expected[..4];
         assert_ne!(corner, [0; 4]);
         assert!(expected.chunks(4).any(|t| t != corner), "the quad is there");
+        check_drawn(config.format, &expected);
         // More frames than images, so every image is used again.
         for _ in 0..8 {
             let frame = acquire(d, s)?;
