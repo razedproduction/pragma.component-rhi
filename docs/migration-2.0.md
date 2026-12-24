@@ -1,27 +1,72 @@
 # Migration to pragma_rhi 2.0: consumer rework ledger
 
-Consumers (renderer, ui, engine, editor, profiler, audio, physics, platform, runtime)
-stay pinned to `pragma_rhi 1.2.0` until their own migration milestone. Compatibility with
-the 1.x facade may break on the way to 2.0 (owner decision of 2026-12-21: RHI first,
-consumers wait), but **every break and every new requirement is written here in the same
-commit as the change**: the RHI change and its decision, the affected consumers, the exact
-rework, and how to verify it. The coordinator rejects a break without an entry.
+pragma_rhi 2.0 has two providers, native Vulkan and Null. This file has a short guide first, then
+what is still open for each consumer, then the ledger: **every break and every new requirement
+between 1.2.0 and 2.0**, written in the same commit as the change. The coordinator rejects a break
+without an entry.
+
+## From 1.2 to 2.0
+
+**Windows and Linux.** The machine needs a Vulkan 1.2 driver with timeline semaphores: any current
+driver of AMD, Intel or NVIDIA, and Mesa on Linux. Nothing has to be installed to build. Direct3D 12
+is gone, so a Windows machine without a Vulkan driver has no GPU for this crate; the program still
+starts and is told why.
+
+1. **Cargo.** `pragma_rhi = "2.0"` has the Vulkan provider. A line with
+   `default-features = false, features = ["native"]` keeps working; with `default-features = false`
+   alone there is only Null. Remove the feature `wgpu` (L-37).
+2. **Instance.** `Instance::new` with `Backends::VULKAN` and then `try_adapters()`, or
+   `Instance::try_new(&desc, Provider::Native)`. Replace `VULKAN | DX12` with `VULKAN`; drop
+   `Backends::DX12`, `Backend::Dx12` and `Provider::Wgpu` (L-38). Show the error of `try_adapters`
+   to the user: it tells a missing Vulkan library from a driver without the needed features.
+3. **Shaders.** SPIR-V, compiled when the application is built, for example by Slang. There is no
+   WGSL input (L-39). What a module may contain is in L-10 and
+   [Shader admission](architecture.md#shader-admission); L-27 matters for every vertex shader that
+   reads an index.
+4. **Limits.** `Adapter::limits` are the device's. Ask for what the program needs and read
+   `Device::limits` (L-31).
+5. **Window.** After `Outdated`, configure with `SurfaceCapabilities::current_size`; skip the frame
+   on `Occluded` and `Timeout`; a surface whose window is gone is `Lost` (L-33).
+   On Windows a minimized window reports a size of zero; do not configure with it. On Linux, Xlib,
+   Xcb and Wayland work; on Wayland `current_size` is `None` and the window library knows the size.
+6. **Pipelines.** `compile_*_pipeline` returns before the driver is done (L-34).
+7. **Errors.** Match `RhiError::LimitExceeded` and `ShaderRejected`, and keep a catch-all arm
+   (L-13, L-15, L-36, L-39).
+8. **CI.** WARP has no Vulkan. lavapipe runs the native provider on Linux, and on Windows with the
+   settings of this repository's `.github/workflows/ci.yml` (DECISIONS #86).
+
+## Still open, by consumer
+
+| Consumer | State | What remains |
+|---|---|---|
+| engine (`530187f`), ui (`5af9723`) | on the native provider on `main`, without wgpu in the lock file | L-08: move the pin from `9deafd4` to 2.0, together with the renderer. No code of theirs uses a removed name. |
+| editor (`09c9f8d`) | draws through ui; no RHI in its lock file | Only its pins of ui and engine, after theirs moved. |
+| renderer (`a8bd2b7`) | native by default, with wgpu as a reference behind a feature | L-40 |
+| audio (`f8c8140`) | `pragma_rhi = "1.0.0"` from crates.io, used only as a re-export behind the optional feature `gpu` | `pragma_rhi = "2.0"`, with `default-features = false, features = ["native"]` or the default; then L-05. Its kernels are to be SPIR-V (L-39). Until then audio with `gpu` and the renderer in one program build two versions of the RHI, and wgpu with the older one. |
+| physics (`cfab90a`) | no dependency on the RHI yet | L-06 and L-12 when M9 starts, on 2.0 from the beginning; computed values need native, not Null (L-14). |
+| profiler (`7f493cb`) | no dependency on the RHI yet | L-04: pass times reach it through the renderer's reports. |
+| platform, runtime | no dependency on the RHI | L-07: the size rule of L-33 in their presentation tests. |
+
+## The ledger
 
 Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references), **Affects**,
-**Rework**, **Verify**, **Status** (`open` until the consumer migrates).
+**Rework**, **Verify**, **Status**: `open` until the consumer migrates; `done` with what was read
+in the consumer's `main` on 2026-12-25; `superseded` when a later entry replaces it. "On `main`"
+means renderer `a8bd2b7`, ui `5af9723` and engine `530187f`, whose CI draws through the native
+provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it hands draw data to ui.
 
 ## Known items carried from the V5 plan
 
 | ID | Affects | Rework | Verify | Status |
 |---|---|---|---|---|
-| L-01 renderer shaders | renderer | Replace WGSL with Slang, SPIR-V only; drop the 511-line WGSL preprocessor and port about 37 entry points. Native admits general SPIR-V within a subset (L-10, L-29). | renderer pipelines built on the native provider; `views_pick` | open |
-| L-02 backend requests | renderer, ui, engine examples | Replace `VULKAN\|DX12` backend requests and WARP CI jobs with Vulkan-only; DX12 is removed at V6. | examples run on Vulkan; CI without WARP | open |
+| L-01 renderer shaders | renderer | Replace WGSL with Slang, SPIR-V only; drop the 511-line WGSL preprocessor and port about 37 entry points. Native admits general SPIR-V within a subset (L-10, L-29). | renderer pipelines built on the native provider; `views_pick` | done: 38 Slang files and no WGSL on `main` |
+| L-02 backend requests | renderer, ui, engine examples | Replace `VULKAN\|DX12` backend requests and WARP CI jobs with Vulkan-only; DX12 is removed at V6. | examples run on Vulkan; CI without WARP | done for ui, editor and engine; open for the renderer (L-40) |
 | L-03 pass timing | renderer M8 | Per-pass timestamps through `PassTimes` (#47, #48). | renderer M8 timing tests | open |
 | L-04 timing source | profiler P3 | Read GPU timing through `PassTimes`. | profiler P3 | open |
 | L-05 audio | audio A6/A7 | Devices and `CommandGraph` surfaces; compute through the native translator when V5 lands. | audio A6/A7 | open |
 | L-06 physics | physics M9 | Tick N to N+1 coupling harness on the compute API. | M9 harness | open |
 | L-07 platform and runtime | platform, runtime | Window contract of #18; surfaces work on native (#69, L-33). Check the size rule of L-33. | platform and runtime presentation tests | open |
-| L-08 pins | engine, editor | Move the 1.x pins to 2.0 after the consumer migrations. | workspace build with one resolved RHI | open |
+| L-08 pins | engine, ui, renderer | Move the 1.x pins to 2.0 after the consumer migrations. | workspace build with one resolved RHI | open |
 
 ## V5a entries (native resources, bindings, compute translator)
 
@@ -39,7 +84,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Keep wgpu for WGSL until L-01. Compile Slang to SPIR-V for native. The registry
   modules (`TrustedModule::named`, `words()`, `interface()`) stay and are used unchanged.
 - **Verify.** `native_names_the_rule` in `tests/admission.rs`.
-- **Status.** open.
+- **Status.** superseded by L-10 and L-39.
 
 ### L-10 General shader admission
 
@@ -64,7 +109,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   - write buffers and storage textures from compute only.
 - **Verify.** `tests/admission.rs`: `native_names_the_rule`, `native_draws_renderer_shaders`,
   `native_matches_wgpu`; the consumer's own shaders created on the native provider.
-- **Status.** open.
+- **Status.** done: the renderer creates every shader it ships on the native provider in CI; open
+  for physics and audio, which have no kernels yet.
 
 ### L-11 Native provider scope: buffers and compute only
 
@@ -79,7 +125,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   constants for compute parameters; use dynamic uniform offsets for per-dispatch values.
 - **Verify.** `tests/compute.rs`; `tests/headless.rs` still expects `NativeUnsupported` for
   samplers.
-- **Status.** open.
+- **Status.** superseded by L-20, L-26 and L-34; the scope is the whole facade now.
 
 ### L-12 `ComputePass::dispatch_workgroups_indirect`: bounded on the device (safety)
 
@@ -110,7 +156,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Consumers that match `RhiError` exhaustively with a wildcard-free `match`.
 - **Rework.** Add a catch-all arm or handle the variants. Match on `rule`, never on `message`.
 - **Verify.** Workspace build of the consumer against 2.0.
-- **Status.** open.
+- **Status.** superseded by L-39 for `UntrustedShader`; `ShaderRejected` stays. No consumer matches
+  either.
 
 ### L-14 Null does not execute shaders
 
@@ -149,7 +196,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `OutOfMemory`. Leaf users call the release functions once for each create.
 - **Verify.** `tests/lifetimes.rs`, `native_destroy_while_pending`, `layouts_follow_the_device_limits`, the layout
   limit unit tests.
-- **Status.** open.
+- **Status.** done: the renderer handles `LimitExceeded`; it destroys what it replaces.
 
 ### L-16 Native compute calls no longer return `NativeUnsupported`
 
@@ -162,7 +209,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Probe by creating the object; `NativeUnsupported` remains only for textures,
   views, samplers, render pipelines and render commands.
 - **Verify.** `native_transfer` in `tests/headless.rs`.
-- **Status.** open.
+- **Status.** done: no consumer probes with `NativeUnsupported`.
 
 ### L-17 Public API growth of `pragma_rhi_vk` (leaf)
 
@@ -179,7 +226,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** None for facade users. Direct users call the translator with ids of this
   device; ids of another device or a released object are rejected.
 - **Verify.** `crates/pragma_rhi_vk/tests/dispatch.rs`.
-- **Status.** open.
+- **Status.** done: no consumer uses the leaf.
 
 ### L-18 Native devices enable `robustBufferAccess` where offered
 
@@ -201,7 +248,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Consumers that destroy buffers before their groups.
 - **Rework.** Destroy groups first, then buffers.
 - **Verify.** `native_destroy_while_pending`, `*_rejects_binding_mismatches`.
-- **Status.** open.
+- **Status.** done: renderer and engine run with destruction on `main`.
 
 ## V5b part A entries (native textures)
 
@@ -220,7 +267,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Query `Adapter::features` and handle `RhiError::Backend` from texture
   creation; do not use a failed `create_sampler` as a "no graphics" probe.
 - **Verify.** `crates/pragma_rhi/tests/textures.rs`.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ### L-21 Native rejects two cases the reference accepts
 
@@ -232,7 +279,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   textures, or sample multisampled textures.
 - **Rework.** Copy such mips through a buffer; resolve before sampling.
 - **Verify.** `native_leaf_rejection_keeps_tracked_state`.
-- **Status.** open.
+- **Status.** done: no consumer copies such mips or samples multisampled textures.
 
 ### L-22 Leaf binding and group types carry textures and samplers
 
@@ -244,7 +291,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Direct users of the leaf (none among the consumers).
 - **Rework.** Match on the new enums; build entries with the constructors.
 - **Verify.** `crates/pragma_rhi_vk/tests/dispatch.rs`.
-- **Status.** open.
+- **Status.** done: no consumer uses the leaf.
 
 ### L-23 A view needs a usage that can use it
 
@@ -254,7 +301,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Code that creates a default view of every texture, copy-only ones included.
 - **Rework.** Create views only of textures that are bound or rendered to.
 - **Verify.** `*_view_usage`.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ### L-24 Unfilterable textures and filtering samplers cannot be paired
 
@@ -266,7 +313,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Affects.** Layouts that use a `Filtering` sampler for depth or 32-bit float textures.
 - **Rework.** Declare the sampler `NonFiltering` and create it with nearest filters.
 - **Verify.** `*_filtering`, `hazards_and_filtering_are_checked`.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ## V5b part B entries (native rendering)
 
@@ -285,7 +332,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   provider; replace `colorVS` with `colorUniformVS` and pass the matrix and scale in a
   uniform buffer at set 0, binding 0.
 - **Verify.** `registry_and_naga_reflection_agree`, `trusted_stages_reflect_from_the_registry`.
-- **Status.** open.
+- **Status.** done: no consumer uses a registry binary. The part about wgpu is moot since L-37.
 
 ### L-26 What native rendering requires
 
@@ -305,7 +352,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   where the device lacks `fullDrawIndexUint32`.
 - **Verify.** `crates/pragma_rhi/tests/render.rs`, `crates/pragma_rhi_vk/tests/render.rs`,
   `a_device_without_full_indices_refuses_32_bit_indexed_draws`.
-- **Status.** open.
+- **Status.** done: on `main`; the pictures of the renderer were equal to those through wgpu.
 
 ### L-27 Instance and vertex indices differ between WGSL and Slang
 
@@ -323,7 +370,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Verify.** No test compares this yet: the statement rests on the SPIR-V that slangc
   emits. A port has to draw with a non-zero `first_instance` and `first_vertex` and compare
   with the wgpu reference.
-- **Status.** open.
+- **Status.** done: the renderer reads `SV_Vulkan*ID` alone, and its test
+  `shader_indices_include_the_first_vertex_and_instance` draws with bases other than zero.
 
 ### L-28 Indexed strip draws need the pipeline's `strip_index_format`
 
@@ -337,7 +385,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Set `PrimitiveState::strip_index_format` to the format of the index buffer.
 - **Verify.** `null_requires_the_strip_index_format`, `native_strip_formats` and
   `wgpu_strip_formats` in `crates/pragma_rhi/tests/render.rs`.
-- **Status.** open.
+- **Status.** done: no consumer draws strips.
 
 ## V5 shader admission entries
 
@@ -356,7 +404,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Verify.** The tests of `crates/pragma_rhi/src/screen.rs`;
   `null_refuses_structure_and_keeps_the_rest` and `null_refuses_cut_modules` in
   `tests/admission.rs`.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ### L-30 Leaf pipelines take `StageModule`
 
@@ -369,7 +417,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Write `module.into()` where a field is set directly; clone the spec where it was
   copied.
 - **Verify.** Workspace build of the user against 2.0.
-- **Status.** open.
+- **Status.** done: no consumer uses the leaf.
 
 ### L-31 Native adapters report the device's limits
 
@@ -390,7 +438,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Ask for what the program needs, at most `*adapter.limits()`, and read
   `Device::limits` instead of constants. Handle `LimitExceeded` from `request_device`.
 - **Verify.** `tests/limits.rs` on the target device (`--features native -- --ignored`).
-- **Status.** open.
+- **Status.** done: the renderer reads `Device::limits`, and its CI draws the same pictures with the
+  least limits.
 
 ### L-32 Native buffers move to memory of the device
 
@@ -409,7 +458,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `write_buffer` for small data and stream through `upload_buffer`.
 - **Verify.** `cargo test -p pragma_rhi_vk --lib staging -- --ignored --nocapture` on the target
   device prints where each kind of buffer lives.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ### L-33 Surfaces on the native provider
 
@@ -443,7 +492,8 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   | `SurfaceFault::{ZeroExtent, Format, ImageCount}` | `Occluded`; `Configuration`; none, the image count is chosen within the surface's bounds |
 - **Verify.** `cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture
   --test-threads=1` in a desktop session.
-- **Status.** open.
+- **Status.** done for renderer and engine (`Outdated`, `Lost`, `Occluded`, `Timeout`,
+  `current_size`); open for platform and runtime (L-07).
 
 ### L-34 Native pipelines compile on the executor
 
@@ -461,7 +511,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
   `clear_pipeline_cache` that only served hot reload.
 - **Verify.** `cargo test -p pragma_rhi --no-default-features --features native --lib background --
   --ignored`; `late_pipelines_are_not_cached` in `tests/lifetimes.rs`.
-- **Status.** open.
+- **Status.** done: the renderer polls its pipelines each frame.
 
 ### L-35 Texel loads outside an image
 
@@ -476,7 +526,7 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Compare coordinates with the image's size in the shader where the value outside
   matters. A constant mip level of zero costs nothing; prefer it to one from a buffer.
 - **Verify.** `cargo test -p pragma_rhi --all-features --lib guards -- --ignored --nocapture`.
-- **Status.** open.
+- **Status.** done: on `main`.
 
 ### L-36 Too many allocations, memory and CPU times on native
 
@@ -491,4 +541,89 @@ Each entry: **ID**, **Change** (RHI change, DECISIONS and CHANGELOG references),
 - **Rework.** Match `LimitExceeded` too. Compare live handles, or `allocated_bytes` after the first
   readback.
 - **Verify.** `cargo test -p pragma_rhi --all-features --lib upload -- --include-ignored`.
+- **Status.** done: the renderer handles `LimitExceeded` when picking.
+
+## V6 entries (Vulkan only)
+
+### L-37 The feature `wgpu` is gone, `native` is the default
+
+- **Change.** The wgpu provider and Direct3D 12 are removed (DECISIONS #83). Features: `native`, on
+  by default. `default-features = false` is Null alone. A default build has no dependency on wgpu,
+  pollster, Direct3D or a WGSL front end; the dependencies of a build for Windows and Linux are
+  `ash` and naga's SPIR-V parts. The Vulkan library is opened at run time.
+- **Affects.** Every manifest that names the feature `wgpu`, also behind a feature of its own: Cargo
+  refuses to resolve it, whether or not the feature is on. Programs on Windows machines without a
+  Vulkan driver.
+- **Rework.** Remove the feature. Drop `default-features = false` or keep it with
+  `features = ["native"]`, both build the same.
+- **Verify.** `cargo tree -e normal` has no `wgpu`; a check like `[graph]` in `layers.toml`
+  keeps it so.
+- **Status.** done for ui, editor and engine; open for renderer (L-40) and audio.
+
+### L-38 Opening an instance, and what is left of `Backends`
+
+- **Change.** DECISIONS #84.
+
+  | 1.2 | 2.0 |
+  |---|---|
+  | `Instance::new` listed adapters of wgpu, or of Null alone in a build with only `native` | every backend of the mask: GPUs first, the null adapter last |
+  | the reason for a missing GPU was in `try_adapters()` only for `try_new` | also for `new`: `try_adapters()` returns it when Vulkan was asked for and has no adapter, also next to a null adapter |
+  | `Instance::try_new(desc, Provider::Native)` | the same: this provider or an error at once. Such an instance has no null adapter and no null surface |
+  | `Provider::Wgpu`, `Backends::DX12`, `Backend::Dx12` | removed |
+  | bits of `Backends`: 1, 2, 4 | `VULKAN` is 1 and `NULL` is 4 as before; 2 is reserved |
+  | `ProviderError` | also `Clone`, `PartialEq` and `Eq` |
+
+  `Provider::Native` and `Backend::Null` have other discriminants, which matters only to code that
+  casts them to integers.
+- **Affects.** Programs that call `Instance::new` with a build that has `native`: they now get the
+  GPU, and Null comes last where it was the only one. Settings that store the bits of `Backends`.
+- **Rework.** Replace `VULKAN | DX12` with `VULKAN`. Read stored bits with
+  `Backends::from_bits_truncate`; a setting of Direct3D 12 alone becomes empty, for which the
+  program should choose `VULKAN` and say so. A headless program that must not touch a GPU opens
+  `InstanceDescriptor::null()`. Do not cast the enums.
+- **Verify.** `tests/providers.rs`: `new_opens_every_backend_of_the_mask`,
+  `try_new_opens_exactly_one_provider`, `backend_bits_are_stable`.
+- **Status.** done for ui, editor and engine; open for the renderer's examples (L-40).
+
+### L-39 Shaders are SPIR-V
+
+- **Change.** `ShaderSource::Wgsl` is gone, and with it `SourceLocation`, the field `location` of
+  `RhiError::Shader` and `RhiError::UntrustedShader` (DECISIONS #85). `ShaderSource::default()` is a
+  module of no words, which is refused with the rule `header`; it was an empty WGSL module, which
+  was valid. A module without an entry point is refused; as WGSL it was accepted.
+- **Affects.** Programs with WGSL. Code that names the removed items.
+- **Rework.** Compile to SPIR-V when the application is built (L-10). Errors of the source come from
+  that compiler; `RhiError::Shader { message }` is about a module naga cannot read.
+- **Verify.** Workspace build of the consumer against 2.0; its shaders created on native.
+- **Status.** done for renderer, ui, editor and engine: no WGSL and none of these names on `main`.
+  Open for audio's future kernels.
+
+### L-40 The renderer's own change
+
+- **Change.** The renderer stays on `9deafd4` until this is done. Its library needs no change:
+  against this branch, `pragma_renderer` compiles once the feature lines are gone.
+- **Affects.** renderer, then ui, engine and editor, which pin the same revision (L-08).
+- **Rework.**
+  1. `Cargo.toml`: the new `rev`, `version = "=2.0.0"`. Remove the feature `wgpu` from
+     `pragma_renderer_core`, `pragma_renderer` and `samples/gallery`, and its row from the table in
+     the docs of `pragma_renderer`. While one of the three lines stands, nothing resolves.
+  2. `crates/pragma_renderer/examples/support/adapter.rs`: remove `--provider wgpu`,
+     `Backends::DX12` and the name `warp`. The six examples and `samples/gallery` that use
+     this module then compile.
+  3. `crates/pragma_renderer_core/tests/support/gpu.rs`: remove `"wgpu"` from
+     `PRAGMA_RENDERER_PROVIDER`.
+  4. Comments that explain by wgpu, in `lib.rs` and in the examples `views_pick`, `frame_budget`,
+     `custom_shader`, `pass_images`, `ui_path` and `shared_device`.
+  5. `layers.toml` or `deny.toml`: forbid `wgpu*`, as ui, engine and this repository do.
+  6. CI, and what replaces each comparison:
+
+  | Job or step | Checks today | Replacement |
+  |---|---|---|
+  | `native`, "compare with wgpu", `pass_images` and `compare_passes.py` | every pass image, native against wgpu, on one driver | Needed. Commit the images of the last run in which both agree, or their hashes for the Mesa of the runner, as `tests/expected` here. The comparisons with `--prepass`, `--no-prepass` and `--minimum-limits` stay as they are: they compare native with itself. |
+  | the same step, `ui_path` and `views_pick` | the `frame` lines (hashes, picks) are equal | Needed. Commit the `frame` lines of `--lockstep`. The hashes hold for one version of Mesa; the picks hold everywhere. |
+  | `gpu-media` on lavapipe | shader tests, `ui_path`, `views_pick`, `custom_shader`, videos through wgpu | None for the tests: `native` runs the same programs. The videos: make them from the native run. |
+  | `gpu-media` on WARP | the same through Direct3D 12, and the E4 diagnostics through FXC | None: neither exists any more. `native` runs `--quick-diagnostics`. Windows: lavapipe as in this repository (DECISIONS #86), or the GTX 650 by hand. |
+  | `media` | joins the artifacts of both adapters | Falls away with one adapter. |
+  | `without-wgpu` | no wgpu in the default graph | The check of point 5; `cargo test --workspace` there covers the default features and stays. |
+- **Verify.** Its CI. The trial against this branch is in the V6 review record of `docs/roadmap.md`.
 - **Status.** open.

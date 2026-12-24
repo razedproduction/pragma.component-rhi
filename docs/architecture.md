@@ -1,11 +1,12 @@
 # Pragma RHI architecture
 
-**Design for 2.0** · [Delivery gates](roadmap.md#native-vulkan-roadmap) ·
-[Implemented 1.x architecture](#implemented-1x-architecture)
+**Version 2.0** · [Milestones](roadmap.md#native-vulkan-roadmap) ·
+[From 1.2 to 2.0](migration-2.0.md)
 
-The published 1.2.0 implementation uses wgpu and naga. The following sections
-describe the target. Existing [decisions](../DECISIONS.md) and CI remain in
-force until their replacements land with the corresponding milestones.
+The sections up to "Presentation and recovery" describe the native Vulkan provider and what it
+owes its consumers. The numbered sections after them describe the crate as a whole. What was
+measured against the wgpu provider of 1.x is in
+[docs/evidence/v6-wgpu.md](evidence/v6-wgpu.md).
 
 ## System boundary
 
@@ -26,18 +27,12 @@ Vulkan is the sole hardware API on Windows and Linux. Null remains available
 for explicit headless use. A graphical startup must report why it cannot use
 Vulkan. It must never count a Null adapter as successful GPU initialization.
 
-During migration, optional wgpu and pollster support the 1.x reference path.
-Keep the internal enum. Features determine which implementations are compiled.
-Select one Vulkan provider per instance, including in all-feature builds.
-`Instance::try_new` and `Instance::try_adapters` preserve loader diagnostics
-without adding fields to public descriptors or changing existing 1.x calls.
-Log the provider separately from `Backend::Vulkan`. Keep the 1.x default until
-cutover. The 2.0 API removes `Backend::Dx12` and `Backends::DX12`. Reserve bit 1
-and preserve Vulkan bit 0 and Null bit 2.
-
-V0 implements provider selection and loader version checks. With defaults
-off, legacy construction enumerates only enabled Null. Native is opt-in even
-in a native-only build. A successful loader probe does not imply a device.
+The feature `native`, on by default, compiles the Vulkan provider in; Null is always there
+(decision #83). `Instance::new` opens every backend of `InstanceDescriptor::backends` and lists
+the native adapters first and the null adapter last; `try_adapters` returns the loader's or the
+driver's reason when Vulkan was asked for and has no adapter. `Instance::try_new` opens exactly
+one provider (decision #84). `Backends` keeps Vulkan at bit 0 and Null at bit 2; bit 1 was
+Direct3D 12 and stays reserved. A successful loader probe does not imply a device.
 V1 enumerates Vulkan 1.2 adapters with timeline support and opens independent
 headless devices. V1 covers buffer operations. The native leaf
 checks IDs independently of the facade. Each queue rotates three command
@@ -296,8 +291,7 @@ binding or reflection field rejects the pair. Both providers receive only
 the opaque proof. Vulkan always reads the immutable reviewed words, so a
 later disk change cannot substitute another program. Changes to the trusted
 pair require another disassembly and bounds review. The CI validator is an
-independent Vulkan 1.2 structural check. Keep WGSL and naga on the reference
-path. This closed profile admits no general Slang, user SPIR-V, matrix, array of
+independent Vulkan 1.2 structural check. This closed profile admits no general Slang, user SPIR-V, matrix, array of
 descriptors, image access from shaders or graphics entry point; application
 shaders take the path of "Shader admission" below.
 
@@ -363,15 +357,13 @@ Run from the repository root after staging Slang with
 `python tools/package_slang.py`:
 
 ```text
-cargo run -p pragma_rhi --all-features --example rhi_golden -- --compare-vulkan target/slang
-cargo test -p pragma_rhi --all-features --test golden_cost -- --ignored --nocapture
-python tools/golden_cost.py [--lavapipe]
+cargo run -p pragma_rhi --example rhi_golden -- --compare-closed target/slang
 ```
 
 The example matches Vulkan adapters by name and PCI IDs. Select a single
-ICD when these are ambiguous. The comparison uses full bytes from the live
-WGSL path, two independent native preparations and resident replay. It
-does not bless hashes. Keep the existing software golden jobs separate.
+ICD when these are ambiguous. The comparison uses the full bytes the facade
+drew, two independent preparations of the closed profile and resident replay.
+It does not bless hashes; the golden images are compared apart from it.
 
 The leaf exposes a closed profile (decision #45). Five Slang stages use
 the same binary and reflection admission as #39. The trusted startup
@@ -405,8 +397,8 @@ renderer bundles and shared device integration are still pending.
   before reading queries or host bytes. Results preserve frame and pass IDs
   and distinguish unavailable timestamps from zero. `gpu_ns` spans the
   whole batch including the copy. Graphics scenes also write a pair around
-  the render pass alone (`pass_ns`), at the stages wgpu uses for its
-  beginning- and end-of-pass writes (#47). A failed wait poisons replay. Drop uses #42, including
+  the render pass alone (`pass_ns`), at its beginning
+  and its end (#47). A failed wait poisons replay. Drop uses #42, including
   retention of the graphics owner if both final drains are inconclusive.
 
 ## V5a trusted modules and the native compute translator
@@ -417,7 +409,7 @@ size and, per binding, set, binding, access and minimum range). `TrustedModule::
 compares whole words, so a changed word, a truncation or an extension is not a module, and
 Vulkan always reads the embedded words. The table generalises the single-binary token of
 #39 and #44; other SPIR-V goes
-through shader admission (#64), and WGSL stays refused on native.
+through shader admission (#64).
 
 Review of the four added kernels (SPIR-V disassembly and `spirv-val --target-env vulkan1.2`;
 reproduced byte for byte by `tools/package_slang.py`):
@@ -538,10 +530,9 @@ or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory
 | storage write outside | discarded by Vulkan | the same | the same |
 | in the shader | nothing; for a level that is not constant zero one query, a comparison and two selects | two queries and three clamps | the same queries, comparisons and branches |
 
-wgpu chooses between the first two in the same way, so on one device both providers read the same.
 A program must not rely on more than "zero or a texel of this image".
 `cargo test --release -p pragma_rhi --all-features --lib guards::cost -- --ignored --nocapture`
-prints what each costs, next to wgpu.
+prints what each costs.
 
 **Limits on every provider.**
 
@@ -579,19 +570,16 @@ prints what each costs, next to wgpu.
 | `expanded-size` | over 2^18 operations in a function with everything it calls |
 | `no-entry-point`, `entry-point-name`, `validation`, `translation` | a module without a usable entry point, or one naga refuses |
 
-The wgpu provider has one rule of its own, `draw-parameters`, for `SV_InstanceID` and
-`SV_VertexID`.
-
 **`loop-exit`.** Slang compiles a loop that contains `continue` into a `switch` of one case
 around the body, and leaves the loop from inside it. naga's front end reads the branch as the end
-of the `switch`: the loop never ends. This was seen on both providers on lavapipe. Native refuses
-it. On wgpu the shader still runs forever, as before. Writing the rest of the body in an `if`
+of the `switch`: the loop never ends. Native refuses
+it. Writing the rest of the body in an `if`
 avoids it.
 
 **Fall-through.** naga's writer sends a case that falls through to the wrong case when an empty
-case comes before it. The rewrite repairs that on native; on wgpu it remains.
+case comes before it. The rewrite repairs that.
 
-**What naga cannot read, on any provider.** Comparing and reading the same depth texture in
+**What naga cannot read, on native and on Null.** Comparing and reading the same depth texture in
 one entry point (`Invalid access into expression`); `Texture2DArray.Load` with a constant
 coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); a
 matrix whose stride does not fit its columns, which is what Slang's default layout gives a
@@ -601,7 +589,7 @@ matrix whose stride does not fit its columns, which is what Slang's default layo
 hook runs first, so the default hook prints to stderr. `panic = "abort"` still ends the process.
 
 **Tests.** One case per rule (`every_rule_has_a_case`), the results of undefined operations on a
-driver (`tests/admission.rs`), renderer shaders drawn natively and on wgpu, a fuzz target, and
+driver (`tests/admission.rs`), renderer shaders against a committed frame, a fuzz target, and
 `backend/mutants.rs`, which checks with `spirv-val` every module written for an admitted mutant.
 A hash of one module pins naga's output.
 
@@ -630,7 +618,8 @@ whole pipeline layout.
 | `max_compute_invocations_per_workgroup` | the device's, at most the product of the three sides |
 | `max_compute_workgroups_per_dimension` | smallest of the three counts, at most 65535, above which an indirect dispatch is dropped |
 
-Where this differs from the reference provider (wgpu-hal 30.0.1) on the same device:
+Where a program that comes from the wgpu provider of 1.x (wgpu-hal 30.0.1) sees other limits on
+the same device:
 
 - wgpu divides set totals by two stages, native by three, because the leaf adds the vertex,
   fragment and compute stages. wgpu also bounds the per-stage sums by `maxPerSetDescriptors`.
@@ -735,48 +724,40 @@ The facade (#60, #61) compiles render pipelines from registry stages and records
 same stream as compute and copies. `RenderPass` has stencil reference, blend constant and both
 indirect draws on every provider. `colorVS` reads push constants, which the facade does not
 offer, so it is refused; `colorUniformVS` reads the same block from a uniform. `rhi_golden
---compare-vulkan` draws every scene through the facade and requires the closed profile's bytes.
-`quadVS` subtracts the draw's base from the instance index; the difference from WGSL is ledger
-L-27.
+--compare-closed` draws every scene through the facade and requires the closed profile's bytes.
+`quadVS` subtracts the draw's base from the instance index; the difference from WGSL's `instance_index` is
+ledger L-27.
 
 ## Pass timing and memory reports
 
-Decision #47 adds opt-in timing to the 1.x facade. `DeviceFeatures::PASS_TIMESTAMPS`
+Decisions #47 and #62 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
 requests timestamp queries; Null accepts it, and native adapters advertise it
-when their queue writes timestamps (#62). `Device::enable_pass_timing` allocates a fixed ring of report
-slots and, on a measuring device, one query set with resolve and readback
-buffers per slot. Each later submission that finds a free slot records the
+when their queue writes timestamps. `Device::enable_pass_timing` allocates a fixed ring of report
+slots. Each later submission that finds a free slot records the
 open frame, every render and compute pass by command buffer and position,
 and CPU phases: validation and translation, backend execution, backend
-recording and the queue call alone. wgpu writes beginning- and end-of-pass
-timestamps for the first `max_passes` passes of the caller's buffers (never
-uploads), resolves and copies them at the end of the last command buffer and
-maps the copy only after the queue accepted the submission. A rejected
-submission or a failed readback returns the slot to idle and the ring goes
+recording and the queue call alone. The native provider writes a pair of timestamps around each of
+the first `max_passes` passes of the caller's buffers (never uploads) into a ring of query pools
+and reads it without waiting once the submission completed. Its `record` time is the translation of
+the commands and the recording of the command buffer, without the checks between them or waiting
+for a free command buffer. A rejected submission returns the slot to idle and the ring goes
 on. The backend counts the passes it timed; when that differs from the
 facade's pass list every time in the report is `Missed`.
 `Device::poll_pass_times` delivers the oldest finished report without
 blocking and swaps storage with the caller's report, so steady-state delivery
-does not allocate; submissions with timing on still allocate inside wgpu.
+does not allocate.
 A full ring counts skipped submissions instead of growing; the count goes to
 the next report that gets a slot. Pass times are `Measured` (zero is valid),
 `Unsupported` (Null, adapters without timestamps or devices without
 the feature) or `Missed`: a failed readback, a count mismatch, an unwritten
-pair or an interval that is reversed or longer than half the 36-bit range
-wgpu guarantees. Intervals are taken modulo 2^36, so bits above the valid
-ones do not matter. Null never synthesizes a zero. The clock is read only
+pair or an interval that is reversed or longer than half the 36-bit range that Vulkan
+guarantees where a queue has timestamps at all. Intervals are taken modulo 2^36, so bits above the
+valid ones do not matter. Null never synthesizes a zero. The clock is read only
 while timing is on.
 
-The native provider (#62) writes the same pair around each pass of the caller's
-buffers into a ring of query pools and reads it without waiting once the
-submission completed. Its `record` time is the translation of the commands and the recording of
-the command buffer, without the checks between them or waiting for a free command buffer.
-
-`Device::memory_report` returns wgpu's allocator totals (live
-sub-allocations, reserved blocks and their counts) on Vulkan and D3D12, and
-on native the bytes and number of its allocations, one for each buffer and
-texture. It is `None` on Null. Null keeps `allocated_bytes`. Driver
-heaps outside the allocator are measured per process by the cost harness.
+`Device::memory_report` returns the bytes and number of the device's allocations, one for each
+buffer and texture. It is `None` on Null, which keeps `allocated_bytes`. What the driver allocates
+for itself is in neither.
 
 ## Presentation and recovery
 
@@ -790,7 +771,7 @@ without treating every surface error as device loss.
 
 ### Surfaces of the native provider
 
-Decisions #69 and #70. The facade's `Surface` works on `Provider::Native` as on wgpu. An
+Decisions #69 and #70. The facade's `Surface` works the same on native and Null. An
 `Instance` has one Vulkan instance for its adapters and surfaces, with the surface extensions the
 loader offers (Win32, Xlib, Xcb, Wayland), and a device has `VK_KHR_swapchain` where it exists.
 Headless use needs none of them. The one queue family of a device serves graphics, compute and
@@ -809,9 +790,9 @@ acquire and therefore zero until something writes it; a stream that touches it l
 | Image of a discarded frame | the next acquire returns it |
 | Old swapchain | the queue is idle; a drain that proves nothing parks it, two at most for a surface |
 
-What a program can see that differs from wgpu:
+What a program that comes from the wgpu provider of 1.x sees changed:
 
-| Case | Native | wgpu |
+| Case | Native | wgpu, until 1.2 |
 |---|---|---|
 | Configured size is not the window's | configuring succeeds; `acquire_frame` is `Outdated` until they agree | a swapchain of the size asked for, which Vulkan does not allow |
 | Window without area (minimized on Win32) | `Outdated`, then after a configuration `Occluded` from `acquire_frame`; frames come back with the window by themselves | as the driver answers |
@@ -855,10 +836,7 @@ new device. Recheck the device profile and shader compatibility before reuse.
 
 ---
 
-## Implemented 1.x architecture
-
-The following sections document the wgpu implementation and its historical
-measurements. They remain the compatibility reference for the migration.
+# The crate
 
 ## 1. Place in the stack
 
@@ -866,7 +844,7 @@ measurements. They remain the compatibility reference for the migration.
 engine / game            frame loop, renderer, windowing, input, assets
 pragma_ecs (optional)    world, components, systems
 pragma_rhi               devices, resources, pipelines, commands     <- this repository
-  └─ backend             wgpu (Vulkan, D3D12) | null (headless)
+  └─ backend             pragma_rhi_vk (Vulkan) | null (headless)
 pragma_core (1.x)        thread pool, frame graph, async tasks
 ```
 
@@ -877,14 +855,14 @@ connects the two.
 
 ## 2. Backends
 
-`wgpu` is the only hardware backend (DECISIONS #8) and is an implementation detail: the public API
-has its own descriptors, handles and errors, so a wgpu major release does not break `pragma_rhi`.
+Native Vulkan is the only hardware backend (DECISIONS #83), in the crate `pragma_rhi_vk`. The API
+of a device has its own descriptors, handles and errors and no type of the leaf.
 The **null backend** implements the same validation and handle rules without a GPU; tests and CI
-use it for everything that is not pixels. Pixels are checked on software adapters (WARP, lavapipe).
+use it for everything that is not pixels. Pixels are checked on lavapipe.
 
 The seam is an internal enum over the two backends (DECISIONS #10): no dynamic dispatch, and a
-forgotten backend is a compile error. The front end validates; a backend only creates objects.
-wgpu reports failures through error scopes, which every creation opens (DECISIONS #11).
+forgotten backend is a compile error. The front end validates; a backend creates objects and runs
+submissions. The leaf checks what `unsafe` rests on again by itself (#35).
 
 ## 3. Resources
 
@@ -907,20 +885,21 @@ pins its pipeline layout. Destroying a pinned resource is `RhiError::ResourceInU
 
 Destruction is **deferred** (DECISIONS #17): the handle goes stale at once, but a buffer's or
 texture's memory is freed only when every submission made before the destroy has retired (the
-null backend's memory accounting shows it). Views, samplers, bind groups and pipelines are
-reference-counted by wgpu and need no graveyard.
+null backend's memory accounting shows it). Views, samplers, layouts, bind groups and pipelines of the native provider are
+freed after their last use ("Lifetimes of layouts, pipelines and bind groups").
 
 ## 3a. Shaders and pipelines
 
-Shaders are parsed and validated by naga inside `pragma_rhi`, before any backend (DECISIONS
-#13), so the null backend rejects exactly what wgpu would and errors point at a line and column.
+Shaders are SPIR-V (DECISIONS #85), parsed and validated by naga inside `pragma_rhi`, before any
+backend (DECISIONS #13), so the null backend rejects a module by the same rules; what native
+refuses beyond them is in "Shader admission".
 The reflection of each entry point — the resources it uses, its `@location` inputs and outputs,
 its workgroup size — is kept with the module. A build with the `native` feature takes the
-reflection of a registry binary from the registry instead, on every backend (#59): naga cannot
-read every Slang binary and reads another interface for some (`gradient`), and the wgpu provider
-refuses those at `create_shader_module`, as it does a stage that needs `DrawParameters`
-(`quadVS`). A build without `native` has no registry,
-so there Null and wgpu read every module with naga and refuse what it cannot. Pipeline creation validates in two parts: the
+reflection of a registry binary from the registry instead, on both backends (#59): naga cannot
+read every Slang binary and reads another interface for some (`gradient`). A build without
+`native` has no registry and refuses a module naga cannot read.
+
+Pipeline creation validates in two parts: the
 descriptor's own rules against the device's limits, and the **shader interface** against the
 pipeline layout, vertex buffers and color targets (`RhiError::ShaderInterface`). Only then does
 a backend compile.
@@ -948,9 +927,9 @@ then validates every command of every buffer against the live tables — handles
 alignments and ranges, attachments, pipeline and bind group compatibility, dynamic offsets, draw
 ranges, usage conflicts within a pass or dispatch — resolves handles to backend objects, and only
 then hands the whole submission to the backend. A broken rule rejects all of it with
-`RhiError::InvalidCommand`, naming the command buffer's label (the task) and the command. wgpu
-encodes the validated commands on the frame thread; that translation is cheap next to recording
-and is not part of the benchmarks, which run on the null backend (§6).
+`RhiError::InvalidCommand`, naming the command buffer's label (the task) and the command. The
+native provider records the validated commands into a Vulkan command buffer on the frame thread;
+the benchmarks do not measure that, because they run on the null backend (§6).
 
 The null backend keeps the bytes of buffers and textures (DECISIONS #16) and executes queue
 writes, copies, buffer clears, attachment clears, resolves and discards with the results a GPU
@@ -960,8 +939,8 @@ produces; draws and dispatches are validated and change nothing. Readback is blo
 ## 4a. Frames, surfaces and uploads
 
 Every submission gets a `SubmissionIndex` (1, 2, …). The device learns what the GPU finished
-only when it polls — `poll`, `wait`, `begin_frame`, a blocking read — through wgpu's
-`on_submitted_work_done` callbacks; the null backend executes at once but reports completion
+only when it polls — `poll`, `wait`, `begin_frame`, a blocking read — from
+the timeline semaphore of its queue; the null backend executes at once but reports completion
 `NullConfig::latency` submissions later, so frame pacing is testable without a GPU. A frame is
 the work between `begin_frame` and `end_frame`; its fence is the last submission in it.
 `begin_frame` blocks until at most `frames_in_flight - 1` (default 2, at most 8) earlier frames
@@ -970,17 +949,16 @@ resources, whose previous user has retired by then (DECISIONS #17).
 
 A `Surface` is made by the instance from anything with `raw-window-handle`'s window and display
 handles; the crate opens no windows (DECISIONS #18). The device validates a configuration
-against the surface's capabilities and its limits — wgpu panics on a bad one — and resolves the
+against the surface's capabilities and its limits and resolves the
 `Auto` modes. An acquired frame is an ordinary `Texture` (with a default view) in the device's
 table, so commands, validation and copies treat it like any texture; `present` or `discard_frame`
 makes both handles stale. An outdated or lost swapchain is a `SurfaceError` from
 `acquire_frame`; the engine reconfigures and retries. The null surface plays a window of a given
 size, reports `Outdated` after `set_null_size`, and keeps the last presented texels.
 
-Uploads go through a **staging belt** (DECISIONS #19): `MAP_WRITE | COPY_SRC` chunks, mapped on
-the CPU, bounded by `UploadConfig::capacity`. An upload is validated, copied into a chunk at once
-and recorded as a copy that runs first in the next submission; chunks are unmapped when
-submitted and mapped again once their submission retires. A full belt reuses retired chunks,
+Uploads go through a **staging belt** (DECISIONS #19): `COPY_SRC` chunks, bounded by `UploadConfig::capacity`. An upload is validated, copied into a chunk at once
+and recorded as a copy that runs first in the next submission; a chunk is
+written again once its submission retired. A full belt reuses retired chunks,
 drops idle ones, then waits for the oldest chunk in flight (`UploadStats::stalls`).
 `upload_async` runs the producer of the bytes (decoding, file I/O) on pragma.core's blocking pool
 and uploads when polled, so the device keeps a single owner.
@@ -1003,9 +981,13 @@ lost device finishes with `DeviceLost` (DECISIONS #22, `tests/device_loss.rs`).
 - **Oracles** (`tests/common`, DECISIONS #21): handles with deferred destruction and fences,
   descriptor validation, buffer transfers, each against a naive model; run by proptest
   (`tests/oracle.rs`) and by cargo-fuzz (`fuzz/`) with the same byte decoders.
-- **Golden images** (DECISIONS #20): `rhi_golden` hashes seven scenes per software adapter
-  (WARP, lavapipe) against `examples/rhi_golden/golden.txt`. A scene may have several accepted
+- **Golden images** (DECISIONS #20): `rhi_golden` hashes seven scenes on lavapipe
+  against `examples/rhi_golden/golden.txt`. A scene may have several accepted
   hashes where the runners' CPUs give different images (DECISIONS #65).
+- **The native provider** (DECISIONS #83, #86): `tools/native_tests.py` runs its suites on lavapipe,
+  on Linux under the validation layer with synchronization validation, on Windows without it.
+  Pictures and limits that wgpu and native agreed on are committed in `tests/expected` and in the
+  tests; the golden scenes are drawn a second time by the closed profile of the leaf.
 - **Benchmarks** (DECISIONS #23) on the null backend, 1000 operations each, medians on the
   development machine (8 logical cores, Windows, release with thin LTO):
 
@@ -1024,12 +1006,12 @@ lost device finishes with `DeviceLost` (DECISIONS #22, `tests/device_loss.rs`).
 
 Recording is a push of plain data; most of a frame's CPU cost is submission-time validation,
 about 60 ns per draw. A copy costs more on the null backend because it really moves bytes
-(allocating a temporary for each copy); on wgpu that part is the driver's. The bench gate
+(allocating a temporary for each copy); on native that part is the driver's. The bench gate
 (DECISIONS #24) compares a PR with its base on the same runner against the `HashMap` reference
 of each bench target.
 
 ## 7. Reliability rules
 
 The same as pragma.core: no `unwrap`/`expect`/`panic!`/unchecked indexing in library code (lints),
-typed `#[non_exhaustive]` errors, pure-Rust dependencies, no `unsafe` (it stays inside wgpu,
-DECISIONS #6), layers checked by `tools/audit_workspace.py`.
+typed `#[non_exhaustive]` errors, pure-Rust dependencies, `unsafe` only in the leaf
+`pragma_rhi_vk`, file by file (DECISIONS #35), layers checked by `tools/audit_workspace.py`.
