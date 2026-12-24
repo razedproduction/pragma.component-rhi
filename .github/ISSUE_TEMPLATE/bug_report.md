@@ -18,6 +18,6 @@ labels: bug
 - `rustc --version`:
 - pragma_rhi version / commit:
 - pragma_core version:
-- Backend (Vulkan / D3D12 / null) and adapter (name, driver version):
+- Backend (Vulkan / null) and adapter (name, driver version):
 
 **Reproducibility** (always / sometimes, roughly 1 in N runs)
