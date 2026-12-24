@@ -2475,17 +2475,21 @@ Details and what was rejected: DECISIONS #86. There is no validation layer in th
 | Pull request | 12.5 min, set by the bench gate on Windows (456 to 615 s) | not measured, there is no PR. The gate is unchanged and still sets it; its base builds wgpu for the last time in this PR |
 
 Hosted runs: 51670815561 (red, the crash above was found there), 51672492734 and 51675819795 (green,
-the last at `7dcf3e6`); before: 51621522619 and, for a PR, 51614906911. After `7dcf3e6` only documents
-changed and the temporary trigger for this branch went. `tmp-windows.yml` and the commits that ran it
+the last at `7dcf3e6`); before: 51621522619 and, for a PR, 51614906911. After `7dcf3e6` came the
+fix of the short `TEMP`, with a run of its own (below), and documents; the temporary trigger went. `tmp-windows.yml` and the commits that ran it
 are in the history alone; they can be squashed.
 
 #### Found on the way
 
 - **Slang and a short `TEMP`.** On Windows the check of a compilation's imports (`slang.rs` of the
-  leaf) fails with "missing import" when `TEMP` has an 8.3 name, such as
-  `C:\Users\RUNNER~1\AppData\Local\Temp`: it looks for the long path in a list that has the short
-  one. The hosted runners have such a `TEMP`, and a user's machine can. Affects `prepare_scan`
-  and the Slang tile, not SPIR-V modules. Not fixed: nothing here is blocked by it. CI sets `TEMP`.
+  leaf) failed with "missing import" when `TEMP` has an 8.3 name, such as
+  `C:\Users\RUNNER~1\AppData\Local\Temp`: it looked for the long path in a list that has the short
+  one. The hosted runners have such a `TEMP`, and a user's machine can. It affected
+  `prepare_scan` and the Slang tile, not SPIR-V modules. Fixed in `9bd3772`: the compiler gets the
+  resolved directory, and the check is as strict as before. A test compiles with a good, a missing
+  and a foreign import, and on Windows once more with an 8.3 name in `TEMP`. The hosted run
+  51677641718 has it, not skipped, and passes all 22 suites with the runner's own `TEMP`, which CI
+  no longer replaces.
 - Native never names a Vulkan object
   (`VK_EXT_debug_utils`), which wgpu did. The docs of `label` say so now.
 
@@ -2506,8 +2510,7 @@ are in the history alone; they can be squashed.
    account that owns `pragma_rhi`, on the day of 2.0.0 and not before.
 2. **When is 2.0.0 published?** Proposal: after the renderer's change (L-40) and the GTX 650, so that
    renderer, ui and engine can go from a revision to `2.0` at once; then audio.
-3. **The short `TEMP`.** Proposal: a fix of its own before 2.0.0, which resolves the directory before
-   it is given to the compiler, with a test on Windows.
+3. **The short `TEMP`.** Closed: fixed in `9bd3772`, see "Found on the way".
 4. **Labels.** Proposal: after 2.0.0, name objects through `VK_EXT_debug_utils` where the instance
    offers it. It adds `unsafe` and needs a decision; the API stays.
 5. **Which checks are required?** `main` has no required checks in GitHub's settings. Proposal:
