@@ -2371,8 +2371,8 @@ the renderer does that, so it stays.
 
 ### V6 Vulkan-only release review — 2026-12-25
 
-- Range `f282827..HEAD` on `codex/rhi-v6-vulkan-only`, pushed, no PR. The three checkboxes are the
-  coordinator's: GTX 650 acceptance and publication are open.
+- Range `f282827..HEAD` on `codex/rhi-v6-vulkan-only`. The GTX 650 accepted it, see below. Publication
+  is open, and so are the three checkboxes.
 - DECISIONS #83 (native Vulkan alone, features, graph), #84 (opening an instance, the reserved bit),
   #85 (SPIR-V alone), #86 (CI on lavapipe on both systems). Superseded rows name them.
 - One commit has the removal and the API change together: the provider, its types and its shader
@@ -2517,7 +2517,24 @@ are in the history alone; they can be squashed.
    require `lavapipe (ubuntu-latest)`, `ubuntu-latest`, `windows-latest`, `Null alone`, the audit and
    cargo-deny; make `lavapipe (windows-latest)` required after two quiet weeks.
 
-#### Still needed on real hardware
+#### Accepted on the GTX 650 — 2026-12-25
+
+Windows 10, driver 475.14, at `5b311a0`, by the coordinator, who also read the change.
+
+- `native_tests.py --no-validation --driver "" --jobs 1`: 22 of 22 suites pass in 253 s, the two
+  window tests that lavapipe cannot serve included. The frame of the renderer's shaders has the
+  committed ids; 1,045 bytes of colour differ, by one step at most, and
+  so do the four ways to draw 200 objects. The facade and the closed profile draw the golden scenes with no differing byte.
+- The seven suites below under synchronization validation: pass, without a report.
+- The import test of the short `TEMP` passes; the one with an 8.3 name was skipped, because the
+  volume of `TEMP` has none. The hosted run covers it.
+- Without a driver `rhi_window` ends with an error and does not crash. The loader of this driver
+  reads `VK_ICD_FILENAMES`, not `VK_DRIVER_FILES`. The text is `Vulkan error -3`, which does not
+  tell a user that there is no driver. A clearer text is left for a later change.
+- Open: a window resized, minimized and restored by hand, and the checks that run in a pull
+  request alone.
+
+#### The commands of that run
 
 Windows 10, GTX 650, driver 475.14, in PowerShell, in a desktop session. The first three commands
 fetch and build. The rest should take well under 15 minutes; the times are not measured on that
