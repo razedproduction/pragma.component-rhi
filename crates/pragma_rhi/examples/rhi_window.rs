@@ -40,8 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..InstanceDescriptor::default()
     };
     let instance = Instance::new(&desc);
-    let mut surface = instance.create_surface(window.clone())?;
+    // First: it says why there is no GPU, where the surface would only be unsupported.
     let mut adapters = instance.try_adapters()?.into_iter();
+    let mut surface = instance.create_surface(window.clone())?;
     let adapter = adapters
         .find(|a| a.surface_capabilities(&surface).is_supported())
         .ok_or("no adapter presents to the window")?;
