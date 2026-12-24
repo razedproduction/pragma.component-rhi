@@ -1,0 +1,22 @@
+Native llvmpipe (LLVM 20.1.2, 256 bits) compiler launches 5, warm 0
+Facade triangles run 0 5517edf9594cc884 len=16384 diff_from_closed=0
+Facade triangles run 1 5517edf9594cc884 len=16384 diff_from_closed=0
+Native triangles 5517edf9594cc884 diff=0 submit=88.807µs gpu_ns=Some(295334.0) allocated=81920
+Facade blend run 0 1503daa630c1dd94 len=16384 diff_from_closed=0
+Facade blend run 1 1503daa630c1dd94 len=16384 diff_from_closed=0
+Native blend 1503daa630c1dd94 diff=0 submit=301.893µs gpu_ns=Some(196680.0) allocated=81920
+Facade depth_cull run 0 492e794b16462f81 len=16384 diff_from_closed=0
+Facade depth_cull run 1 492e794b16462f81 len=16384 diff_from_closed=0
+Native depth_cull 492e794b16462f81 diff=0 submit=73.077µs gpu_ns=Some(215906.0) allocated=114688
+Facade msaa_resolve run 0 ed69ffd05ed61b7f len=16384 diff_from_closed=0
+Facade msaa_resolve run 1 ed69ffd05ed61b7f len=16384 diff_from_closed=0
+Native msaa_resolve ed69ffd05ed61b7f diff=0 submit=94.453µs gpu_ns=Some(314173.0) allocated=147456
+Facade textured run 0 a2716375038b04d4 len=16384 diff_from_closed=0
+Facade textured run 1 a2716375038b04d4 len=16384 diff_from_closed=0
+Native textured a2716375038b04d4 diff=0 submit=154.679µs gpu_ns=Some(353626.0) allocated=82432
+Facade srgb run 0 84b9eafab49e4b84 len=16384 diff_from_closed=0
+Facade srgb run 1 84b9eafab49e4b84 len=16384 diff_from_closed=0
+Native srgb 84b9eafab49e4b84 diff=0 submit=88.608µs gpu_ns=Some(185504.0) allocated=81920
+Facade compute run 0 9d51dc0715786836 len=32768 diff_from_closed=0
+Facade compute run 1 9d51dc0715786836 len=32768 diff_from_closed=0
+Native compute 9d51dc0715786836 diff=0 submit=55.53µs gpu_ns=Some(126753.0) allocated=81920

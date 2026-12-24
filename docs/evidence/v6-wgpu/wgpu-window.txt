@@ -1,0 +1,75 @@
+running 16 tests
+test a_destroyed_window_is_a_surface_error ... destroyed window: Some(Lost)
+destroyed window: Some(Lost)
+ok
+test a_frame_is_dead_without_its_surface ... after the surface: Err(Backend { message: "foreign Vulkan owner" })
+after the surface: Err(Backend { message: "foreign Vulkan owner" })
+ok
+test a_frame_without_a_submission_is_presented_empty ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test a_new_device_takes_the_surface_over_after_a_loss ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test a_render_thread_presents ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test a_resized_window_is_outdated_until_configured ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test a_surface_ends_while_its_frame_is_drawn_to ... Xlib: drawn 672, refused 38
+Xcb: drawn 928, refused 28
+ok
+test a_surface_of_a_destroyed_window_is_lost ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test an_acquired_image_takes_copies_and_is_sampled ... -- Native on Xlib
+SurfaceCapabilities { formats: [Bgra8UnormSrgb, Bgra8Unorm], present_modes: [Immediate, Mailbox, Fifo, FifoRelaxed], alpha_modes: [Opaque, Inherit], usages: TextureUsages(COPY_SRC | COPY_DST | TEXTURE_BINDING | STORAGE_BINDING | RENDER_ATTACHMENT), current_size: Some((96, 64)) }
+-- Native on Xcb
+SurfaceCapabilities { formats: [Bgra8UnormSrgb, Bgra8Unorm], present_modes: [Immediate, Mailbox, Fifo, FifoRelaxed], alpha_modes: [Opaque, Inherit], usages: TextureUsages(COPY_SRC | COPY_DST | TEXTURE_BINDING | STORAGE_BINDING | RENDER_ATTACHMENT), current_size: Some((96, 64)) }
+-- Wgpu on Xlib
+SurfaceCapabilities { formats: [Bgra8UnormSrgb, Bgra8Unorm], present_modes: [Immediate, Mailbox, Fifo, FifoRelaxed], alpha_modes: [Opaque, Inherit], usages: TextureUsages(COPY_SRC | COPY_DST | TEXTURE_BINDING | STORAGE_BINDING | RENDER_ATTACHMENT), current_size: None }
+-- Wgpu on Xcb
+SurfaceCapabilities { formats: [Bgra8UnormSrgb, Bgra8Unorm], present_modes: [Immediate, Mailbox, Fifo, FifoRelaxed], alpha_modes: [Opaque, Inherit], usages: TextureUsages(COPY_SRC | COPY_DST | TEXTURE_BINDING | STORAGE_BINDING | RENDER_ATTACHMENT), current_size: None }
+ok
+test discarded_frames_are_not_lost ... ok
+test every_offered_configuration_presents ... -- Native on Xlib
+Bgra8UnormSrgb with every usage: the surface does not support the size, or the format with these usages
+-- Native on Xcb
+Bgra8UnormSrgb with every usage: the surface does not support the size, or the format with these usages
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test everything_can_be_dropped_in_any_order ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test foreign_surfaces_are_unsupported ... ok
+test pixels_are_those_of_an_offscreen_target_and_of_wgpu ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+pictures equal: 4
+ok
+test several_surfaces_share_a_device ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test the_protocol_is_that_of_the_null_backend ... -- Native on Xlib
+-- Native on Xcb
+-- Wgpu on Xlib
+-- Wgpu on Xcb
+ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.12s

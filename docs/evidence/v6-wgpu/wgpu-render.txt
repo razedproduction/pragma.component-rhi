@@ -1,0 +1,26 @@
+running 12 tests
+test native_compute_then_draw ... Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_constants_and_references ... Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_indirect_draws ... Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_strip_formats ... Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_target_lists ... Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test null_rejects_broken_render_commands ... Null: AdapterInfo { name: "pragma null adapter", vendor: 0, device: 0, device_type: Cpu, backend: Null }
+ok
+test null_requires_the_strip_index_format ... Null: AdapterInfo { name: "pragma null adapter", vendor: 0, device: 0, device_type: Cpu, backend: Null }
+ok
+test wgpu_compute_then_draw ... Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test wgpu_constants_and_references ... Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test wgpu_indirect_draws ... Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test wgpu_strip_formats ... Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test wgpu_target_lists ... Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s

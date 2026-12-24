@@ -1,0 +1,10 @@
+running 2 tests
+Null: AdapterInfo { name: "pragma null adapter", vendor: 0, device: 0, device_type: Cpu, backend: Null }
+1 workers: [00, 00, 00, 00, 00, 00, 00, 00, 49, 92, db, 24, 6d, b6, ff, 48, 91, da, 23, 6c, b5, fe, 47, 90, d9, 22, 6b, b4, fd, 46, 8f, d8, 21, 6a, b3, fc, 45, 8e, d7, 20, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+8 workers: [00, 00, 00, 00, 00, 00, 00, 00, 49, 92, db, 24, 6d, b6, ff, 48, 91, da, 23, 6c, b5, fe, 47, 90, d9, 22, 6b, b4, fd, 46, 8f, d8, 21, 6a, b3, fc, 45, 8e, d7, 20, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+test null_transfer ... ok
+1 workers: [00, 00, 00, 00, 00, 00, 00, 00, 49, 92, db, 24, 6d, b6, ff, 48, 91, da, 23, 6c, b5, fe, 47, 90, d9, 22, 6b, b4, fd, 46, 8f, d8, 21, 6a, b3, fc, 45, 8e, d7, 20, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+8 workers: [00, 00, 00, 00, 00, 00, 00, 00, 49, 92, db, 24, 6d, b6, ff, 48, 91, da, 23, 6c, b5, fe, 47, 90, d9, 22, 6b, b4, fd, 46, 8f, d8, 21, 6a, b3, fc, 45, 8e, d7, 20, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+test reference_transfer ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s

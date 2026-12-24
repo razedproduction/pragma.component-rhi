@@ -1,0 +1,18 @@
+running 6 tests
+test full_ring_skips_and_counts ... ok
+test native_measures_passes ... AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+round 0: [Measured(319.395µs), Measured(12.3µs), Measured(70.464µs)] SubmitCpuTime { validate: 51.586µs, execute: 260.895µs, record: Some(96.793µs), queue: Some(27.919µs), total: 312.836µs }
+round 1: [Measured(108.393µs), Measured(32.511µs), Measured(59.952µs)] SubmitCpuTime { validate: 35.864µs, execute: 174.234µs, record: Some(65.361µs), queue: Some(15.446µs), total: 210.503µs }
+round 2: [Measured(115.608µs), Measured(65.081µs), Measured(70.837µs)] SubmitCpuTime { validate: 41.9µs, execute: 172.458µs, record: Some(64.751µs), queue: Some(15.795µs), total: 214.692µs }
+round 3: [Measured(135.967µs), Measured(9.794µs), Measured(78.537µs)] SubmitCpuTime { validate: 41.597µs, execute: 224.801µs, record: Some(73.044µs), queue: Some(25.946µs), total: 266.928µs }
+ok
+test null_delivers_identity_late_and_in_order ... ok
+test rejected_submissions_and_uploads_take_no_identity ... ok
+test timing_is_opt_in_and_memory_reports_are_backend_specific ... ok
+test wgpu_measures_passes_and_reports_memory ... AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+round 0: [Measured(508.998µs), Measured(35.878µs), Measured(84.995µs)] SubmitCpuTime { validate: 26.27µs, execute: 2.080229ms, record: Some(1.151662ms), queue: Some(889.979µs), total: 2.107444ms }
+round 1: [Measured(80.575µs), Measured(54.534µs), Measured(55.851µs)] SubmitCpuTime { validate: 34.469µs, execute: 956.387µs, record: Some(632.647µs), queue: Some(297.288µs), total: 991.835µs }
+round 2: [Measured(71.842µs), Measured(6.198µs), Measured(53.475µs)] SubmitCpuTime { validate: 21.777µs, execute: 1.37055ms, record: Some(587.061µs), queue: Some(753.934µs), total: 1.393219ms }
+round 3: [Measured(76.036µs), Measured(5.572µs), Measured(58.48µs)] SubmitCpuTime { validate: 19.734µs, execute: 1.312282ms, record: Some(552.723µs), queue: Some(730.402µs), total: 1.332859ms }
+ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s

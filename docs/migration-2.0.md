@@ -18,7 +18,8 @@ starts and is told why.
 2. **Instance.** `Instance::new` with `Backends::VULKAN` and then `try_adapters()`, or
    `Instance::try_new(&desc, Provider::Native)`. Replace `VULKAN | DX12` with `VULKAN`; drop
    `Backends::DX12`, `Backend::Dx12` and `Provider::Wgpu` (L-38). Show the error of `try_adapters`
-   to the user: it tells a missing Vulkan library from a driver without the needed features.
+   to the user: it tells a missing Vulkan library from a driver without the needed features. Call it
+   before `create_surface`, which without a GPU is only `Unsupported`.
 3. **Shaders.** SPIR-V, compiled when the application is built, for example by Slang. There is no
    WGSL input (L-39). What a module may contain is in L-10 and
    [Shader admission](architecture.md#shader-admission); L-27 matters for every vertex shader that
