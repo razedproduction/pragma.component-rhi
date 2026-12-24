@@ -114,7 +114,7 @@ jobs:
           ls -l
           cygpath -w "$PWD" >> "$GITHUB_PATH"
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
-          # With AVX this driver crashes on Windows; without it every runner's CPU draws alike too.
+          # On Windows this driver aligns memory to 16 bytes, but its AVX code needs 32 and crashes.
           echo "GALLIUM_OVERRIDE_CPU_CAPS=sse4.1" >> "$GITHUB_ENV"
           # The default is a short name (RUNNER~1), which the check of Slang's imports refuses.
           mkdir -p ../tmp
