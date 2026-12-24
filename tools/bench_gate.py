@@ -28,6 +28,7 @@ with MALLOC_ARENA_MAX=1, so that the allocator state does not either.
 Usage:
   python3 tools/bench_gate.py --base <base worktree> --head <head worktree>
                               [--rounds 3] [--threshold 0.10] [--summary FILE]
+                              [--bench NAME]
 Exit code 1 on a regression, 2 on a launch error.
 """
 from __future__ import annotations
@@ -119,16 +120,20 @@ def criterion_results(side: Side) -> dict[str, float]:
     return results
 
 
-def build(side: Side) -> None:
+def build(side: Side, benches: set[str]) -> None:
     for package, bench, _ in BENCHES:
+        if bench not in benches:
+            continue
         run(["cargo", "bench", "-p", package, "--bench", bench, "--no-run"], side)
 
 
-def measure(side: Side) -> dict[str, float]:
+def measure(side: Side, benches: set[str]) -> dict[str, float]:
     """The measurements of one round."""
     # One process per measurement: the allocator state left by the benchmarks run before it in
     # the same process must not decide a measurement.
     for package, bench, bench_id in MEASUREMENTS:
+        if bench not in benches:
+            continue
         run(
             [
                 "cargo", "bench", "-p", package, "--bench", bench, "--",
@@ -171,7 +176,10 @@ def main() -> int:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--threshold", type=float, default=0.10)
     parser.add_argument("--summary", type=Path)
+    names = [bench for _, bench, _ in BENCHES]
+    parser.add_argument("--bench", action="append", choices=names, help="only this one; all if left out")
     args = parser.parse_args()
+    benches = set(args.bench or names)
 
     head_root = args.head.resolve()
     sides = [
@@ -181,12 +189,12 @@ def main() -> int:
     # The base of the PR that adds the benchmarks has none: everything is reported, not gated.
     sides = [side for side in sides if side.has_benches()]
     for side in sides:
-        build(side)
+        build(side, benches)
     rounds: dict[str, list[dict[str, float]]] = {"base": [], "head": []}
     for r in range(args.rounds):
         for side in sides:
             print(f"--- round {r + 1}/{args.rounds}: {side.name}", flush=True)
-            rounds[side.name].append(measure(side))
+            rounds[side.name].append(measure(side, benches))
     base, head = best(rounds["base"]), best(rounds["head"])
 
     ref_ratios = {

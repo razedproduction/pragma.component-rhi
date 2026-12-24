@@ -427,6 +427,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
     fn exact_binaries_only() {
         for module in TrustedModule::all() {
             let words = module.words();
