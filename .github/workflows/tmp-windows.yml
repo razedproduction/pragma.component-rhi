@@ -36,6 +36,12 @@ jobs:
           git worktree add ../base f282827
           (cd ../base && cargo build -p pragma_rhi --example rhi_golden)
           cp ../base/target/debug/examples/rhi_golden.exe target/wgpu.exe
+          mkdir -p target/dumps
+          export MSYS_NO_PATHCONV=1
+          k='HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          reg add "$k" /v DumpFolder /t REG_EXPAND_SZ /d "$(cygpath -w "$PWD/target/dumps")" /f
+          reg add "$k" /v DumpType /t REG_DWORD /d 2 /f
+          reg add "$k" /v DumpCount /t REG_DWORD /d 3 /f
           for who in wgpu native; do
             bad=0
             for i in $(seq 1 40); do target/$who.exe --adapter lavapipe > out.txt 2>&1 || { c=$?; [ $c = 1 ] || bad=$((bad+1)); }; done
@@ -44,7 +50,7 @@ jobs:
       - shell: pwsh
         run: |
           $cdb = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
-          foreach ($i in 1..40) {
-            $out = & $cdb -g -G -lines -y "target\debug\examples" -c "r; .echo ---; u @rip-30 L18; .echo ---; k 40; .echo ---; !address @rip; .echo ---; ~*k 14; lm; q" target\native.exe --adapter lavapipe
-            if ($out -match "Access violation") { $out; break }
+          Get-ChildItem target\dumps
+          foreach ($d in Get-ChildItem target\dumps\*.dmp) {
+            & $cdb -z $d.FullName -lines -y "target\debug\examples" -c ".ecxr; r; r ymm0,ymm1; .echo --- exr; .exr -1; .echo --- code; u @rip-30 L20; .echo --- stack; k 40; .echo --- address of code; !address @rip; .echo --- registers; !address @rax; !address @rcx; !address @rdx; !address @r8; !address @r9; !address @r10; .echo --- threads; ~*k 14; q" | Select-Object -First 500
           }
