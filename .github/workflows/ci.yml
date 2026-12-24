@@ -10,6 +10,8 @@ env:
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
 
+# Pull requests read the build caches of main and write none, except in the jobs that only they
+# run: with a copy for every pull request those of main fell out of the 10 GB of a repository.
 jobs:
   # Does the PR touch anything besides Markdown and docs/? If not, the heavy jobs (fuzz,
   # semver-checks, bench gate) are skipped (as pragma.component-ecs DECISIONS #32). A skipped job
@@ -334,8 +336,6 @@ jobs:
           fetch-depth: 0
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
@@ -369,8 +369,7 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: bench-gate-${{ matrix.bench }}
+          key: bench-gate
       # Interleaved A/B of the PR base ↔ head on one runner (DECISIONS #24): a regression > 10%
       # beyond the shift of the HashMap reference in the same bench fails the PR.
       - name: bench gate
