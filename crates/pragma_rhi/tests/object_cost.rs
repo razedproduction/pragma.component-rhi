@@ -829,7 +829,8 @@ fn blocks(picture: &[u8]) -> Vec<u8> {
             for channel in 0..3 {
                 let sum: usize = (0..BLOCK * BLOCK)
                     .map(|i| (top + i / BLOCK) * width + left + i % BLOCK)
-                    .map(|at| usize::from(pixels[at][channel]))
+                    .map(|at| pixels[at])
+                    .map(|pixel: [u8; 4]| usize::from(pixel[channel]))
                     .sum();
                 means.push(((sum + BLOCK * BLOCK / 2) / (BLOCK * BLOCK)) as u8);
             }
