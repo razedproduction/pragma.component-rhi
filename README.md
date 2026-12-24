@@ -10,8 +10,8 @@ built on [pragma.core](https://github.com/razedproduction/pragma.core).
 It sits *on top of* the core: it owns no threads of its own. Command buffers are recorded as tasks
 of the pragma.core frame graph on its work-stealing pool, so two recordings that write the same
 GPU resource without an order are caught when the graph is built, not as corrupted frames at run
-time. The hardware backend is [wgpu](https://wgpu.rs) (Vulkan, D3D12), kept behind the crate's own
-types; a null backend runs everything except pixels without a GPU.
+time. The hardware backend is the project's own Vulkan 1.2 provider, for Windows and Linux; a null
+backend runs everything except pixels without a GPU.
 
 ## The pragma ecosystem
 
@@ -25,9 +25,13 @@ scheduler, and conflicting access between components is caught when the graph is
 |---|---|---|
 | [pragma.core](https://github.com/razedproduction/pragma.core) | [`pragma_core`](https://crates.io/crates/pragma_core) | Threads, jobs, the frame graph, async tasks |
 | [pragma.component-ecs](https://github.com/razedproduction/pragma.component-ecs) | [`pragma_ecs`](https://crates.io/crates/pragma_ecs) | Entity Component System: systems run as frame-graph tasks |
-| **pragma.component-rhi** (this repository) | [`pragma_rhi`](https://crates.io/crates/pragma_rhi) | Render Hardware Interface (Vulkan, D3D12 via wgpu): command buffers recorded as frame-graph tasks |
+| **pragma.component-rhi** (this repository) | [`pragma_rhi`](https://crates.io/crates/pragma_rhi) | Render Hardware Interface (native Vulkan): command buffers recorded as frame-graph tasks |
 
 ## Status
+
+**2.0.0 is prepared on this branch and not published.** Native Vulkan and Null are the only
+providers; wgpu, Direct3D 12 and WGSL input are gone. [From 1.2 to 2.0](docs/migration-2.0.md)
+has a short guide and the list of every break. The releases below still use wgpu.
 
 **[1.2.0 on crates.io](https://crates.io/crates/pragma_rhi/1.2.0)**
 
@@ -57,44 +61,48 @@ device-loss recovery tests, benchmarks with a bench gate and semver checks. M6: 
 "Integrating into an engine" section in the crate docs. See the [roadmap](docs/roadmap.md) and
 the [architecture](docs/architecture.md).
 
-## Provider selection during migration
+## Opening a GPU
 
-`pragma_rhi` defaults to the `wgpu` feature. Disable defaults for Null alone.
-The optional `native` feature adds the project's own Vulkan 1.2 provider: buffers, textures,
-compute, render passes and surfaces, from SPIR-V.
-Select `Instance::try_new(&descriptor, Provider::Native)`, enumerate with
-`try_adapters()` and request a device. Native requires timeline semaphores.
-A program that presents through wgpu presents through native with the same code; what differs is
-in [the architecture](docs/architecture.md#surfaces-of-the-native-provider). To see it:
-`cargo run -p pragma_rhi --all-features --example rhi_window -- native 10`.
-It also has the checked Slang integer tile and a bounded headless
-[scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile).
-Stage the verified Slang distribution with `python tools/package_slang.py`
-before running the standalone scan oracle on a Vulkan host with
-`cargo test -p pragma_rhi --no-default-features --features native --test scan -- --include-ignored --nocapture`.
-Call `Device::prepare_scan` during loading for each selected variant. Cache
-hits and Null need no compiler. The hardware test exercises cold compilation,
-a restart without the compiler and recovery from a damaged cache entry.
+```rust,ignore
+let instance = Instance::new(&InstanceDescriptor::default()); // Vulkan and Null
+let adapter = instance.adapters().into_iter().next();         // GPUs first, Null last
+```
 
-Run the public transfer test on a Vulkan host with
-`cargo test -p pragma_rhi --no-default-features --features native --test headless -- --include-ignored --nocapture`.
-Repeat with `--features wgpu` for the reference run.
+- `Instance::new` opens every backend of `InstanceDescriptor::backends`. Ask for
+  `Backends::VULKAN` alone and use `try_adapters()` when a missing GPU has to be an error: it says
+  whether the Vulkan library, the driver or a feature is missing.
+- `Instance::try_new(&descriptor, Provider::Native)` opens that provider or fails at once.
+- The feature `native` is on by default. The Vulkan library is opened at run time, so the same
+  program starts on a machine without one. `default-features = false` builds Null alone.
 
-To test non-coherent memory specifically, run
-`cargo test -p pragma_rhi_vk --lib non_coherent_hardware -- --ignored --nocapture`.
-Set `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` for that process to require at least
-one successful hardware round trip. Without the variable the probe prints
-`SKIP` for incompatible adapters and can exit successfully without coverage.
-Only `VERIFIED` after two allocation reports with `HOST_COHERENT=false` counts.
-The reports include adapter, driver, actual type index, heap, flags and atom
-size. This test-only selection never changes application allocation policy.
-With both features, `Instance::new` keeps using wgpu for hardware.
+Native needs a Vulkan 1.2 driver with timeline semaphores. Shaders are SPIR-V; which modules it
+takes is in [the architecture](docs/architecture.md#shader-admission).
+`cargo run -p pragma_rhi --example rhi_window -- 10` shows a window for ten seconds.
+
+The crate also has a checked Slang integer tile and a bounded headless
+[scan and compaction profile](docs/architecture.md#v2a-checked-scan-profile). Call
+`Device::prepare_scan` during loading for each selected variant; it compiles with the Slang
+distribution that `python tools/package_slang.py` verifies and stages. Cache hits and Null need no
+compiler.
 
 ## Building
 
 ```bash
-cargo test --workspace --all-features
+cargo test --workspace
 ```
+
+The tests of the native provider need a Vulkan driver and are ignored by default. All of them, on
+lavapipe or on a GPU:
+
+```bash
+python tools/package_slang.py
+python tools/native_tests.py --no-validation --driver ""
+```
+
+`cargo test -p pragma_rhi_vk --lib non_coherent_hardware -- --ignored --nocapture` tests
+non-coherent memory by itself. With `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` it fails unless an adapter
+really had such memory; only `VERIFIED` after two allocation reports with `HOST_COHERENT=false`
+counts, and `SKIP` is no coverage.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.99.0); the minimum supported Rust version is
 1.88, the same as pragma.core. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full check list.
@@ -108,13 +116,13 @@ The same rules as pragma.core, checked in CI on every PR:
   failures, device loss included, are typed `#[non_exhaustive]` errors.
 - **Safe facade and Null.** Only the native leaf has a tracked FFI budget ([DECISIONS #35–36, #40 and #43](DECISIONS.md)).
 - **Layered.** Crates depend only on lower layers (`layers.toml`).
-- **Verified.** Golden images on WARP and lavapipe, fuzzing and property tests against naive
+- **Verified.** Golden images on lavapipe, the validation layer over every native test, fuzzing and property tests against naive
   oracles, device-loss recovery tests, a bench gate and `cargo semver-checks` on every PR.
 
 ## Platforms
 
-Windows (Vulkan, D3D12) and Linux (Vulkan), x86_64, tested in CI on the null backend and software
-adapters.
+Windows and Linux, x86_64, with a Vulkan 1.2 driver. CI tests the null backend and lavapipe on
+both; a GTX 650 on Windows 10 is checked by hand.
 
 ## Documentation
 

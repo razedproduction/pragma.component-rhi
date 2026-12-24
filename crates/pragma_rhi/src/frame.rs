@@ -161,7 +161,7 @@ impl<T> PerFrame<T> {
 #[derive(Debug)]
 pub(crate) enum Garbage {
     Buffer(BufferObj, BufferInfo),
-    /// A small staging buffer of a readback, unmapped: kept for the next one.
+    /// A small staging buffer of a readback, kept for the next one.
     Readback(BufferObj, BufferInfo),
     Texture(TextureObj, u64),
     /// A presented or discarded swapchain texture: its memory belongs to the surface.
@@ -438,7 +438,7 @@ impl Device {
         for garbage in self.timeline.exhume() {
             self.free(garbage);
         }
-        self.retire_uploads()?;
+        self.retire_uploads();
         self.sweep_readbacks()
     }
 }

@@ -1,0 +1,1 @@
+sim.slang -entry simulate -entry vs -entry fs -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o sim.spv -depfile deps

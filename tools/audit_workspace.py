@@ -10,6 +10,9 @@ Checks:
      (except for crates in unsafe_allowed).
   4. Per-file `unsafe` count against `[unsafe_budget]` in layers.toml; with
      `--unsafe-baseline=<layers.toml of the base revision>`, growth requires a new DECISIONS.md entry.
+  5. Cargo.lock against `[graph]` in layers.toml: forbidden crates, crates that
+     may be there once only, and crates only some others may depend on. `locks` names
+     the lock files when there are more (a fuzz workspace).
 
 Usage:
   python3 audit_workspace.py <workspace-dir> [--no-metadata] [--all-features]
@@ -381,6 +384,44 @@ def check_unsafe_budget(root: Path, members: dict[str, Path], layers_cfg: dict,
     r.info.append(f"unsafe: {total} occurrences in {len(counts)} files (layers.toml budget)")
 
 
+def check_graph(root: Path, layers_cfg: dict, r: Report) -> None:
+    """Cargo.lock against `[graph]` in layers.toml. The lock file holds every feature, every
+    platform and the dev dependencies, so what is not in it is built nowhere."""
+    graph: dict = layers_cfg.get("graph", {})
+    if not graph:
+        return
+    for lock in graph.get("locks", ["Cargo.lock"]):
+        check_lock(root, lock, graph, r)
+
+
+def check_lock(root: Path, name: str, graph: dict, r: Report) -> None:
+    lock = root / name
+    if not lock.is_file():
+        r.errors.append(f"graph: no {name} to check")
+        return
+    packages = load_toml(lock).get("package", [])
+    versions: dict[str, list[str]] = {}
+    parents: dict[str, set[str]] = {}
+    for p in packages:
+        versions.setdefault(p["name"], []).append(f"{p['version']} {p.get('source', '')}".strip())
+        for dep in p.get("dependencies", []):
+            parents.setdefault(dep.split(" ", 1)[0], set()).add(p["name"])
+    for rule in graph.get("forbidden", []):
+        for name in sorted(versions):
+            if name == rule or (rule.endswith("*") and name.startswith(rule[:-1])):
+                by = ", ".join(sorted(parents.get(name, ()))) or "nothing"
+                r.errors.append(f"graph: {name} is forbidden, brought in by {by}")
+    for name in graph.get("single", []):
+        found = versions.get(name, [])
+        if len(found) != 1:
+            r.errors.append(f"graph: {name} has to be there once, found {len(found)}: "
+                            + "; ".join(found))
+    for name, allowed in graph.get("only_through", {}).items():
+        for parent in sorted(parents.get(name, set()) - set(allowed)):
+            r.errors.append(f"graph: {parent} depends on {name}, only {', '.join(allowed)} may")
+    r.info.append(f"graph: {len(packages)} packages in {lock.relative_to(root)} against [graph] in layers.toml")
+
+
 ALL_FEATURES = False
 TARGETS: list[str] = []
 
@@ -407,6 +448,7 @@ def main() -> None:
             baseline_path = Path(a.split("=", 1)[1])
             baseline_cfg = load_toml(baseline_path) if baseline_path.stat().st_size else {}
     check_unsafe_budget(root, members, layers_cfg, baseline_cfg, r)
+    check_graph(root, layers_cfg, r)
     if "--no-metadata" not in sys.argv:
         accepted = layers_cfg.get("purity", {}).get("accepted", {})
         check_purity(root, set(members), r, accepted)

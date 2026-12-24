@@ -57,7 +57,7 @@ use crate::{
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeviceDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The limits the device validates every descriptor against; at most the adapter's.
     pub required_limits: Limits,
@@ -179,10 +179,10 @@ impl PipelineCache {
 
 /// Whether creating a pipeline failed because the backend's table is full, and dropping what
 /// only the cache keeps made room.
-fn make_room<J, K, W>(
+fn make_room<J, K>(
     made: &Result<J, RhiError>,
     table: &str,
-    cache: &mut HashMap<K, PipelineObj<W>>,
+    cache: &mut HashMap<K, PipelineObj>,
 ) -> bool {
     if !matches!(made, Err(RhiError::LimitExceeded { limit, .. }) if *limit == table) {
         return false;
@@ -399,7 +399,7 @@ impl Device {
     }
 
     /// Device memory in use by buffers and textures, if the backend accounts it (the null
-    /// backend does; wgpu does not expose it). Staging memory kept for later uploads and
+    /// backend does; [`Self::memory_report`] is the native one). Staging memory kept for later uploads and
     /// readbacks counts.
     ///
     /// ```
@@ -452,7 +452,7 @@ impl Device {
         self.alive()?;
         let info = validate_buffer(desc, &self.limits)?;
         self.buffers.reserve()?;
-        let obj = self.backend.create_buffer(desc.label, &info)?;
+        let obj = self.backend.create_buffer(&info)?;
         self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -523,7 +523,7 @@ impl Device {
         }
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
-        let obj = self.backend.create_texture(desc.label, &info, bytes)?;
+        let obj = self.backend.create_texture(&info, bytes)?;
         self.textures.insert(TextureEntry {
             info,
             bytes,
@@ -582,9 +582,7 @@ impl Device {
         ))?;
         let info = validate_texture_view(texture, &parent.info, desc)?;
         self.views.reserve()?;
-        let obj = self
-            .backend
-            .create_texture_view(desc.label, &parent.obj, &info)?;
+        let obj = self.backend.create_texture_view(&parent.obj, &info)?;
         let view = self.views.insert(ViewEntry {
             info,
             users: 0,
@@ -631,7 +629,7 @@ impl Device {
         self.alive()?;
         let info = validate_sampler(desc)?;
         self.samplers.reserve()?;
-        let obj = self.backend.create_sampler(desc.label, &info)?;
+        let obj = self.backend.create_sampler(&info)?;
         self.samplers.insert(SamplerEntry {
             info,
             users: 0,
@@ -664,11 +662,10 @@ impl Device {
 
     // -- shader modules -------------------------------------------------------------------
 
-    /// Creates a shader module from WGSL or SPIR-V. naga parses and validates it here, on every
-    /// backend, so the null backend rejects the shaders wgpu would.
+    /// Creates a shader module from SPIR-V. naga parses and validates it here, on every
+    /// backend, by the same rules.
     ///
-    /// The native provider takes SPIR-V only. It passes the driver a reviewed registry binary
-    /// unchanged, and for any other module SPIR-V that this crate writes itself from naga's
+    /// The native provider passes the driver a reviewed registry binary unchanged, and for any other module SPIR-V that this crate writes itself from naga's
     /// validated representation, with bounds checks (`docs/architecture.md`, "Shader
     /// admission", lists the subset and the rules).
     ///
@@ -681,9 +678,8 @@ impl Device {
     /// - Data races between invocations give undefined values, as on every provider.
     /// - A loop that never ends is not refused. The driver may reset the device
     ///   ([`RhiError::DeviceLost`]), or the wait for the submission may not return.
-    /// - On the wgpu provider, naga misreads a loop that is left from inside a `switch`, which
-    ///   Slang writes for a `continue`: the loop does not end. The native provider refuses it
-    ///   by the rule `loop-exit`.
+    /// - A loop that is left from inside a `switch`, which Slang writes for a `continue`, is
+    ///   refused by the rule `loop-exit`, because naga misreads it.
     ///
     /// DECISIONS.md #64 has the reasons.
     ///
@@ -695,10 +691,8 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// [`RhiError::Shader`] with the source location of a WGSL error,
-    /// [`RhiError::ShaderRejected`] with the rule that refused a SPIR-V module,
-    /// [`RhiError::UntrustedShader`] for WGSL on the native provider; otherwise as
-    /// [`Self::create_buffer`].
+    /// [`RhiError::ShaderRejected`] with the rule that refused the module, [`RhiError::Shader`]
+    /// when naga finds it invalid; otherwise as [`Self::create_buffer`].
     pub fn create_shader_module(
         &mut self,
         desc: &ShaderModuleDescriptor<'_>,
@@ -707,9 +701,7 @@ impl Device {
         let parsed = shader::parse(desc.source, self.backend.native())?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
-        let obj = self
-            .backend
-            .create_shader_module(desc.label, desc.source, &parsed)?;
+        let obj = self.backend.create_shader_module(desc.source, &parsed)?;
         self.shader_modules.insert(ModuleEntry {
             parsed,
             serial,
@@ -760,9 +752,7 @@ impl Device {
         self.alive()?;
         let entries = validate_bind_group_layout(desc, &self.limits)?;
         self.bind_group_layouts.reserve()?;
-        let obj = self
-            .backend
-            .create_bind_group_layout(desc.label, &entries)?;
+        let obj = self.backend.create_bind_group_layout(&entries)?;
         self.bind_group_layouts.insert(GroupLayoutEntry {
             info: BindGroupLayoutInfo { entries },
             users: 0,
@@ -918,9 +908,7 @@ impl Device {
                 Ok((entry.binding, obj))
             })
             .collect::<Result<Vec<_>, RhiError>>()?;
-        let obj = self
-            .backend
-            .create_bind_group(desc.label, &layout_entry.obj, &bound)?;
+        let obj = self.backend.create_bind_group(&layout_entry.obj, &bound)?;
         drop(bound);
         for entry in &entries {
             self.add_user(entry.resource, true)?;
@@ -1002,7 +990,7 @@ impl Device {
         validate_pipeline_layout(&entries, &self.limits)?;
         self.pipeline_layouts.reserve()?;
         let objs: Vec<&BindGroupLayoutObj> = groups.iter().map(|group| &group.obj).collect();
-        let obj = self.backend.create_pipeline_layout(desc.label, &objs)?;
+        let obj = self.backend.create_pipeline_layout(&objs)?;
         for layout in desc.bind_group_layouts {
             let group = self.bind_group_layouts.get_mut(*layout)?;
             group.users = group.users.saturating_add(1);
@@ -1118,7 +1106,6 @@ impl Device {
         let backend = &mut self.backend;
         let mut compile = || {
             backend.render_job(
-                desc.label,
                 &layout.obj,
                 &vertex_module.obj,
                 fragment_module.map(|module| &module.obj),
@@ -1173,15 +1160,10 @@ impl Device {
     /// # use pragma_rhi::*;
     /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
     /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-    /// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-    /// #     label: None,
-    /// #     source: ShaderSource::Wgsl(
-    /// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-    /// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-    /// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-    /// #          @compute @workgroup_size(64) fn cs() {}",
-    /// #     ),
-    /// # })?;
+    /// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+    /// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    /// # let source = ShaderSource::SpirV(&spirv);
+    /// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
     /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
     /// // The fragment shader writes floats to `@location(0)`, but the target holds integers.
     /// let result = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -1342,7 +1324,7 @@ impl Device {
             return Ok((key, info, Prepared::Cached(obj)));
         }
         let backend = &mut self.backend;
-        let mut compile = || backend.compute_job(desc.label, &layout.obj, &module.obj, &key);
+        let mut compile = || backend.compute_job(&layout.obj, &module.obj, &key);
         let mut job = compile();
         if make_room(&job, "live_compute_pipelines", &mut self.cache.compute) {
             job = compile();

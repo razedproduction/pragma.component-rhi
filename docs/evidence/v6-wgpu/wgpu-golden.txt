@@ -1,0 +1,8 @@
+Vulkan llvmpipe (LLVM 20.1.2, 256 bits) -> golden `lavapipe`:
+  triangles      5517edf9594cc884  ok
+  blend          1503daa630c1dd94  ok
+  depth_cull     492e794b16462f81  ok
+  msaa_resolve   ed69ffd05ed61b7f  ok
+  textured       a2716375038b04d4  DIFFERENT (golden 7d92ddd474574b4c)
+  srgb           84b9eafab49e4b84  ok
+  compute        9d51dc0715786836  ok

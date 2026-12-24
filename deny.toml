@@ -39,6 +39,11 @@ deny = [
     { crate = "zstd-sys", reason = "vendored C; use ruzstd" },
     { crate = "libz-sys", reason = "vendored C; use miniz_oxide" },
     { crate = "tracy-client-sys", reason = "C++; allowed only behind an explicit feature + DECISIONS.md entry" },
+    # The lock files are checked too, dev dependencies included: [graph] in layers.toml.
+    { crate = "wgpu", reason = "native Vulkan is the one GPU provider (DECISIONS.md #83)" },
+    { crate = "wgpu-core", reason = "native Vulkan is the one GPU provider (DECISIONS.md #83)" },
+    { crate = "wgpu-hal", reason = "native Vulkan is the one GPU provider (DECISIONS.md #83)" },
+    { crate = "wgpu-types", reason = "native Vulkan is the one GPU provider (DECISIONS.md #83)" },
 ]
 
 [sources]

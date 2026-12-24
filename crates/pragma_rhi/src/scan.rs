@@ -38,8 +38,6 @@ impl Device {
                 subgroup: true,
                 timestamps: true,
             },
-            #[cfg(feature = "wgpu")]
-            DeviceBackend::Wgpu(_) => Capabilities::default(),
         }
     }
     /// Prepare one variant in both slots before simulation. Only the subgroup
@@ -69,8 +67,6 @@ impl Device {
                     .map_err(native_error)?;
                 Ok(starts)
             }
-            #[cfg(feature = "wgpu")]
-            DeviceBackend::Wgpu(_) => Err(RhiError::NativeUnsupported("scan")),
         }
     }
     /// Scan pipeline creation attempts on this device. Always zero on Null.
@@ -96,8 +92,6 @@ impl Device {
                     .map_or(Submission::Busy, Submission::Queued)),
             },
             DeviceBackend::Null(_) => Ok(Submission::Validated),
-            #[cfg(feature = "wgpu")]
-            DeviceBackend::Wgpu(_) => Err(RhiError::NativeUnsupported("scan")),
         }
     }
     /// Nonblocking, submission-specific poll. A completed ticket becomes stale.

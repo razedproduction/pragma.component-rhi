@@ -1,38 +1,27 @@
-//! A window for some seconds with a coloured square going round in it, on the provider of
-//! your choice. The same code presents through native Vulkan and through wgpu:
+//! A window for some seconds with a coloured square going round in it, on native Vulkan:
 //!
 //! ```text
-//! cargo run -p pragma_rhi --all-features --example rhi_window -- native 10
-//! cargo run -p pragma_rhi --all-features --example rhi_window -- wgpu 10 xcb
+//! cargo run -p pragma_rhi --example rhi_window -- 10
+//! cargo run -p pragma_rhi --example rhi_window -- 10 xcb
 //! ```
 //!
-//! Arguments, all optional: `native` or `wgpu`, the seconds, and the window system (`win32`,
-//! `xlib`, `xcb`, `wayland`; the first available by default). The bare window comes from the
-//! tests of this crate: a program brings its own from a windowing library.
+//! Arguments, both optional: the seconds, and the window system (`win32`, `xlib`, `xcb`,
+//! `wayland`; the first available by default). The bare window comes from the tests of this
+//! crate: a program brings its own from a windowing library.
 
-#[cfg(feature = "native")]
 #[path = "../tests/common/quad.rs"]
 mod quad;
-#[cfg(feature = "native")]
 #[path = "../tests/common/window.rs"]
 mod window;
 
-#[cfg(not(feature = "native"))]
-fn main() {
-    eprintln!("this example needs the `native` feature, whose shaders both providers draw with");
-}
-
-#[cfg(feature = "native")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use pragma_rhi::*;
     use std::time::{Duration, Instant};
     use window::{Kind, Window};
 
-    let (mut provider, mut seconds, mut kind) = (Provider::Native, 5, None);
+    let (mut seconds, mut kind) = (5, None);
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
-            "native" => provider = Provider::Native,
-            "wgpu" => provider = Provider::Wgpu,
             "win32" => kind = Some(Kind::Win32),
             "xlib" => kind = Some(Kind::Xlib),
             "xcb" => kind = Some(Kind::Xcb),
@@ -50,13 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     };
-    let instance = Instance::try_new(&desc, provider)?;
-    let mut surface = instance.create_surface(window.clone())?;
+    let instance = Instance::new(&desc);
+    // First: it says why there is no GPU, where the surface would only be unsupported.
     let mut adapters = instance.try_adapters()?.into_iter();
+    let mut surface = instance.create_surface(window.clone())?;
     let adapter = adapters
         .find(|a| a.surface_capabilities(&surface).is_supported())
         .ok_or("no adapter presents to the window")?;
-    println!("{provider:?} on {}, {:?}", adapter.info().name, window.kind);
+    println!("{}, {:?}", adapter.info().name, window.kind);
     let mut device = adapter.request_device(&DeviceDescriptor::default())?;
     let formats = device.surface_capabilities(&surface).formats;
     let config = SurfaceConfiguration {

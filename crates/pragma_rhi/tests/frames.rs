@@ -33,10 +33,10 @@ fn null_device(latency: u32) -> Device {
     null_device_with(latency, &DeviceDescriptor::default())
 }
 
-/// A device on every Vulkan / D3D12 adapter of the machine (none on CI runners).
+/// A device on every Vulkan adapter of the machine (none on CI runners).
 fn gpu_devices() -> Vec<(String, Device)> {
     let instance = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     });
     instance

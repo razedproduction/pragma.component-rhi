@@ -1,6 +1,6 @@
 //! Render passes of registry modules through the facade (V5b part B, DECISIONS.md #59,
-//! #60). Validation runs on Null; the pixel programs run, ignored by default, on native and
-//! on wgpu. Run those with `--ignored`.
+//! #60). Validation runs on Null; the pixel programs need a Vulkan adapter and are
+//! ignored by default. Run those with `--ignored`.
 #![cfg(feature = "native")]
 #![forbid(unsafe_code)]
 // Test arithmetic on small bounded sizes.
@@ -721,33 +721,32 @@ fn null_rejects_broken_render_commands() -> Result {
     Ok(())
 }
 
-/// Runs `program` on native and on wgpu.
-macro_rules! providers {
-    ($native:ident, $wgpu:ident, $program:ident) => {
-        #[test]
-        #[ignore = "requires Vulkan 1.2 with timelines"]
-        fn $native() -> Result {
-            $program(&mut device(Provider::Native)?)
-        }
-        #[cfg(feature = "wgpu")]
-        #[test]
-        #[ignore = "requires Vulkan hardware"]
-        fn $wgpu() -> Result {
-            $program(&mut device(Provider::Wgpu)?)
-        }
-    };
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_constants_and_references() -> Result {
+    constants_and_references(&mut device(Provider::Native)?)
 }
 
-providers!(
-    native_constants_and_references,
-    wgpu_constants_and_references,
-    constants_and_references
-);
-providers!(native_indirect_draws, wgpu_indirect_draws, indirect_draws);
-providers!(
-    native_compute_then_draw,
-    wgpu_compute_then_draw,
-    compute_then_draw
-);
-providers!(native_target_lists, wgpu_target_lists, target_lists);
-providers!(native_strip_formats, wgpu_strip_formats, strip_formats);
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_indirect_draws() -> Result {
+    indirect_draws(&mut device(Provider::Native)?)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_compute_then_draw() -> Result {
+    compute_then_draw(&mut device(Provider::Native)?)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_target_lists() -> Result {
+    target_lists(&mut device(Provider::Native)?)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_strip_formats() -> Result {
+    strip_formats(&mut device(Provider::Native)?)
+}

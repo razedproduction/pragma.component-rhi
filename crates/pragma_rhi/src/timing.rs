@@ -265,7 +265,7 @@ pub(crate) struct Probe {
     pub(crate) slot: Option<usize>,
     /// The position of the caller's first buffer among the batches (after uploads).
     #[cfg_attr(
-        not(any(feature = "wgpu", feature = "native")),
+        not(feature = "native"),
         expect(dead_code, reason = "the null backend writes no timestamps")
     )]
     pub(crate) first: usize,
@@ -492,16 +492,15 @@ impl Timing {
     }
 }
 
-/// The fewest valid timestamp bits Vulkan allows a queue that has any (and wgpu accepts);
-/// D3D12 counters have 64. The exact count is not kept, so intervals are taken modulo
+/// The fewest valid timestamp bits Vulkan allows a queue that has any . The exact count is not kept, so intervals are taken modulo
 /// 2^36: correct whatever the bits above hold, and across one counter wrap.
 const VALID_BITS: u32 = 36;
 
 /// Converts raw begin/end ticks to a pass time. Both zero means the pair was never written:
-/// WebGPU resolves unwritten queries to zero, and a live counter does not read zero at both
+/// the provider reads unwritten queries as zero, and a live counter does not read zero at both
 /// ends of a pass. A masked interval above half the valid range is a reversed or reset pair.
 #[cfg_attr(
-    not(any(feature = "wgpu", feature = "native", test)),
+    not(any(feature = "native", test)),
     expect(dead_code, reason = "the null backend resolves no timestamps")
 )]
 pub(crate) fn pass_time(begin: u64, end: u64, period_ns: f32) -> PassTime {
@@ -608,8 +607,7 @@ impl Device {
         Ok(true)
     }
 
-    /// The device memory allocator's report, where the backend keeps one: native, and wgpu on
-    /// Vulkan and D3D12. `None` on Null (see [`Self::allocated_bytes`]). On native every
+    /// The device memory allocator's report, where the backend keeps one: `None` on Null (see [`Self::allocated_bytes`]). On native every
     /// buffer, texture and block for uploads has a memory block of its own, so `reserved` equals
     /// `allocated` and `blocks` equals `allocations`; what was destroyed counts until the GPU is
     /// done with it.
@@ -665,127 +663,5 @@ mod tests {
             Err(RhiError::LimitExceeded { .. })
         ));
         assert!(bad(MAX_TIMED_PASSES, MAX_TIMING_SLOTS).is_ok());
-    }
-
-    /// GPU failure paths, through crate hooks the public API cannot reach.
-    #[cfg(feature = "wgpu")]
-    mod gpu {
-        use crate::backend::{DeviceBackend, FailMap};
-        use crate::*;
-
-        type Result = std::result::Result<(), Box<dyn std::error::Error>>;
-
-        fn device(slots: u32) -> std::result::Result<Device, Box<dyn std::error::Error>> {
-            let instance = Instance::new(&InstanceDescriptor {
-                backends: Backends::VULKAN,
-                ..Default::default()
-            });
-            let adapter = instance
-                .adapters()
-                .into_iter()
-                .find(|a| a.features().contains(DeviceFeatures::PASS_TIMESTAMPS))
-                .ok_or("no adapter with timestamp queries")?;
-            eprintln!("{:?}", adapter.info());
-            let mut device = adapter.request_device_with_features(
-                &DeviceDescriptor::default(),
-                DeviceFeatures::PASS_TIMESTAMPS,
-            )?;
-            device.enable_pass_timing(&PassTimingDescriptor::new(2, slots))?;
-            Ok(device)
-        }
-
-        fn gpu(
-            device: &mut Device,
-        ) -> std::result::Result<&mut crate::backend::GpuDevice, &'static str> {
-            match &mut device.backend {
-                DeviceBackend::Wgpu(gpu) => Ok(gpu),
-                _ => Err("not a wgpu device"),
-            }
-        }
-
-        fn clear(device: &mut Device) -> std::result::Result<CommandBuffer, RhiError> {
-            let texture = device.create_texture(&TextureDescriptor {
-                size: Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::RENDER_ATTACHMENT,
-                ..TextureDescriptor::default()
-            })?;
-            let view = device.create_texture_view(texture, &TextureViewDescriptor::default())?;
-            let mut encoder = CommandEncoder::new(Some("clear"));
-            encoder.begin_render_pass(&RenderPassDescriptor {
-                color_attachments: &[Some(RenderPassColorAttachment::clear(
-                    view,
-                    Color::new(0.0, 0.0, 0.0, 1.0),
-                ))],
-                ..RenderPassDescriptor::default()
-            });
-            Ok(encoder.finish())
-        }
-
-        /// Polls until the oldest report arrives.
-        fn report(
-            device: &mut Device,
-            index: SubmissionIndex,
-        ) -> std::result::Result<PassTimes, Box<dyn std::error::Error>> {
-            let mut report = PassTimes::default();
-            for _ in 0..1000 {
-                device.wait(index)?;
-                if device.poll_pass_times(&mut report)? {
-                    return Ok(report);
-                }
-            }
-            Err("timestamps never mapped".into())
-        }
-
-        fn times(report: &PassTimes) -> Vec<PassTime> {
-            report.passes().iter().map(|p| p.time).collect()
-        }
-
-        #[test]
-        #[ignore = "requires a wgpu Vulkan adapter with timestamp queries"]
-        fn failed_readback_is_missed_and_the_ring_continues() -> Result {
-            let mut device = device(1)?;
-            // A failure with the buffer mapped, then one that leaves it unmapped.
-            for fail in [FailMap::Mapped, FailMap::Idle] {
-                let buffer = clear(&mut device)?;
-                gpu(&mut device)?.fail_map = fail;
-                let index = device.submit([buffer])?;
-                let failed = report(&mut device, index)?;
-                assert_eq!(failed.submission(), Some(index));
-                assert_eq!(times(&failed), [PassTime::Missed]);
-                // The only slot is reusable and measures again.
-                let buffer = clear(&mut device)?;
-                let index = device.submit([buffer])?;
-                let next = report(&mut device, index)?;
-                assert!(matches!(times(&next)[..], [PassTime::Measured(_)]));
-            }
-            // Nothing is left mapped or pending: timing can be replaced.
-            device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
-            Ok(())
-        }
-
-        #[test]
-        #[ignore = "requires a wgpu Vulkan adapter with timestamp queries"]
-        fn failed_execute_frees_the_slot_without_a_mapping() -> Result {
-            let mut device = device(1)?;
-            let buffer = clear(&mut device)?;
-            gpu(&mut device)?.fail_execute = true;
-            assert!(device.submit([buffer]).is_err());
-            // The slot was never mapped: reusing it maps once, and the report is measured.
-            for _ in 0..3 {
-                let buffer = clear(&mut device)?;
-                let index = device.submit([buffer])?;
-                let next = report(&mut device, index)?;
-                assert_eq!(next.submission(), Some(index));
-                assert_eq!(next.skipped_submissions(), 0);
-                assert!(matches!(times(&next)[..], [PassTime::Measured(_)]));
-            }
-            device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
-            Ok(())
-        }
     }
 }

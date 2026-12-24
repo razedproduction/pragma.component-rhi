@@ -1,6 +1,5 @@
 //! One coloured quad that can be placed anywhere on a target: what the window tests and the
-//! `rhi_window` example draw. The modules are trusted ones of the native registry, which wgpu
-//! takes as SPIR-V.
+//! `rhi_window` example draw. The modules are trusted ones of the native registry.
 #![allow(dead_code, clippy::missing_docs_in_private_items)]
 
 use pragma_rhi::*;

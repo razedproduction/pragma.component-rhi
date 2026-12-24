@@ -11,7 +11,7 @@
 //!
 //! [`Device::read_buffer_async`] and [`Device::read_texture_async`] copy into a `MAP_READ`
 //! buffer as their own submission; [`Device::poll_readback`] returns the bytes once that
-//! submission has retired and the buffer is mapped, without blocking the frame. Staging buffers
+//! submission has retired, without blocking the frame. Staging buffers
 //! up to 64 KiB are used again, so reading a few texels in every frame allocates no device
 //! memory once it runs (DECISIONS.md #81).
 
@@ -22,11 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pragma_core::tasks::{AsyncError, AsyncHandle, Executor};
 
-use crate::backend::{BufferObj, DeviceBackend, MapFlag, MapMode, MapState};
+use crate::backend::BufferObj;
 use crate::commands::{COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT};
 use crate::device::BufferEntry;
 use crate::frame::Garbage;
-use crate::handle::Table;
 use crate::resource::validate_buffer;
 use crate::{
     Buffer, BufferDescriptor, BufferInfo, BufferUsages, CommandBuffer, CommandEncoder, Device,
@@ -98,12 +97,10 @@ pub struct UploadStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
-    /// Mapped: the CPU may write from `cursor` on.
-    Mapped,
-    /// Read by submission `.0`; unmapped.
+    /// The CPU may write from `cursor` on.
+    Writable,
+    /// Read by submission `.0`.
     InFlight(u64),
-    /// Its submission retired; mapping again.
-    Remapping,
 }
 
 #[derive(Debug)]
@@ -112,7 +109,6 @@ struct Chunk {
     size: u64,
     cursor: u64,
     state: ChunkState,
-    flag: MapFlag,
 }
 
 /// The device's staging belt.
@@ -166,24 +162,16 @@ impl Belt {
         self.encoder = None;
         self.pending = 0;
         for chunk in &mut self.chunks {
-            if chunk.state == ChunkState::Mapped {
+            if chunk.state == ChunkState::Writable {
                 chunk.cursor = 0;
             }
         }
     }
 
-    /// Unmaps every chunk written since the last submission: submission `index` reads them.
-    pub(crate) fn unmap_pending(
-        &mut self,
-        backend: &mut DeviceBackend,
-        buffers: &Table<Buffer, BufferEntry>,
-        index: u64,
-    ) {
+    /// Hands every chunk written since the last submission to submission `index`.
+    pub(crate) fn submit_pending(&mut self, index: u64) {
         for chunk in &mut self.chunks {
-            if chunk.state == ChunkState::Mapped && chunk.cursor > 0 {
-                if let Ok(entry) = buffers.get(chunk.buffer) {
-                    backend.unmap(&entry.obj);
-                }
+            if chunk.state == ChunkState::Writable && chunk.cursor > 0 {
                 chunk.state = ChunkState::InFlight(index);
             }
         }
@@ -191,11 +179,12 @@ impl Belt {
         self.pending = 0;
     }
 
-    /// A mapped chunk with room for `len` bytes at `alignment`, partly used chunks first.
+    /// A writable chunk with room for `len` bytes at `alignment`, partly used chunks first.
     fn fit(&self, len: u64, alignment: u64) -> Option<(usize, u64)> {
         let room = |chunk: &Chunk| {
             let at = round_up(chunk.cursor, alignment)?;
-            (chunk.state == ChunkState::Mapped && at.checked_add(len)? <= chunk.size).then_some(at)
+            (chunk.state == ChunkState::Writable && at.checked_add(len)? <= chunk.size)
+                .then_some(at)
         };
         let used = self
             .chunks
@@ -214,7 +203,7 @@ impl Belt {
     fn idle_chunk(&self) -> Option<usize> {
         self.chunks
             .iter()
-            .position(|chunk| chunk.state == ChunkState::Mapped && chunk.cursor == 0)
+            .position(|chunk| chunk.state == ChunkState::Writable && chunk.cursor == 0)
     }
 
     fn oldest_in_flight(&self) -> Option<u64> {
@@ -222,7 +211,7 @@ impl Belt {
             .iter()
             .filter_map(|chunk| match chunk.state {
                 ChunkState::InFlight(fence) => Some(fence),
-                ChunkState::Mapped | ChunkState::Remapping => None,
+                ChunkState::Writable => None,
             })
             .min()
     }
@@ -240,8 +229,6 @@ struct Staging {
     buffer: Buffer,
     /// Set when the [`PendingReadback`] is dropped, read or not.
     abandoned: Arc<AtomicBool>,
-    /// A mapping was requested.
-    mapped: bool,
 }
 
 /// Readbacks in progress, and staging buffers that wait for the next one (DECISIONS.md #81).
@@ -249,7 +236,7 @@ struct Staging {
 #[derive(Debug, Default)]
 pub(crate) struct Readbacks {
     pending: Vec<Staging>,
-    /// Oldest first: not in the table of buffers, unmapped, used by no submission.
+    /// Oldest first: not in the table of buffers, used by no submission.
     idle: VecDeque<(BufferObj, BufferInfo)>,
     #[cfg(test)]
     made: usize,
@@ -398,8 +385,6 @@ pub struct PendingReadback {
     size: u64,
     /// Bytes of a texel row and of a padded staging row, for texture readbacks.
     rows: Option<(usize, usize)>,
-    flag: MapFlag,
-    mapping: bool,
     abandoned: Arc<AtomicBool>,
 }
 
@@ -697,7 +682,7 @@ impl Device {
         self.belt.pending = self.belt.pending.saturating_add(len);
     }
 
-    /// Finds room for `len` bytes: a mapped chunk, a retired one, a new one within the
+    /// Finds room for `len` bytes: a writable chunk, a retired one, a new one within the
     /// capacity — or, when the belt is full, the oldest chunk in flight after the GPU is done
     /// with it.
     fn reserve_upload(&mut self, len: u64, alignment: u64) -> Result<(usize, u64), RhiError> {
@@ -715,7 +700,7 @@ impl Device {
             if let Some(found) = self.belt.fit(len, alignment) {
                 return Ok(found);
             }
-            self.retire_uploads()?;
+            self.retire_uploads();
             if let Some(found) = self.belt.fit(len, alignment) {
                 return Ok(found);
             }
@@ -736,8 +721,7 @@ impl Device {
             if let Some(fence) = self.belt.oldest_in_flight() {
                 self.wait(SubmissionIndex(fence))?;
             }
-            self.backend.wait_for_maps()?;
-            self.retire_uploads()?;
+            self.retire_uploads();
         }
         Err(RhiError::backend("the upload belt made no progress"))
     }
@@ -756,7 +740,7 @@ impl Device {
             .try_reserve(1)
             .map_err(|_| RhiError::OutOfMemory { bytes: 64 })?;
         self.buffers.reserve()?;
-        let obj = self.backend.create_mapped_buffer(Some(LABEL), &info)?;
+        let obj = self.backend.create_mapped_buffer(&info)?;
         let buffer = self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -766,8 +750,7 @@ impl Device {
             buffer,
             size,
             cursor: 0,
-            state: ChunkState::Mapped,
-            flag: MapFlag::default(),
+            state: ChunkState::Writable,
         });
         self.belt.allocated = self.belt.allocated.saturating_add(size);
         Ok(self.belt.chunks.len().saturating_sub(1))
@@ -783,37 +766,15 @@ impl Device {
         self.bury(Garbage::Buffer(entry.obj, entry.info))
     }
 
-    /// Moves chunks along: retired ones are mapped again, mapped ones become writable.
-    pub(crate) fn retire_uploads(&mut self) -> Result<(), RhiError> {
+    /// Makes the chunks writable whose submission has retired.
+    pub(crate) fn retire_uploads(&mut self) {
         let completed = self.timeline.completed;
-        let mut failed = Vec::new();
-        for (index, chunk) in self.belt.chunks.iter_mut().enumerate() {
-            match chunk.state {
-                ChunkState::InFlight(fence) if fence <= completed => {
-                    let obj = &self.buffers.get(chunk.buffer)?.obj;
-                    self.backend
-                        .map_async(obj, MapMode::Write, 0, chunk.size, &chunk.flag)?;
-                    chunk.state = ChunkState::Remapping;
-                }
-                ChunkState::InFlight(_) | ChunkState::Mapped => {}
-                ChunkState::Remapping => {}
-            }
-            if chunk.state == ChunkState::Remapping {
-                match chunk.flag.state() {
-                    MapState::Ready => {
-                        chunk.state = ChunkState::Mapped;
-                        chunk.cursor = 0;
-                    }
-                    MapState::Failed => failed.push(index),
-                    MapState::Pending => {}
-                }
+        for chunk in &mut self.belt.chunks {
+            if matches!(chunk.state, ChunkState::InFlight(fence) if fence <= completed) {
+                chunk.state = ChunkState::Writable;
+                chunk.cursor = 0;
             }
         }
-        // Highest index first: `swap_remove` only moves later chunks.
-        for index in failed.into_iter().rev() {
-            self.drop_chunk(index)?;
-        }
-        Ok(())
     }
 
     // -- asynchronous uploads -------------------------------------------------------------
@@ -925,7 +886,7 @@ impl Device {
         })
     }
 
-    /// Keeps an unmapped staging buffer that no submission uses for the next readback, in
+    /// Keeps a staging buffer that no submission uses for the next readback, in
     /// place of the one that is idle for longest if there are too many.
     pub(crate) fn keep_staging(&mut self, obj: BufferObj, info: BufferInfo) {
         let idle = &mut self.readbacks.idle;
@@ -971,7 +932,6 @@ impl Device {
         self.readbacks.pending.push(Staging {
             buffer: staging,
             abandoned: Arc::clone(&abandoned),
-            mapped: false,
         });
         Ok(PendingReadback {
             device: self.id,
@@ -979,8 +939,6 @@ impl Device {
             submission: submission.0,
             size,
             rows,
-            flag: MapFlag::default(),
-            mapping: false,
             abandoned,
         })
     }
@@ -1082,13 +1040,12 @@ impl Device {
     }
 
     /// The bytes of a readback, if they are ready: `None` until its submission has retired
-    /// and the staging buffer is mapped (polls the device), then the bytes once.
+    /// (polls the device), then the bytes once.
     ///
     /// # Errors
     ///
     /// [`RhiError::Task`] (`Consumed`) after the bytes were taken;
-    /// [`RhiError::ForeignHandle`] for another device's readback; [`RhiError::DeviceLost`];
-    /// [`RhiError::Backend`] when the mapping failed.
+    /// [`RhiError::ForeignHandle`] for another device's readback; [`RhiError::DeviceLost`].
     pub fn poll_readback(
         &mut self,
         pending: &mut PendingReadback,
@@ -1106,15 +1063,11 @@ impl Device {
     /// As [`Self::poll_readback`].
     pub fn wait_readback(&mut self, mut pending: PendingReadback) -> Result<Vec<u8>, RhiError> {
         self.wait(SubmissionIndex(pending.submission))?;
-        if let Some(bytes) = self.advance_readback(&mut pending)? {
-            return Ok(bytes);
-        }
-        self.backend.wait_for_maps()?;
         self.advance_readback(&mut pending)?
-            .ok_or_else(|| RhiError::backend("a readback mapping did not resolve"))
+            .ok_or_else(|| RhiError::backend("a readback did not retire"))
     }
 
-    /// Requests the mapping once the copy retired, and takes the bytes once mapped.
+    /// Takes the bytes once the copy has retired.
     fn advance_readback(
         &mut self,
         pending: &mut PendingReadback,
@@ -1131,23 +1084,9 @@ impl Device {
             return Ok(None);
         }
         let obj = self.buffers.get(staging)?.obj.clone();
-        if !pending.mapping {
-            self.backend
-                .map_async(&obj, MapMode::Read, 0, pending.size, &pending.flag)?;
-            pending.mapping = true;
-            let entry = self.readbacks.pending.iter_mut();
-            for entry in entry.filter(|s| s.buffer == staging) {
-                entry.mapped = true;
-            }
-        }
-        let bytes = match pending.flag.state() {
-            MapState::Pending => return Ok(None),
-            MapState::Failed => Err(RhiError::backend("mapping a readback buffer failed")),
-            MapState::Ready => self.backend.read_mapped(&obj, 0, pending.size),
-        };
+        let bytes = self.backend.read_mapped(&obj, 0, pending.size);
         pending.staging = None;
-        self.backend.unmap(&obj);
-        self.end_readback(staging, false)?;
+        self.end_readback(staging)?;
         let bytes = bytes?;
         match pending.rows {
             Some((row, padded)) => strip_rows(&bytes, row, padded).map(Some),
@@ -1155,24 +1094,19 @@ impl Device {
         }
     }
 
-    /// Ends a readback. Its staging buffer is kept for the next one or destroyed, after its
-    /// submission; one that is still `mapped` is destroyed, which cancels the mapping.
-    fn end_readback(&mut self, staging: Buffer, mapped: bool) -> Result<(), RhiError> {
+    /// Ends a readback. Its staging buffer is kept for the next one after its submission.
+    fn end_readback(&mut self, staging: Buffer) -> Result<(), RhiError> {
         self.readbacks.pending.retain(|s| s.buffer != staging);
         let entry = self.buffers.remove(staging)?;
-        self.bury(if mapped {
-            Garbage::Buffer(entry.obj, entry.info)
-        } else {
-            Garbage::Readback(entry.obj, entry.info)
-        })
+        self.bury(Garbage::Readback(entry.obj, entry.info))
     }
 
     /// Ends the readbacks dropped unread.
     pub(crate) fn sweep_readbacks(&mut self) -> Result<(), RhiError> {
         let dropped = |s: &Staging| s.abandoned.load(Ordering::Acquire);
         while let Some(s) = self.readbacks.pending.iter().find(|s| dropped(s)) {
-            let (staging, mapped) = (s.buffer, s.mapped);
-            self.end_readback(staging, mapped)?;
+            let staging = s.buffer;
+            self.end_readback(staging)?;
         }
         Ok(())
     }

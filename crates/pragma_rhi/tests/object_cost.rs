@@ -1,5 +1,5 @@
-//! S2d object benchmark: many objects drawn by the native provider and by wgpu on the same
-//! Vulkan adapter, from the same SPIR-V, through the public facade only. Run it through
+//! S2d object benchmark: many objects drawn on the first Vulkan adapter, through
+//! the public facade only. Run it through
 //! `tools/object_cost.py`, which starts several processes and can alternate two checkouts:
 //!
 //! ```text
@@ -19,30 +19,28 @@
 //! | `update` | `sorted`, and every object's data is written with `write_buffer` in every frame |
 //! | `instanced` | one draw of one mesh and one material with an instance per object: another picture, the lower bound of host cost |
 //!
-//! **Windows**, in milliseconds, the same code around both providers. One frame is recorded,
+//! **Windows**, in milliseconds. One frame is recorded,
 //! submitted and waited for before the next starts, so nothing overlaps. A variant runs in
 //! bursts of 3 measured frames after 3 that are not: a submission also resets command memory
 //! that an earlier frame filled, up to 3 frames back, and that must be the same variant's.
 //!
 //! - `write`: the `write_buffer` call of `update`; 0 elsewhere.
-//! - `record`: from `CommandEncoder::new` to `finish`. This is the facade's own list and the
-//!   same code for both providers.
+//! - `record`: from `CommandEncoder::new` to `finish`. This is the facade's own list.
 //! - `submit`: the `submit_ref` call: validation, the driver's command recording and the queue
 //!   submission. Of it, `validate` is the facade's check and `execute` the provider (from
 //!   `PassTimes::cpu`).
 //! - `wait`: the `wait` call after it.
 //! - `frame`: from before `write` until `wait` returned.
-//! - `gpu`: the render pass between its two timestamps. Native writes the first before the
-//!   pass and its image barriers, wgpu with the beginning of the pass; both write the second
-//!   at its end. The clock is the device's.
+//! - `gpu`: the render pass between its two timestamps. The first is written before
+//!   the pass and its image barriers, the second at its end. The clock is the device's.
 //!
 //! Reading timestamps and checking pictures is outside every window. `memory` is
-//! `Device::memory_report`, which only wgpu has.
+//! `Device::memory_report`.
 //!
-//! **Equality.** Each variant's picture is read from both devices before anything is measured.
-//! They agree when no channel of any pixel differs by more than one step of 255, except in at
-//! most one pixel of a thousand, where the two translations of the shader may round a
-//! triangle's edge to the other side. The numbers found are printed.
+//! **Pictures.** Every variant's picture is read before anything is measured. The scene of 200
+//! objects, which runs without `PRAGMA_OBJECT_ROUNDS`, is compared with a committed picture that
+//! wgpu and the native provider drew alike (DECISIONS.md #83); `change`, `sorted` and `update`
+//! are one picture.
 #![forbid(unsafe_code)]
 // Test arithmetic on small bounded sizes.
 #![allow(
@@ -61,7 +59,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 const OBJECTS_SPV: &[u8] = include_bytes!("shaders/objects.spv");
 const COUNTS: [usize; 2] = [1000, 10_000];
-/// Frames of one variant on one provider in a row: first unmeasured ones, then the measured.
+/// Frames of one variant in a row: first unmeasured ones, then the measured.
 const LEAD: usize = 3;
 const BURST: usize = 3;
 const TARGET: Extent3d = Extent3d {
@@ -777,79 +775,81 @@ impl Gpu {
     }
 }
 
-/// The compiled hardware providers on one Vulkan adapter: native's first, and wgpu's of the
-/// same vendor and device.
-fn gpus(counts: &[usize]) -> Result<Vec<Gpu>> {
-    let mut found: Vec<Gpu> = Vec::new();
-    let mut same: Option<AdapterInfo> = None;
-    for (name, provider, compiled) in [
-        ("native", Provider::Native, cfg!(feature = "native")),
-        ("wgpu", Provider::Wgpu, cfg!(feature = "wgpu")),
-    ] {
-        if !compiled {
-            continue;
-        }
-        let instance = Instance::try_new(
-            &InstanceDescriptor {
-                backends: Backends::VULKAN,
-                ..Default::default()
-            },
-            provider,
-        )?;
-        let adapter = instance
-            .try_adapters()?
-            .into_iter()
-            .find(|a| {
-                let info = a.info();
-                same.as_ref()
-                    .is_none_or(|s| (s.vendor, s.device) == (info.vendor, info.device))
-            })
-            .ok_or("no adapter")?;
-        same.get_or_insert_with(|| adapter.info().clone());
-        found.push(Gpu::new(name, &adapter, counts)?);
-    }
-    if found.is_empty() {
-        return Err("no hardware provider is compiled".into());
-    }
-    Ok(found)
+/// The first Vulkan adapter.
+fn vulkan(counts: &[usize]) -> Result<Gpu> {
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::new(&desc).try_adapters()?;
+    let adapter = adapters.first().ok_or("no adapter")?;
+    Gpu::new("native", adapter, counts)
 }
 
 // ---- Measurement ------------------------------------------------------------------------
 
-/// Every variant's picture is drawn, and is the same from every provider (see the header).
-fn compare(gpus: &mut [Gpu], scene: usize, count: usize) -> Result {
+/// Blocks of the target, `BLOCK` pixels a side.
+const BLOCK: usize = 40;
+
+/// The mean colour of every block, which does not depend on where a rasterizer puts an edge.
+fn blocks(picture: &[u8]) -> Vec<u8> {
+    let (pixels, _) = picture.as_chunks::<4>();
+    let (width, height) = (TARGET.width as usize, TARGET.height as usize);
+    let mut means = Vec::new();
+    for top in (0..height).step_by(BLOCK) {
+        for left in (0..width).step_by(BLOCK) {
+            for channel in 0..3 {
+                let sum: usize = (0..BLOCK * BLOCK)
+                    .map(|i| (top + i / BLOCK) * width + left + i % BLOCK)
+                    .map(|at| pixels[at])
+                    .map(|pixel: [u8; 4]| usize::from(pixel[channel]))
+                    .sum();
+                means.push(((sum + BLOCK * BLOCK / 2) / (BLOCK * BLOCK)) as u8);
+            }
+        }
+    }
+    means
+}
+
+/// The blocks of the scene of 200 objects are those wgpu and the native provider drew alike
+/// on lavapipe on 2026-12-24 (DECISIONS.md #83), within two steps of 255 on any
+/// adapter. `PRAGMA_BLESS=1` writes the file instead.
+fn check_expected(variant: Variant, picture: &[u8]) -> Result {
+    let name = match variant {
+        Variant::Instanced => "objects-instanced.bin",
+        _ => "objects.bin",
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/expected");
+    let found = blocks(picture);
+    if std::env::var_os("PRAGMA_BLESS").is_some() {
+        return Ok(std::fs::write(path.join(name), found)?);
+    }
+    let expected = std::fs::read(path.join(name))?;
+    assert_eq!(found.len(), expected.len());
+    let steps = found.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+    let largest = steps.max().unwrap_or(0);
+    println!("expected variant={} largest={largest}", variant.name());
+    assert!(largest <= 2, "{variant:?} is not the expected picture");
+    Ok(())
+}
+
+/// Every variant draws its picture (see the header).
+fn check_pictures(gpu: &mut Gpu, scene: usize, count: usize) -> Result {
     for variant in Variant::ALL {
-        let pictures = gpus
-            .iter_mut()
-            .map(|g| g.picture(scene, variant))
-            .collect::<Result<Vec<_>>>()?;
-        let first = pictures.first().ok_or("no picture")?;
-        let (pixels, _) = first.as_chunks::<4>();
+        let picture = gpu.picture(scene, variant)?;
+        if count == 200 {
+            check_expected(variant, &picture)?;
+        }
+        let (pixels, _) = picture.as_chunks::<4>();
         let covered = pixels.iter().filter(|p| **p != pixels[0]).count();
+        println!(
+            "picture objects={count} variant={} covered={covered}",
+            variant.name()
+        );
         assert!(
             covered * 20 > pixels.len(),
             "{variant:?} drew {covered} pixels"
         );
-        for other in pictures.iter().skip(1) {
-            let (others, _) = other.as_chunks::<4>();
-            assert_eq!(others.len(), pixels.len());
-            let (mut unequal, mut far, mut largest) = (0, 0, 0);
-            for (a, b) in pixels.iter().zip(others) {
-                let step = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
-                unequal += usize::from(step > 0);
-                far += usize::from(step > 1);
-                largest = largest.max(step);
-            }
-            println!(
-                "picture objects={count} variant={} covered={covered} unequal={unequal} \
-                 over_one_step={far} largest={largest}",
-                variant.name()
-            );
-            assert!(
-                far * 1000 <= pixels.len(),
-                "{variant:?}: the pictures differ"
-            );
-        }
     }
     Ok(())
 }
@@ -863,60 +863,53 @@ fn quartiles(mut values: Vec<f64>) -> String {
     }
 }
 
-/// Every round runs a burst of each variant on each provider, and the provider that goes first
-/// alternates, so a clock that drifts reaches all of them alike.
-fn rounds(gpus: &mut [Gpu], counts: &[usize], rounds: usize) -> Result {
-    let mut samples = vec![Vec::new(); gpus.len() * counts.len() * Variant::ALL.len()];
+/// Every round runs a burst of each variant, so a clock that drifts reaches all of them alike.
+fn rounds(gpu: &mut Gpu, counts: &[usize], rounds: usize) -> Result {
+    let mut samples = vec![Vec::new(); counts.len() * Variant::ALL.len()];
     for scene in 0..counts.len() {
-        for round in 0..rounds {
+        for _ in 0..rounds {
             for (v, variant) in Variant::ALL.into_iter().enumerate() {
-                for step in 0..gpus.len() {
-                    let g = (step + round + v) % gpus.len();
-                    for at in 0..LEAD + BURST {
-                        let times = gpus[g].frame(scene, variant)?;
-                        if at >= LEAD {
-                            samples[(g * counts.len() + scene) * Variant::ALL.len() + v]
-                                .push(times);
-                        }
+                for at in 0..LEAD + BURST {
+                    let times = gpu.frame(scene, variant)?;
+                    if at >= LEAD {
+                        samples[scene * Variant::ALL.len() + v].push(times);
                     }
                 }
             }
         }
     }
     let mut samples = samples.into_iter();
-    for gpu in gpus {
-        for count in counts {
-            for variant in Variant::ALL {
-                let list: Vec<Times> = samples.next().ok_or("no samples")?;
-                let column =
-                    |f: &dyn Fn(&Times) -> f64| quartiles(list.iter().map(f).collect::<Vec<_>>());
-                println!(
-                    "cost provider={} objects={count} variant={} write={} record={} submit={} \
+    for count in counts {
+        for variant in Variant::ALL {
+            let list: Vec<Times> = samples.next().ok_or("no samples")?;
+            let column =
+                |f: &dyn Fn(&Times) -> f64| quartiles(list.iter().map(f).collect::<Vec<_>>());
+            println!(
+                "cost provider={} objects={count} variant={} write={} record={} submit={} \
                      validate={} execute={} wait={} frame={} gpu={}",
-                    gpu.name,
-                    variant.name(),
-                    column(&|t| t.write),
-                    column(&|t| t.record),
-                    column(&|t| t.submit),
-                    column(&|t| t.validate),
-                    column(&|t| t.execute),
-                    column(&|t| t.wait),
-                    column(&|t| t.frame),
-                    quartiles(list.iter().filter_map(|t| t.gpu).collect()),
-                );
-            }
-        }
-        match gpu.device.memory_report() {
-            Some(m) => println!(
-                "memory provider={} live_kib={} reserved_kib={} allocations={} blocks={}",
                 gpu.name,
-                m.allocated / 1024,
-                m.reserved / 1024,
-                m.allocations,
-                m.blocks
-            ),
-            None => println!("memory provider={} unsupported", gpu.name),
+                variant.name(),
+                column(&|t| t.write),
+                column(&|t| t.record),
+                column(&|t| t.submit),
+                column(&|t| t.validate),
+                column(&|t| t.execute),
+                column(&|t| t.wait),
+                column(&|t| t.frame),
+                quartiles(list.iter().filter_map(|t| t.gpu).collect()),
+            );
         }
+    }
+    match gpu.device.memory_report() {
+        Some(m) => println!(
+            "memory provider={} live_kib={} reserved_kib={} allocations={} blocks={}",
+            gpu.name,
+            m.allocated / 1024,
+            m.reserved / 1024,
+            m.allocations,
+            m.blocks
+        ),
+        None => println!("memory provider={} unsupported", gpu.name),
     }
     Ok(())
 }
@@ -926,16 +919,16 @@ fn rounds(gpus: &mut [Gpu], counts: &[usize], rounds: usize) -> Result {
 fn measure() -> Result {
     let asked = std::env::var("PRAGMA_OBJECT_ROUNDS").ok();
     // `--include-ignored` runs without the variable: one small round, so that the pictures
-    // are compared, also under validation.
+    // are checked, also under validation.
     let (counts, count): (&[usize], usize) = match &asked {
         Some(n) => (&COUNTS, n.parse::<usize>()?.max(1)),
         None => (&[200], 1),
     };
-    let mut gpus = gpus(counts)?;
+    let mut gpu = vulkan(counts)?;
     for (scene, objects) in counts.iter().enumerate() {
-        compare(&mut gpus, scene, *objects)?;
+        check_pictures(&mut gpu, scene, *objects)?;
     }
-    rounds(&mut gpus, counts, count)
+    rounds(&mut gpu, counts, count)
 }
 
 /// What the benchmark submits is valid and complete, on the null provider: every variant but

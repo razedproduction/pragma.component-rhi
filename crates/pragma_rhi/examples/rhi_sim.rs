@@ -33,34 +33,8 @@ use pragma_rhi::{
     VertexStepMode,
 };
 
-const SHADER: &str = r"
-struct Particle { position: vec2<f32>, velocity: vec2<f32> }
-@group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
-
-@compute @workgroup_size(64)
-fn simulate(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if (i >= arrayLength(&particles)) {
-        return;
-    }
-    var particle = particles[i];
-    particle.position = particle.position + particle.velocity;
-    particle.velocity = particle.velocity * 0.5;
-    particles[i] = particle;
-}
-
-struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32> }
-
-@vertex
-fn vs(@location(0) position: vec2<f32>, @location(1) color: vec4<f32>) -> VertexOut {
-    return VertexOut(vec4<f32>(position, 0.0, 1.0), color);
-}
-
-@fragment
-fn fs(input: VertexOut) -> @location(0) vec4<f32> {
-    return input.color;
-}
-";
+/// `tests/shaders/sim.slang`: the entry points `simulate`, `vs` and `fs`.
+const SHADER: &[u8] = include_bytes!("../tests/shaders/sim.spv");
 
 const SIZE: u32 = 64;
 const PARTICLES: u32 = 256;
@@ -141,9 +115,11 @@ fn texture(
 }
 
 fn pipelines(device: &mut Device, particles: Buffer) -> Result<Pipelines, Box<dyn Error>> {
+    let (words, _) = SHADER.as_chunks::<4>();
+    let words: Vec<u32> = words.iter().map(|w| u32::from_le_bytes(*w)).collect();
     let module = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("rhi_sim"),
-        source: ShaderSource::Wgsl(SHADER),
+        source: ShaderSource::SpirV(&words),
     })?;
     let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("particles"),

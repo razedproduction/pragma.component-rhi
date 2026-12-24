@@ -4,6 +4,34 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and lists every break.
+
+### Removed (V6 Vulkan only, breaking)
+
+- The wgpu provider and with it Direct3D 12: the feature `wgpu`, `Provider::Wgpu`, `Backend::Dx12`
+  and `Backends::DX12`. The value 2 of `Backends` stays reserved (DECISIONS #83, #84, ledger L-37
+  and L-38).
+- WGSL input: `ShaderSource::Wgsl`, `SourceLocation`, the `location` of `RhiError::Shader`, and
+  `RhiError::UntrustedShader`. Shaders are SPIR-V (DECISIONS #85, ledger L-39).
+
+### Changed (V6 Vulkan only, breaking)
+
+- `native` is the default feature. `default-features = false` is Null alone.
+- `Instance::new` opens every backend of its mask, native Vulkan included: GPUs first, the null
+  adapter last. `try_adapters` returns the reason when Vulkan was asked for and there is no adapter,
+  for `new` as for `try_new`.
+- `ShaderSource::default()` is a module of no words, which is refused; it was an empty WGSL module.
+
+### Added (V6 Vulkan only)
+
+- `ProviderError` is `Clone`, `PartialEq` and `Eq`.
+- `tools/native_tests.py` runs every suite of the native provider, on lavapipe or a GPU.
+
+### Fixed (V6 Vulkan only)
+
+- Leaf: compiling Slang on Windows no longer fails with "missing import" when `TEMP` has an 8.3
+  name such as `RUNNER~1`.
+
 ### Changed (S11 renderer findings, breaking toward 2.0)
 
 - Native: `compile_render_pipeline` and `compile_compute_pipeline` compile on the executor's

@@ -13,10 +13,23 @@ pragma_rhi = 1   # devices, resources, pipelines, command recording on the pragm
 
 [allow]
 
+# What the lock files may hold: every feature, every platform and the dev dependencies
+# (DECISIONS.md #83). A name ending in `*` stands for every name that begins so.
+[graph]
+locks = ["Cargo.lock", "fuzz/Cargo.lock"]
+# The GPU is reached through native Vulkan only.
+forbidden = ["wgpu*", "d3d12*", "gpu-allocator", "pollster"]
+# One naga reads and writes a module.
+single = ["naga"]
+
+# SPIR-V is checked and rewritten in the two crates; the fuzz target compares with naga.
+[graph.only_through]
+naga = ["pragma_rhi", "pragma_rhi_vk", "pragma_rhi_fuzz"]
+
 # The `unsafe` budget: the exact number of occurrences of the keyword in a file's code and the
 # decisions that allowed them. Growth only with a new entry in DECISIONS.md.
 [unsafe_budget]
-"crates/pragma_rhi/tests/golden_cost.rs" = { count = 5, decisions = [46] }
+"crates/pragma_rhi/tests/frame_allocations.rs" = { count = 5, decisions = [46, 83] }
 "crates/pragma_rhi/tests/common/window.rs" = { count = 49, decisions = [71] }
 "crates/pragma_rhi_vk/src/transfer/present.rs" = { count = 22, decisions = [49, 70] }
 "crates/pragma_rhi_vk/src/transfer/cache.rs" = { count = 3, decisions = [50] }

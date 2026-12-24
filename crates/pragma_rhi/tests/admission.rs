@@ -1,6 +1,6 @@
 //! Application shaders on the native provider (DECISIONS.md #64): what is refused and by
 //! which rule, the operations SPIR-V leaves undefined, and shaders reduced from the renderer
-//! drawn on native and on wgpu. The programs that need a device are ignored by default.
+//! drawn on native. The programs that need a device are ignored by default.
 #![cfg(feature = "native")]
 #![forbid(unsafe_code)]
 // Test arithmetic on small bounded sizes.
@@ -286,11 +286,6 @@ fn native_names_the_rule() -> Result {
     for (name, bytes, expected) in cases {
         assert_eq!(rule(spirv(&mut d, &words(bytes))), expected, "{name}");
     }
-    let wgsl = d.create_shader_module(&ShaderModuleDescriptor {
-        label: None,
-        source: ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}"),
-    });
-    assert!(matches!(wgsl, Err(RhiError::UntrustedShader)));
     Ok(())
 }
 
@@ -507,13 +502,6 @@ fn keeps_memory(provider: Provider) -> Result {
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_keeps_what_memory_holds() -> Result {
     keeps_memory(Provider::Native)
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn wgpu_keeps_what_memory_holds() -> Result {
-    keeps_memory(Provider::Wgpu)
 }
 
 /// Far more invocations than elements write past the bound range: nothing outside it changes.
@@ -769,13 +757,6 @@ fn texture_kinds(provider: Provider) -> Result {
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_reads_every_texture_kind() -> Result {
     texture_kinds(Provider::Native)
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn wgpu_reads_every_texture_kind() -> Result {
-    texture_kinds(Provider::Wgpu)
 }
 
 /// Texels outside an image read zero, by coordinate and by level, and writes there are lost.
@@ -1201,47 +1182,67 @@ fn check(frame: &Frame) {
     assert!(frame.mask.iter().any(|w| *w != 0));
 }
 
-#[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn native_draws_renderer_shaders() -> Result {
-    check(&frame(&mut device(Provider::Native)?)?);
+/// The frame both providers drew on lavapipe on 2026-12-24, before wgpu was removed: colour, ids
+/// as bytes, outline and mask (DECISIONS.md #83).
+const FRAME: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/expected/renderer-frame.bin"
+);
+
+/// Ids are the expected ones and each channel is within one step of 255 on a software adapter. A
+/// GPU may put an edge elsewhere, so there the differences are only printed.
+/// `PRAGMA_BLESS=1` writes the file instead.
+fn check_expected(adapter: &AdapterInfo, frame: &Frame) -> Result {
+    let ids = frame
+        .ids
+        .iter()
+        .map(|id| u8::try_from(*id))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let found = [
+        le(&frame.color),
+        ids.clone(),
+        le(&frame.outlined),
+        le(&frame.mask),
+    ]
+    .concat();
+    if std::env::var_os("PRAGMA_BLESS").is_some() {
+        return Ok(std::fs::write(FRAME, found)?);
+    }
+    let expected = std::fs::read(FRAME)?;
+    assert_eq!(found.len(), expected.len());
+    let at = frame.color.len() * 4;
+    let ids = ids
+        .iter()
+        .zip(&expected[at..])
+        .filter(|(a, b)| a != b)
+        .count();
+    let steps = found.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+    let (different, largest) = (
+        steps.clone().filter(|s| *s != 0).count(),
+        steps.max().unwrap_or(0),
+    );
+    eprintln!(
+        "expected frame on {}: {ids} ids and {different} bytes differ, by at most {largest}",
+        adapter.name
+    );
+    assert!(adapter.device_type != DeviceType::Cpu || (ids == 0 && largest <= 1));
     Ok(())
 }
 
-/// Both providers on the same Vulkan adapter: ids are equal, and each colour channel is
-/// within one step.
-#[cfg(feature = "wgpu")]
+/// The first adapter of a hardware provider, as [`device`] takes it.
+fn adapter_info(provider: Provider) -> Result<AdapterInfo> {
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::try_new(&desc, provider)?.try_adapters()?;
+    Ok(adapters.first().ok_or("no adapter")?.info().clone())
+}
+
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
-fn native_matches_wgpu() -> Result {
-    let native = frame(&mut device(Provider::Native)?)?;
-    let mut wgpu = device(Provider::Wgpu)?;
-    let reference = frame(&mut wgpu)?;
-    check(&reference);
-    assert!(native.ids == reference.ids, "the object ids differ");
-    let (mut different, mut largest) = (0, 0);
-    for (a, b) in [
-        (&native.color, &reference.color),
-        (&native.outlined, &reference.outlined),
-        (&native.mask, &reference.mask),
-    ] {
-        assert_eq!(a.len(), b.len());
-        for (a, b) in a.iter().zip(b) {
-            for i in 0..4 {
-                let step = channel(*a, i).abs_diff(channel(*b, i));
-                different += usize::from(step != 0);
-                largest = largest.max(step);
-            }
-        }
-    }
-    eprintln!("native against wgpu: {different} channels differ, by at most {largest}");
-    assert!(largest <= 1);
-    // The first instance of a draw reaches a shader on native only.
-    for bytes in [
-        QUAD_VS,
-        include_bytes!("shaders/refused/draw_parameters.spv"),
-    ] {
-        assert_eq!(rule(spirv(&mut wgpu, &words(bytes))), "draw-parameters");
-    }
-    Ok(())
+fn native_draws_renderer_shaders() -> Result {
+    let frame = frame(&mut device(Provider::Native)?)?;
+    check(&frame);
+    check_expected(&adapter_info(Provider::Native)?, &frame)
 }

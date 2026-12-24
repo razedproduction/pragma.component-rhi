@@ -89,7 +89,7 @@ impl DerefMut for NativeDevice {
     }
 }
 
-/// A counted reference to a native pipeline, as wgpu's objects are: the pipeline table, the
+/// A counted reference to a native pipeline: the pipeline table, the
 /// pipeline cache and compilations on other threads each hold one (DECISIONS.md #73). The last
 /// one to go leaves the id for [`NativeDevice::collect`], because only the device's owner may
 /// talk to the leaf.

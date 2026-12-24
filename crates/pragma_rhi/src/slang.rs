@@ -68,8 +68,6 @@ impl Device {
                         other => native_error(other),
                     })
             }
-            #[cfg(feature = "wgpu")]
-            DeviceBackend::Wgpu(_) => Err(RhiError::NativeUnsupported("Slang")),
         }
     }
 }

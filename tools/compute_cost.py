@@ -7,7 +7,8 @@ middle of the per-run medians with their lowest and highest in brackets. Column 
 documented in the test's header. Times are milliseconds.
 
 With --lavapipe, the Vulkan loader is pointed at target/lvp/lvp_icd.x86_64.json through
-VK_ICD_FILENAMES (a native path) and target/lvp is prepended to PATH, as in golden_cost.py.
+VK_ICD_FILENAMES (a native path) and target/lvp is prepended to PATH; VK_DRIVER_FILES alone did
+not switch the driver on Windows.
 lavapipe is a software driver: its numbers are not GPU evidence.
 
 Usage:

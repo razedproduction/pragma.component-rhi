@@ -13,8 +13,10 @@ rejected when the graph is built. The device validates every descriptor against 
 every submission as a whole, so a mistake is a typed `RhiError` naming the task and the command —
 not a driver crash. Resources are `Copy` generational handles with explicit destruction and
 deferred freeing; frames in flight are bounded; uploads go through a bounded staging belt. The
-GPU backend is [wgpu](https://wgpu.rs) (Vulkan, D3D12) behind the crate's own types, and a null
-backend runs copies, clears, resolves, readback and presentation without a GPU, for tests and CI.
+GPU backend is native Vulkan 1.2 on Windows and Linux (`pragma_rhi_vk`, the feature `native`, on
+by default), and a null backend runs copies, clears, resolves, readback and presentation without
+a GPU, for tests and CI. Shaders are SPIR-V, checked and rewritten with bounds checks before a
+driver sees them.
 
 ```rust
 use pragma_rhi::{

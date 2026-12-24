@@ -1,0 +1,48 @@
+running 13 tests
+test native_defines_the_undefined ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_draws_renderer_shaders ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ids 3, 5 and none; lit; outlined 1 and 2: (506, 522, 3068, 1028, 298, 98)
+ok
+test native_keeps_what_memory_holds ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_matches_wgpu ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ids 3, 5 and none; lit; outlined 1 and 2: (506, 522, 3068, 1028, 298, 98)
+native against wgpu: 0 channels differ, by at most 0
+ok
+test native_names_the_rule ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_pipelines_outlive_their_module ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_reads_every_texture_kind ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+thread 'native_reads_every_texture_kind' (2007) panicked at ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/naga-30.0.1/src/front/spv/image.rs:93:14:
+Required coordinate type should have been set up by `parse_type_image`!
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ok
+test native_refuses_cut_modules ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_stays_inside_the_binding ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test native_stays_inside_the_image ... [validation layer active]
+Native: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+ok
+test null_refuses_cut_modules ... Null: AdapterInfo { name: "pragma null adapter", vendor: 0, device: 0, device_type: Cpu, backend: Null }
+ok
+test null_refuses_structure_and_keeps_the_rest ... Null: AdapterInfo { name: "pragma null adapter", vendor: 0, device: 0, device_type: Cpu, backend: Null }
+ok
+test wgpu_reads_every_texture_kind ... [validation layer active]
+Wgpu: AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, device_type: Cpu, backend: Vulkan }
+thread 'wgpu_reads_every_texture_kind' (2078) panicked at ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/naga-30.0.1/src/front/spv/image.rs:93:14:
+Required coordinate type should have been set up by `parse_type_image`!
+ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.62s

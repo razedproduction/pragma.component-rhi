@@ -1,0 +1,25 @@
+running 2 tests
+test measure ... [validation layer active]
+adapter provider=native name="llvmpipe (LLVM 20.1.2, 256 bits)" vendor=0x10005 type=Cpu
+timestamps provider=native supported=true
+adapter provider=wgpu name="llvmpipe (LLVM 20.1.2, 256 bits)" vendor=0x10005 type=Cpu
+timestamps provider=wgpu supported=true
+picture objects=200 variant=change covered=353951 unequal=0 over_one_step=0 largest=0
+picture objects=200 variant=sorted covered=353951 unequal=0 over_one_step=0 largest=0
+picture objects=200 variant=update covered=353951 unequal=0 over_one_step=0 largest=0
+picture objects=200 variant=instanced covered=344702 unequal=0 over_one_step=0 largest=0
+cost provider=native objects=200 variant=change write=0.0000:0.0000:0.0000 record=0.1490:0.1438:0.1490 submit=19.0881:13.6021:19.0881 validate=0.8857:0.6180:0.8857 execute=18.0112:12.9529:18.0112 wait=73.6304:68.4561:73.6304 frame=92.8827:92.3719:92.8827 gpu=72.9399:63.9924:72.9399
+cost provider=native objects=200 variant=sorted write=0.0000:0.0000:0.0000 record=0.0779:0.0759:0.0779 submit=15.8690:8.0634:15.8690 validate=0.2480:0.1823:0.2480 execute=15.6554:7.7703:15.6554 wait=75.8028:71.9399:75.8028 frame=87.8861:83.9458:87.8861 gpu=72.9680:68.5623:72.9680
+cost provider=native objects=200 variant=update write=0.0399:0.0389:0.0399 record=0.0829:0.0770:0.0829 submit=7.8508:7.2112:7.8508 validate=0.2462:0.1736:0.2462 execute=7.5766:7.0151:7.5766 wait=56.3704:56.2439:56.3704 frame=67.7861:63.5732:67.7861 gpu=52.0244:46.4341:52.0244
+cost provider=native objects=200 variant=instanced write=0.0000:0.0000:0.0000 record=0.0251:0.0227:0.0251 submit=1.8972:1.4381:1.8972 validate=0.0994:0.0860:0.0994 execute=1.7744:1.3313:1.7744 wait=37.7342:32.2713:37.7342 frame=39.6557:35.8234:39.6557 gpu=37.3560:34.0928:37.3560
+memory provider=native live_kib=11804 reserved_kib=11804 allocations=26 blocks=26
+cost provider=wgpu objects=200 variant=change write=0.0000:0.0000:0.0000 record=0.1832:0.1754:0.1832 submit=37.0655:22.7752:37.0655 validate=0.7231:0.4019:0.7231 execute=32.0948:22.3429:32.0948 wait=91.3223:83.9934:91.3223 frame=134.2794:106.9457:134.2794 gpu=89.3539:69.1889:89.3539
+cost provider=wgpu objects=200 variant=sorted write=0.0000:0.0000:0.0000 record=0.0640:0.0529:0.0640 submit=4.9294:3.6178:4.9294 validate=0.1908:0.1811:0.1908 execute=4.7277:3.4090:4.7277 wait=44.1391:37.1280:44.1391 frame=49.1229:45.1260:49.1229 gpu=40.0023:36.3917:40.0023
+cost provider=wgpu objects=200 variant=update write=0.2842:0.2756:0.2842 record=0.1034:0.0982:0.1034 submit=8.0951:6.2014:8.0951 validate=0.1836:0.1728:0.1836 execute=7.8952:5.9937:7.8952 wait=46.2885:39.9363:46.2885 frame=55.4672:48.4150:55.4672 gpu=45.2691:38.9609:45.2691
+cost provider=wgpu objects=200 variant=instanced write=0.0000:0.0000:0.0000 record=0.0240:0.0226:0.0240 submit=5.1389:1.9053:5.1389 validate=0.0971:0.0922:0.0971 execute=5.0146:1.7737:5.0146 wait=35.3752:28.8088:35.3752 frame=37.3046:33.9733:37.3046 gpu=34.7449:31.3394:34.7449
+memory provider=wgpu live_kib=12318 reserved_kib=65536 allocations=37 blocks=1
+ok
+test null_accepts_every_variant ... adapter provider=null name="pragma null adapter" vendor=0x0000 type=Cpu
+timestamps provider=null supported=false
+ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.63s

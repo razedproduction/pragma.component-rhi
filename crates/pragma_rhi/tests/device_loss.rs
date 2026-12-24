@@ -8,6 +8,9 @@
 //! the same adapter, rebuild, reconfigure the surface, and get exactly the results it got before.
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "common/wgsl.rs"]
+mod wgsl;
+
 use std::sync::mpsc;
 
 use pragma_core::jobs::{PoolConfig, ThreadPool};
@@ -174,7 +177,7 @@ fn loss_reaches_every_entry_point() {
     let module = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: Some("double"),
-            source: ShaderSource::Wgsl(SHADER),
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
         })
         .expect("a module");
     let group_layout = device

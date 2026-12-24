@@ -169,15 +169,10 @@ pub struct VertexAttribute {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let attributes = [VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 }];
 /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -217,15 +212,10 @@ pub struct VertexBufferLayout<'a> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// // `vs_mesh` reads `@location(0)`: a pipeline without a vertex buffer for it is rejected.
 /// let result = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -526,15 +516,10 @@ impl DepthBiasState {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
 ///     label: Some("depth prepass"),
@@ -582,15 +567,10 @@ impl Default for DepthStencilState {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
 ///     label: Some("msaa"),
@@ -831,15 +811,10 @@ impl From<TextureFormat> for ColorTargetState {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// // Two color targets; the second slot is unused (`None`) by this pipeline.
 /// let targets = [Some(TextureFormat::Rgba8Unorm.into()), None];
@@ -875,15 +850,10 @@ pub struct FragmentState<'a> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let targets = [Some(TextureFormat::Rgba8Unorm.into())];
 /// let desc = RenderPipelineDescriptor {
@@ -904,8 +874,7 @@ pub struct FragmentState<'a> {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderPipelineDescriptor<'a> {
-    /// A debug label, passed to the backend (a pipeline taken from the cache keeps the label it
-    /// was compiled with).
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The layout; it cannot be destroyed while the pipeline lives.
     pub layout: PipelineLayout,
@@ -927,15 +896,10 @@ pub struct RenderPipelineDescriptor<'a> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
 ///     label: Some("simulate"),
@@ -948,7 +912,7 @@ pub struct RenderPipelineDescriptor<'a> {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComputePipelineDescriptor<'a> {
-    /// A debug label, passed to the backend.
+    /// A debug label. No backend uses it in this version.
     pub label: Option<&'a str>,
     /// The layout; it cannot be destroyed while the pipeline lives.
     pub layout: PipelineLayout,
@@ -964,15 +928,10 @@ pub struct ComputePipelineDescriptor<'a> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
 ///     label: None,
@@ -1009,15 +968,10 @@ pub struct RenderPipelineInfo {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor { label: None, layout, module, entry_point: Some("cs") })?;
 /// let info = device.compute_pipeline_info(pipeline)?;
@@ -1039,15 +993,10 @@ pub struct ComputePipelineInfo {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// let desc = ComputePipelineDescriptor { label: None, layout, module, entry_point: Some("cs") };
 /// device.create_compute_pipeline(&desc)?;
@@ -1115,16 +1064,7 @@ pub(crate) struct DepthStencilKey {
     pub(crate) bias_clamp: u32,
 }
 
-impl DepthStencilKey {
-    #[cfg(feature = "wgpu")]
-    pub(crate) const fn bias(&self) -> DepthBiasState {
-        DepthBiasState {
-            constant: self.bias_constant,
-            slope_scale: f32::from_bits(self.bias_slope_scale),
-            clamp: f32::from_bits(self.bias_clamp),
-        }
-    }
-}
+impl DepthStencilKey {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FragmentKey {
@@ -1960,7 +1900,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         desc: &RenderPipelineDescriptor<'_>,
         group: &[BindGroupLayoutEntry],
     ) -> Result<(RenderKey, RenderPipelineInfo), RhiError> {
-        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
+        let parsed = parse(ShaderSource::SpirV(&crate::wgsl::spirv(SHADER)), false).unwrap();
         let vertex = parsed.entry_point(ShaderStage::Vertex, None).unwrap();
         let fragment = parsed.entry_point(ShaderStage::Fragment, None).unwrap();
         validate_render(
@@ -2161,7 +2101,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn compute_workgroups_and_bindings() {
-        let parsed = parse(ShaderSource::Wgsl(SHADER), false).unwrap();
+        let parsed = parse(ShaderSource::SpirV(&crate::wgsl::spirv(SHADER)), false).unwrap();
         let entry = parsed
             .entry_point(ShaderStage::Compute, Some("cs"))
             .unwrap();

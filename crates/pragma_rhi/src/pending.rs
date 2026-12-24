@@ -149,15 +149,10 @@ impl<K, I, O> fmt::Debug for Pending<K, I, O> {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// # use pragma_core::jobs::{PoolConfig, ThreadPool};
 /// # use pragma_core::tasks::{AsyncConfig, Executor};
@@ -204,15 +199,10 @@ impl PendingRenderPipeline {
 /// # use pragma_rhi::*;
 /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
 /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
-/// # let module = device.create_shader_module(&ShaderModuleDescriptor {
-/// #     label: None,
-/// #     source: ShaderSource::Wgsl(
-/// #         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-/// #          @vertex fn vs_mesh(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); }
-/// #          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
-/// #          @compute @workgroup_size(64) fn cs() {}",
-/// #     ),
-/// # })?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # let source = ShaderSource::SpirV(&spirv);
+/// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
 /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
 /// # use pragma_core::jobs::{PoolConfig, ThreadPool};
 /// # use pragma_core::tasks::{AsyncConfig, Executor};

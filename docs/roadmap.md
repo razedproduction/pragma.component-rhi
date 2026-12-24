@@ -1,8 +1,8 @@
 # pragma.component-rhi roadmap
 
 **Released** — [1.2.0](#120-publication-2026-12-20) on the wgpu line.
-**Target** — [2.0 architecture](architecture.md) with direct Vulkan through
-ash, Slang and Null. [Earlier milestones and reviews](#release-history)
+**Prepared, not published** — 2.0.0, native Vulkan and Null alone: the
+[architecture](architecture.md) and the [guide from 1.2](migration-2.0.md). [Earlier milestones and reviews](#release-history)
 remain below. Each gate records its reviews and open coverage under its
 heading. Still open across gates: a non-coherent host memory type (V1),
 positive ASTC execution (V2) and Linux GPU and hosted CI runs.
@@ -26,8 +26,7 @@ gaps and unresolved decisions under the corresponding gate. Keep consumer
 changes in their owning repositories. Recheck resolved versions before each
 integration run.
 
-The current CI checks the wgpu line. Maintain its required checks through
-migration. For each implementation gate run applicable fmt, clippy, tests,
+CI checks the native provider on lavapipe on Linux and Windows (DECISIONS #86). For each implementation gate run applicable fmt, clippy, tests,
 rustdoc, MSRV, dependency, layer, unsafe and semver checks. Exercise native
 work with Vulkan validation and synchronization checks on a configured
 runner. Record absent coverage explicitly. A smoke run without layers cannot
@@ -2369,6 +2368,221 @@ the renderer does that, so it stays.
       wgpu and DX12 assumptions. Review intentional semver breaks. Verify
       package order, clean consumer builds and release artifacts. Record
       publication and tag evidence separately.
+
+### V6 Vulkan-only release review — 2026-12-25
+
+- Range `f282827..HEAD` on `codex/rhi-v6-vulkan-only`. The GTX 650 accepted it, see below. Publication
+  is open, and so are the three checkboxes.
+- DECISIONS #83 (native Vulkan alone, features, graph), #84 (opening an instance, the reserved bit),
+  #85 (SPIR-V alone), #86 (CI on lavapipe on both systems). Superseded rows name them.
+- One commit has the removal and the API change together: the provider, its types and its shader
+  input are in the same files, and no state between them builds.
+
+#### API impact
+
+`cargo semver-checks` against `f282827`: a major version is needed, six checks fail as intended,
+and nothing else. Removed: feature `wgpu`, `Provider::Wgpu`, `Backends::DX12`, `Backend::Dx12`,
+`ShaderSource::Wgsl`, `SourceLocation`, `RhiError::Shader::location`, `RhiError::UntrustedShader`.
+Changed: the default feature is `native`, `Instance::new` lists GPUs, `ShaderSource::default()` is
+refused. Ledger L-37 to L-39. The leaf's API is unchanged, and so is its code but for three comments.
+Unsafe budgets are unchanged; the five of `tests/golden_cost.rs` moved to `tests/frame_allocations.rs`.
+The lock file has 158 packages, was 206.
+
+#### What replaces each check that used wgpu
+
+*Kept result*: committed, from the run at `f282827` in which wgpu and native agreed
+([evidence](evidence/v6-wgpu.md)).
+
+| Check at `f282827` | What it proved | Now |
+|---|---|---|
+| `rhi_golden` through wgpu on WARP and lavapipe | seven scenes, by hash | The same scenes and hashes through the native facade, on lavapipe on Linux and Windows. Nothing for WARP |
+| `rhi_golden --compare-vulkan` | wgpu, the facade and the closed profile draw the same bytes | `--compare-closed`: the facade against the closed profile, a second implementation; suite `closed` |
+| `admission`: `native_matches_wgpu` | a frame of renderer shaders, ids, outline | Kept result `renderer-frame.bin` in `native_draws_renderer_shaders`, next to the values it computes; ids exact and one step per channel on a software driver |
+| `admission`: `wgpu_keeps_what_memory_holds`, `wgpu_reads_every_texture_kind` | the same tests on wgpu | Nothing: tested wgpu. `native_*` of both stay |
+| `object_cost`, pictures | four ways to draw 200 objects, native against wgpu | Kept results `objects.bin` and `objects-instanced.bin`, within two steps on any adapter, and the variants against each other |
+| `object_cost`, `compute_cost`, `guards::cost`, times next to wgpu | relative cost | Times of native; `tools/object_cost.py --base CHECKOUT` compares two commits. The last numbers against wgpu are in the S8 to S11 records |
+| `golden_cost`, `tools/golden_cost.py` | frame cost of native and wgpu; no allocation in a warm frame on Null | `frame_allocations.rs`: `a_warm_frame_allocates_nothing`. The cost comparison and the test of its meter: nothing |
+| `empty_groups`: `wgpu_takes_empty_groups` | groups without entries | Null as the oracle: `null_*` and `native_*` run one program |
+| `render`: 12 tests on wgpu | passes, blend, stencil, indirect draws, strips, targets | The same functions on native, with colours computed in the test; what is refused is compared with Null |
+| `providers`: `legacy_and_explicit_selection` | which provider opens | `new_opens_every_backend_of_the_mask`, `try_new_opens_exactly_one_provider`, `backend_bits_are_stable` |
+| `window`: `pixels_are_those_of_an_offscreen_target_and_of_wgpu` | presented pixels | `pixels_are_the_computed_ones_and_those_of_an_offscreen_target` |
+| `window`: the other tests on wgpu | the surface protocol | Nothing: tested wgpu. Native on each kind of window and Null (`the_protocol_is_that_of_the_null_backend`) stay |
+| `limits`: `native_reads_the_device_as_wgpu_does` | limits read from Vulkan | Kept result: twelve values in `native_reads_the_device_as_expected`; objects made at and above each limit, as before |
+| `headless`: `reference_transfer` | a transfer through wgpu | Nothing: tested wgpu. Null and native run the same program |
+| `lifetimes`, `upload`: the tests on wgpu | wgpu frees objects, readbacks reuse their staging | Nothing: tested wgpu. Null and native stay |
+| `timing`: `wgpu_measures_passes_and_reports_memory` | pass times | Nothing: tested wgpu. `native_measures_passes` stays |
+| `timing`: two tests of failed mappings | a failed execution or readback frees the slot | wgpu's mapping is gone. The execution has a new test, `native_refused_execution_frees_the_slot`. A failed readback: nothing. Native reads its queries without a mapping, and a failure there was not tested before either |
+| `guards`: loads outside an image, the row of wgpu | the promise of every guard | Analytic, as before: zero or a texel of the image, for each guard on native |
+| `convert.rs`: `flags_map_bit_for_bit` | flags of wgpu | Nothing: tested wgpu |
+| `shader.rs`, `pipeline.rs`: places in WGSL source | line and column of an error | Nothing: no source any more. `an_invalid_module_is_an_error`, `a_refused_module_leaves_nothing` |
+| WGSL in the shaders of tests and doctests | convenience | The tests translate it with naga, a dev dependency; doctests and examples use committed Slang binaries, which `package_slang.py` rebuilds byte for byte |
+| Fuzz targets, benches, `mutants`, `rhi_sim --null` | Null and the admission | Unchanged: never used wgpu |
+| CI: WARP on Windows, "Reference headless transfers", the feature sets with wgpu | as above | The job `lavapipe` on both systems; the job `Null alone`; `[graph]` over both lock files |
+
+#### Checks
+
+In a container: Ubuntu 24.04, 4 cores, Rust 1.99.0, lavapipe 25.2.8 (LLVM 20.1.2), validation layer,
+Xvfb. Hosted: the last run named below.
+
+- The last run with wgpu at `f282827`: every native and wgpu suite passes; no difference in a picture.
+- `tools/native_tests.py` under synchronization validation, with and without `--staged`: every suite
+  passes. Locally `textures` has the reports of `native_compressed` known from S10, 8 lines with the
+  same words before and after; the hosted Ubuntu has none.
+- fmt, clippy `-D warnings` with all features and with none, rustdoc, audit, cargo-deny,
+  `rhi_sim` on Null and lavapipe (the hashes of `f282827`), `package_slang.py`: pass. Workspace tests
+  with doctests: 419 passed. Null alone: 306 passed.
+- MSRV 1.88 with doctests, Miri on the leaf, four fuzz targets for 60 s, `spirv-val` of 100,000
+  mutants with seed 1: pass on hosted runners. The nightly fuzz run lacked the target `shaders` and has it now.
+- Null bench gate against `f282827`, 3 rounds: 9 of 9 within the threshold. The container's CPU
+  changes between two speeds 1.7 apart, in the reference bench too, so single results mean little:
+  one more run of `submission` with 2 rounds called `frame_draws` a regression at 1.68. Nine short runs of each commit in
+  turn settle it: the fastest are 19.7 against 20.0 µs before for `frame_draws` and 19.9 against
+  20.0 for `submit_draws`, and the slowest are 32 to 37 for both. The gate of the PR decides.
+- **Packages.** `cargo package --workspace` builds both; the order is `pragma_rhi_vk`, then
+  `pragma_rhi`, which `cargo publish --workspace --dry-run` follows. 108 files and 243 KiB, 141 files
+  and 372 KiB. A small program built from the unpacked packages with the default features, with
+  `default-features = false, features = ["native"]` and with none moves bytes on every adapter; without
+  a driver it runs on Null and `try_adapters` says why. Published 1.x has no `pragma_rhi_vk`: the name
+  is free on crates.io and its first version would be 2.0.0.
+- **Renderer** at `a8bd2b7` in a scratch copy with this branch as its RHI. As it is, Cargo refuses it:
+  `pragma_renderer_core` names the feature `wgpu`. With the three feature lines removed,
+  `cargo check -p pragma_renderer` with the default features passes without a change of code. Its
+  examples and tests needed four lines in `examples/support/adapter.rs` and `tests/support/gpu.rs`
+  (L-40). Then: workspace tests 292 passed; `render_sim`, `ui_path`, `views_pick`, `custom_shader` and
+  `shared_device` pass on Null; on lavapipe under synchronization validation the core's 39 tests, the
+  six test files of the facade, `ui_path`, `views_pick`, its diagnostics, `pass_images`,
+  `custom_shader` and `shared_device` pass without a report. Without the layer, the 20 tests of
+  `samples`, the gallery and `frame_budget` (200 batches) run to the end on lavapipe. The gallery's
+  pictures were not compared with those of the renderer's own pin.
+
+#### Windows on a hosted runner
+
+It works, and is a job. lavapipe 25.2.8 and the loader come from two pinned archives. All suites pass
+there, a Win32 window and the golden images included, but for two window tests that wait for
+something llvmpipe does not report. Ten runs in a row passed. Without `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` the driver
+crashed in 61 of 80 runs of the golden scenes and through wgpu in none, so it was traced: the
+driver returns memory aligned to 16 bytes and stores to it with an instruction that needs 32. The
+native provider asks for nothing unusual, a depth image at offset zero of an allocation of its own.
+Details and what was rejected: DECISIONS #86. There is no validation layer in that job.
+
+#### Time of the workflow
+
+| | `f282827` | This branch |
+|---|---|---|
+| Push, all jobs | 8.6 min | 5.0, 7.4 and 7.3 min; Miri is the longest, 279, 434 and 432 s for the same code |
+| Longest wait for a GPU answer on Linux | 334 s (485 s in a PR), in one job with everything else | 145 to 171 s |
+| Windows | 152 s with WARP | 193 to 230 s for the host checks, 239 to 281 s for lavapipe, side by side |
+| Pull request | 12.5 min, set by the bench gate on Windows (456 to 615 s) | not measured, there is no PR. The gate is unchanged and still sets it; its base builds wgpu for the last time in this PR |
+
+Hosted runs: 51670815561 (red, the crash above was found there), 51672492734 and 51675819795 (green,
+the last at `7dcf3e6`); before: 51621522619 and, for a PR, 51614906911. After `7dcf3e6` came the
+fix of the short `TEMP`, with a run of its own (below), and documents; the temporary trigger went. `tmp-windows.yml` and the commits that ran it
+are in the history alone; they can be squashed.
+
+#### Found on the way
+
+- **Slang and a short `TEMP`.** On Windows the check of a compilation's imports (`slang.rs` of the
+  leaf) failed with "missing import" when `TEMP` has an 8.3 name, such as
+  `C:\Users\RUNNER~1\AppData\Local\Temp`: it looked for the long path in a list that has the short
+  one. The hosted runners have such a `TEMP`, and a user's machine can. It affected
+  `prepare_scan` and the Slang tile, not SPIR-V modules. Fixed in `9bd3772`: the compiler gets the
+  resolved directory, and the check is as strict as before. A test compiles with a good, a missing
+  and a foreign import, and on Windows once more with an 8.3 name in `TEMP`. The hosted run
+  51677641718 has it, not skipped, and passes all 22 suites with the runner's own `TEMP`, which CI
+  no longer replaces.
+- Native never names a Vulkan object
+  (`VK_EXT_debug_utils`), which wgpu did. The docs of `label` say so now.
+
+#### Gaps
+
+- No GPU. Windows windows that change size or disappear are checked by hand alone.
+- Wayland was not run, as in S9 to S11.
+- The committed pictures come from lavapipe. A GPU's frame of `native_draws_renderer_shaders` is
+  checked by the values the test computes; the bytes that differ are only printed.
+- A failed read of the timestamps on native has no test.
+- An error in the facade that the closed profile shares would no longer be seen by a third party. The
+  two share no code of the command stream, but the driver and the reviewed Slang binaries.
+- The bench gate and semver-checks run in pull requests alone, so hosted runners have not run them here.
+
+#### Open questions
+
+1. **Who owns `pragma_rhi_vk` on crates.io?** The name is free. Proposal: publish it first, from the
+   account that owns `pragma_rhi`, on the day of 2.0.0 and not before.
+2. **When is 2.0.0 published?** Proposal: after the renderer's change (L-40) and the GTX 650, so that
+   renderer, ui and engine can go from a revision to `2.0` at once; then audio.
+3. **The short `TEMP`.** Closed: fixed in `9bd3772`, see "Found on the way".
+4. **Labels.** Proposal: after 2.0.0, name objects through `VK_EXT_debug_utils` where the instance
+   offers it. It adds `unsafe` and needs a decision; the API stays.
+5. **Which checks are required?** `main` has no required checks in GitHub's settings. Proposal:
+   require `lavapipe (ubuntu-latest)`, `ubuntu-latest`, `windows-latest`, `Null alone`, the audit and
+   cargo-deny; make `lavapipe (windows-latest)` required after two quiet weeks.
+
+#### Accepted on the GTX 650 — 2026-12-25
+
+Windows 10, driver 475.14, at `5b311a0`, by the coordinator, who also read the change.
+
+- `native_tests.py --no-validation --driver "" --jobs 1`: 22 of 22 suites pass in 253 s, the two
+  window tests that lavapipe cannot serve included. The frame of the renderer's shaders has the
+  committed ids; 1,045 bytes of colour differ, by one step at most, and
+  so do the four ways to draw 200 objects. The facade and the closed profile draw the golden scenes with no differing byte.
+- The seven suites below under synchronization validation: pass, without a report.
+- The import test of the short `TEMP` passes; the one with an 8.3 name was skipped, because the
+  volume of `TEMP` has none. The hosted run covers it.
+- Without a driver `rhi_window` ends with an error and does not crash. The loader of this driver
+  reads `VK_ICD_FILENAMES`, not `VK_DRIVER_FILES`. The text is `Vulkan error -3`, which does not
+  tell a user that there is no driver. A clearer text is left for a later change.
+- Open: a window resized, minimized and restored by hand, and the checks that run in a pull
+  request alone.
+
+#### The commands of that run
+
+Windows 10, GTX 650, driver 475.14, in PowerShell, in a desktop session. The first three commands
+fetch and build. The rest should take well under 15 minutes; the times are not measured on that
+machine.
+
+```powershell
+git fetch origin codex/rhi-v6-vulkan-only; git switch codex/rhi-v6-vulkan-only; git pull --ff-only
+```
+
+```powershell
+python tools/package_slang.py
+```
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --only headless
+```
+
+Every suite, the window tests that lavapipe cannot serve included. Windows open and close; leave the
+mouse and keyboard alone. The logs are in `target\native`.
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
+
+What to read in the logs: the frame against the committed one, the limits, and the guard of texel loads.
+
+```powershell
+Select-String -Path target\native\*.log -Pattern "expected frame on", "expected variant=", "^read:", "own="
+```
+
+Once more under synchronization validation, if the Vulkan SDK's layer is installed:
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only headless,compute,textures,render,admission,window,lifetimes
+```
+
+A window for ten seconds, to resize, minimize and restore by hand:
+
+```powershell
+cargo run -p pragma_rhi --example rhi_window -- 10
+```
+
+The error of a machine without a driver. It must name the cause and exit, not crash:
+
+```powershell
+$env:VK_DRIVER_FILES = "C:\none.json"; cargo run -p pragma_rhi --example rhi_window -- 1; Remove-Item Env:VK_DRIVER_FILES
+```
+
 
 ## Scope
 

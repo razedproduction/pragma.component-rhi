@@ -8,6 +8,6 @@ labels: enhancement
 
 **Proposed API** (a sketch)
 
-**Backends.** Can it be supported by wgpu and the null backend (DECISIONS #8)?
+**Backends.** Can it be supported by native Vulkan 1.2 and by the null backend (DECISIONS #83)?
 
 **Scope.** Is this within the component's boundaries (DECISIONS #1, the "Out of scope" section in docs/roadmap.md)?

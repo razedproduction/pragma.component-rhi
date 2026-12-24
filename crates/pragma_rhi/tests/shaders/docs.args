@@ -1,0 +1,1 @@
+docs.slang -entry vs -entry vs_mesh -entry fs -entry cs -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o docs.spv -depfile deps

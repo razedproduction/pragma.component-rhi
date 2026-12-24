@@ -1,4 +1,4 @@
-//! What the guards cost on this device, against wgpu. Prints; asserts only that the pictures
+//! What the guards cost on this device. Prints; asserts only that the pictures
 //! are equal, because times of a shared machine prove nothing.
 use std::time::{Duration, Instant};
 
@@ -37,8 +37,7 @@ const SCENES: [(&str, &str); 5] = [
          } }
          return sum / 361.0;",
     ),
-    // Storage indices are clamped by every guard; wgpu leaves them to the device where it has
-    // `robustBufferAccess2`.
+    // Storage indices are clamped by every guard.
     (
         "buffer-reads",
         "var sum = 0.0;
@@ -238,7 +237,7 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-/// One rig for each guard, and wgpu; the target as large as the device draws in good time.
+/// One rig for each guard; the target as large as the device draws in good time.
 fn rigs() -> T<Vec<Rig>> {
     let mut side = 1024;
     let first = loop {
@@ -261,8 +260,6 @@ fn rigs() -> T<Vec<Rig>> {
     for guard in others {
         rigs.push(Rig::new(Provider::Native, Some(guard), side)?);
     }
-    #[cfg(feature = "wgpu")]
-    rigs.push(Rig::new(Provider::Wgpu, None, side)?);
     Ok(rigs)
 }
 

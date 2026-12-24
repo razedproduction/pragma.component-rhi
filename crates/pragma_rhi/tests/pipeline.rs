@@ -2,6 +2,9 @@
 //! whatever GPU adapters exist.
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "common/wgsl.rs"]
+mod wgsl;
+
 use pragma_core::jobs::{PoolConfig, ThreadPool};
 use pragma_core::tasks::{AsyncConfig, AsyncError, Executor};
 use pragma_rhi::{
@@ -85,7 +88,7 @@ struct Scene {
 fn scene(device: &mut Device) -> Result<Scene, RhiError> {
     let module = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("scene"),
-        source: ShaderSource::Wgsl(SHADER),
+        source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
     })?;
     let group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: None,
@@ -182,22 +185,15 @@ fn compute_desc(scene: &Scene) -> ComputePipelineDescriptor<'static> {
 }
 
 #[test]
-fn shader_errors_carry_the_source_location() {
+fn a_refused_module_leaves_nothing() {
     let mut device = null_device();
     let error = device
-        .create_shader_module(&ShaderModuleDescriptor {
-            label: None,
-            source: ShaderSource::Wgsl(
-                "@compute @workgroup_size(1)\nfn main() {\n    let x = ;\n}",
-            ),
-        })
-        .expect_err("a syntax error");
-    match error {
-        RhiError::Shader {
-            location: Some(at), ..
-        } => assert_eq!(at.line, 3),
-        other => panic!("expected a located shader error, got {other}"),
-    }
+        .create_shader_module(&ShaderModuleDescriptor::default())
+        .expect_err("no words are no module");
+    assert!(
+        matches!(error, RhiError::ShaderRejected { rule: "header", .. }),
+        "{error}"
+    );
     assert_eq!(device.live(ResourceKind::ShaderModule), 0);
 }
 
@@ -207,7 +203,7 @@ fn module_info_lists_the_entry_points() {
     let module = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: None,
-            source: ShaderSource::Wgsl(SHADER),
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
         })
         .expect("a valid module");
     let info = device.shader_module_info(module).expect("live");
@@ -451,7 +447,7 @@ fn equal_descriptors_hit_the_pipeline_cache() {
     let module = device
         .create_shader_module(&ShaderModuleDescriptor {
             label: None,
-            source: ShaderSource::Wgsl(SHADER),
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADER)),
         })
         .expect("a module");
     device
@@ -540,14 +536,14 @@ fn a_layout_destroyed_during_compilation_is_reported() {
     assert_eq!(device.pipeline_cache_stats().entries, 0);
 }
 
-/// Runs on every Vulkan / D3D12 adapter of the machine (none on CI runners, where this passes
-/// trivially): the null backend's scene must be accepted by wgpu's own validation too.
+/// Runs on every Vulkan adapter of the machine (without one it passes trivially): what the null
+/// backend accepts must build on a GPU too.
 #[test]
 fn gpu_adapters_build_the_scene() {
     let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
     let executor = Executor::new(&pool, AsyncConfig::default()).expect("an executor");
     let instance = Instance::new(&InstanceDescriptor {
-        backends: Backends::VULKAN | Backends::DX12,
+        backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     });
     for adapter in instance.adapters() {

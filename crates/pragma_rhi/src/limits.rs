@@ -176,15 +176,7 @@ macro_rules! limit_entries {
             Self { $($field: limits.$field),* }
         }
 
-        #[cfg(feature = "wgpu")]
-        pub(crate) fn from_wgpu(limits: &wgpu::Limits) -> Self {
-            Self { $($field: limits.$field),* }
-        }
 
-        #[cfg(feature = "wgpu")]
-        pub(crate) fn apply_to_wgpu(&self, limits: &mut wgpu::Limits) {
-            $(limits.$field = self.$field;)*
-        }
     };
 }
 
@@ -217,11 +209,47 @@ mod tests {
     use super::Limits;
     use crate::RhiError;
 
+    /// The "Default" column of the WebGPU specification's table of limits
+    /// (<https://www.w3.org/TR/webgpu/#limits>), equal to the defaults of wgpu 30 when both were
+    /// compared last on 2026-12-24 (DECISIONS.md #83).
     #[test]
-    #[cfg(feature = "wgpu")]
     fn defaults_match_webgpu() {
-        let ours = Limits::default();
-        assert_eq!(ours, Limits::from_wgpu(&wgpu::Limits::default()));
+        let expected = [
+            ("max_texture_dimension_1d", 8192),
+            ("max_texture_dimension_2d", 8192),
+            ("max_texture_dimension_3d", 2048),
+            ("max_texture_array_layers", 256),
+            ("max_buffer_size", 268_435_456),
+            ("max_bind_groups", 4),
+            ("max_bind_groups_plus_vertex_buffers", 24),
+            ("max_bindings_per_bind_group", 1000),
+            ("max_dynamic_uniform_buffers_per_pipeline_layout", 8),
+            ("max_dynamic_storage_buffers_per_pipeline_layout", 4),
+            ("max_sampled_textures_per_shader_stage", 16),
+            ("max_samplers_per_shader_stage", 16),
+            ("max_storage_buffers_per_shader_stage", 8),
+            ("max_storage_textures_per_shader_stage", 4),
+            ("max_uniform_buffers_per_shader_stage", 12),
+            ("max_uniform_buffer_binding_size", 65_536),
+            ("max_storage_buffer_binding_size", 134_217_728),
+            ("min_uniform_buffer_offset_alignment", 256),
+            ("min_storage_buffer_offset_alignment", 256),
+            ("max_vertex_buffers", 8),
+            ("max_vertex_attributes", 16),
+            ("max_vertex_buffer_array_stride", 2048),
+            ("max_color_attachments", 8),
+            ("max_compute_invocations_per_workgroup", 256),
+            ("max_compute_workgroup_size_x", 256),
+            ("max_compute_workgroup_size_y", 256),
+            ("max_compute_workgroup_size_z", 64),
+            ("max_compute_workgroups_per_dimension", 65_535),
+        ];
+        let ours = Limits::default().entries();
+        let ours: Vec<_> = ours
+            .iter()
+            .map(|(name, value, _)| (*name, *value))
+            .collect();
+        assert_eq!(ours, expected);
     }
 
     #[test]

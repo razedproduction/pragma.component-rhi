@@ -418,37 +418,50 @@ fn native_requests_above_the_adapter_name_the_limit() -> Result {
     Ok(())
 }
 
-/// The same device through wgpu: equal where both read one Vulkan limit the same way. The
-/// others differ on purpose, see `docs/architecture.md`, "Limits of a native adapter".
-#[cfg(feature = "wgpu")]
+/// What lavapipe reports, read alike by wgpu and the native provider on 2026-12-24
+/// (DECISIONS.md #83). These follow from the device's own limits by one rule, so another
+/// adapter prints them for a comparison by hand.
 #[test]
 #[ignore = "Vulkan hardware"]
-fn native_reads_the_device_as_wgpu_does() -> Result {
-    let native = adapter()?;
-    let desc = InstanceDescriptor {
-        backends: Backends::VULKAN,
-        ..Default::default()
-    };
-    let wgpu = Instance::try_new(&desc, Provider::Wgpu)?
-        .try_adapters()?
-        .into_iter()
-        .find(|a| a.info().backend == Backend::Vulkan && a.info().name == native.info().name)
-        .ok_or("wgpu does not list this device")?;
-    eprintln!("wgpu: {:#?}", wgpu.limits());
-    let (n, w) = (native.limits(), wgpu.limits());
-    macro_rules! same {
-        ($($field:ident)*) => {$(
-            assert_eq!(n.$field, w.$field, stringify!($field));
-        )*};
+fn native_reads_the_device_as_expected() -> Result {
+    let adapter = adapter()?;
+    let l = adapter.limits();
+    let found = [
+        ("max_texture_dimension_1d", l.max_texture_dimension_1d),
+        ("max_texture_dimension_2d", l.max_texture_dimension_2d),
+        ("max_texture_dimension_3d", l.max_texture_dimension_3d),
+        ("max_texture_array_layers", l.max_texture_array_layers),
+        ("max_bind_groups", l.max_bind_groups),
+        (
+            "max_bind_groups_plus_vertex_buffers",
+            l.max_bind_groups_plus_vertex_buffers,
+        ),
+        ("max_vertex_buffers", l.max_vertex_buffers),
+        ("max_color_attachments", l.max_color_attachments),
+        (
+            "max_compute_invocations_per_workgroup",
+            l.max_compute_invocations_per_workgroup,
+        ),
+        (
+            "max_compute_workgroup_size_x",
+            l.max_compute_workgroup_size_x,
+        ),
+        (
+            "max_compute_workgroup_size_y",
+            l.max_compute_workgroup_size_y,
+        ),
+        (
+            "max_compute_workgroup_size_z",
+            l.max_compute_workgroup_size_z,
+        ),
+    ];
+    eprintln!("read: {found:?}");
+    if adapter.info().name.starts_with("llvmpipe") {
+        let expected = [
+            16384, 16384, 4096, 2048, 8, 24, 16, 8, 1024, 1024, 1024, 1024,
+        ];
+        assert_eq!(found.map(|(_, value)| value), expected);
     }
-    same!(
-        max_texture_dimension_1d max_texture_dimension_2d max_texture_dimension_3d
-        max_texture_array_layers max_bind_groups max_bind_groups_plus_vertex_buffers
-        max_vertex_buffers max_color_attachments max_compute_invocations_per_workgroup
-        max_compute_workgroup_size_x max_compute_workgroup_size_y max_compute_workgroup_size_z
-    );
-    assert!(n.max_buffer_size <= w.max_buffer_size);
-    assert!(n.max_compute_workgroups_per_dimension <= w.max_compute_workgroups_per_dimension);
     Ok(())
 }
 

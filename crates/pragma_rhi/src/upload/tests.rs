@@ -5,7 +5,7 @@ type T = Result<(), Box<dyn std::error::Error>>;
 
 /// How many reads of [`picks`] can be in flight on a GPU, whose pace is its own: twelve that
 /// are waited for and the dropped ones between them, with room.
-#[cfg(any(feature = "native", feature = "wgpu"))]
+#[cfg(feature = "native")]
 const MOST_IN_FLIGHT: usize = 40;
 
 /// A device whose submissions stay in flight for a while.
@@ -23,13 +23,13 @@ fn null() -> Device {
         .unwrap()
 }
 
-#[cfg(any(feature = "native", feature = "wgpu"))]
-fn vulkan(provider: Provider) -> Result<Device, Box<dyn std::error::Error>> {
+#[cfg(feature = "native")]
+fn vulkan() -> Result<Device, Box<dyn std::error::Error>> {
     let desc = InstanceDescriptor {
         backends: Backends::VULKAN,
         ..InstanceDescriptor::default()
     };
-    let instance = Instance::try_new(&desc, provider)?;
+    let instance = Instance::try_new(&desc, Provider::Native)?;
     let adapter = instance.try_adapters()?.into_iter().next();
     Ok(adapter
         .ok_or("no adapter")?
@@ -106,16 +106,7 @@ fn readbacks_reuse_their_staging() -> T {
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_readbacks_reuse_their_staging() -> T {
-    let [_, all] = picks(&mut vulkan(Provider::Native)?)?;
-    assert!(all <= MOST_IN_FLIGHT, "{all}");
-    Ok(())
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "requires a wgpu Vulkan adapter"]
-fn wgpu_readbacks_reuse_their_staging() -> T {
-    let [_, all] = picks(&mut vulkan(Provider::Wgpu)?)?;
+    let [_, all] = picks(&mut vulkan()?)?;
     assert!(all <= MOST_IN_FLIGHT, "{all}");
     Ok(())
 }
@@ -144,7 +135,7 @@ fn few_idle_staging_buffers_are_kept() -> T {
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_names_the_limit_of_pending_readbacks() -> T {
-    let mut d = vulkan(Provider::Native)?;
+    let mut d = vulkan()?;
     let from = source(&mut d, 64)?;
     let mut pending = Vec::new();
     let error = loop {

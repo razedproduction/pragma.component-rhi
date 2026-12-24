@@ -467,13 +467,5 @@ fn loads_outside_an_image_keep_the_promise_of_every_guard() -> T {
         check(guard, &loads);
         check_writes(&texels);
     }
-    // wgpu makes the same choice, so a program reads the same on both providers.
-    #[cfg(feature = "wgpu")]
-    {
-        let mut d = open(Provider::Wgpu, DeviceFeatures::empty())?;
-        let (loads, texels) = probe(&mut d)?;
-        check(own, &loads);
-        check_writes(&texels);
-    }
     Ok(())
 }

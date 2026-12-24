@@ -275,68 +275,76 @@ fn native_measures_passes() -> Result {
     Ok(())
 }
 
-#[cfg(feature = "wgpu")]
+/// A submission the backend refuses after its checks gives the only slot back, and the next
+/// reports are complete.
+#[cfg(feature = "native")]
 #[test]
-#[ignore = "requires a wgpu Vulkan adapter with timestamp queries"]
-fn wgpu_measures_passes_and_reports_memory() -> Result {
-    let instance = Instance::new(&InstanceDescriptor {
+#[ignore = "requires Vulkan 1.2 with timelines, timestamps and BC"]
+fn native_refused_execution_frees_the_slot() -> Result {
+    let features = DeviceFeatures::PASS_TIMESTAMPS | DeviceFeatures::TEXTURE_COMPRESSION_BC;
+    let desc = InstanceDescriptor {
         backends: Backends::VULKAN,
         ..Default::default()
-    });
-    let adapter = instance
-        .adapters()
-        .into_iter()
-        .find(|a| a.features().contains(DeviceFeatures::PASS_TIMESTAMPS))
-        .ok_or("no adapter with timestamp queries")?;
-    eprintln!("{:?}", adapter.info());
-    // Without the feature the device reports, but never measures.
-    let mut plain = adapter.request_device(&DeviceDescriptor::default())?;
-    assert_eq!(
-        plain.enable_pass_timing(&PassTimingDescriptor::default())?,
-        TimestampSupport::Unsupported
-    );
-    let view = target(&mut plain)?;
-    let index = plain.submit([passes(view, "plain")])?;
-    plain.wait(index)?;
-    let mut report = PassTimes::default();
-    assert!(plain.poll_pass_times(&mut report)?);
-    assert!(
-        report
-            .passes()
-            .iter()
-            .all(|p| p.time == PassTime::Unsupported)
-    );
-    assert!(report.cpu().queue.is_some() && report.cpu().record.is_some());
-
-    let mut device = adapter.request_device_with_features(
-        &DeviceDescriptor::default(),
-        DeviceFeatures::PASS_TIMESTAMPS,
-    )?;
-    let support = device.enable_pass_timing(&PassTimingDescriptor::new(3, 2))?;
-    assert!(matches!(support, TimestampSupport::Measured { period_ns } if period_ns > 0.0));
-    let memory = device.memory_report().ok_or("no allocator report")?;
-    assert!(memory.allocated > 0 && memory.reserved >= memory.allocated);
+    };
+    let adapters = Instance::try_new(&desc, Provider::Native)?.try_adapters()?;
+    let Some(adapter) = adapters.iter().find(|a| a.features().contains(features)) else {
+        eprintln!("skipped: no BC or no timestamps");
+        return Ok(());
+    };
+    let mut device =
+        adapter.request_device_with_features(&DeviceDescriptor::default(), features)?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 2))?;
     let view = target(&mut device)?;
-    for round in 0..4 {
-        let index = device.submit([passes(view, "a"), passes(view, "b")])?;
-        device.wait(index)?;
-        let mut tries = 0;
-        while !device.poll_pass_times(&mut report)? {
-            tries += 1;
-            assert!(tries < 1000, "timestamps never mapped");
-            device.wait(index)?;
-        }
-        assert_eq!(report.submission(), Some(index));
-        assert_eq!(report.untimed_passes(), 1);
-        let times: Vec<_> = report.passes().iter().map(|p| p.time).collect();
-        eprintln!("round {round}: {times:?} {:?}", report.cpu());
-        assert_eq!(times.len(), 3);
-        assert!(times.iter().all(|t| matches!(t, PassTime::Measured(_))));
-        let cpu = report.cpu();
-        let (Some(record), Some(queue)) = (cpu.record, cpu.queue) else {
-            return Err("wgpu must time recording and queue submission".into());
+    let blocks = TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 3,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+    };
+    let (texture, other) = (
+        device.create_texture(&blocks)?,
+        device.create_texture(&blocks)?,
+    );
+    let at = |texture, mip_level| TexelCopyTextureInfo {
+        texture,
+        mip_level,
+        origin: Origin3d::default(),
+    };
+    for _ in 0..3 {
+        // Vulkan cannot copy the 2 by 2 texels of mip 2 into the 4 by 4 of mip 1.
+        let mut copy = CommandEncoder::new(None);
+        let size = Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
         };
-        assert!(record + queue <= cpu.execute && cpu.execute <= cpu.total);
+        copy.copy_texture_to_texture(at(texture, 2), at(other, 1), size);
+        let refused = device.submit([passes(view, "refused"), copy.finish()]);
+        assert!(
+            matches!(refused, Err(RhiError::Backend { .. })),
+            "{refused:?}"
+        );
+
+        let index = device.submit([passes(view, "next")])?;
+        device.wait(index)?;
+        let mut report = PassTimes::default();
+        assert!(device.poll_pass_times(&mut report)?);
+        assert_eq!(report.submission(), Some(index));
+        assert_eq!(report.skipped_submissions(), 0);
+        let times = report.passes();
+        assert!(!times.is_empty());
+        assert!(
+            times
+                .iter()
+                .all(|p| matches!(p.time, PassTime::Measured(_)))
+        );
     }
     Ok(())
 }

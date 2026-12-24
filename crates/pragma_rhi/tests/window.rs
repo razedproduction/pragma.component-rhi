@@ -1,5 +1,5 @@
 //! The contract of `tests/surface.rs` on real windows (DECISIONS.md #69 to #71): every program
-//! runs on the native provider and on wgpu, on every window system of the session (Win32, or
+//! runs on every window system of the session (Win32, or
 //! Xlib and Xcb where `DISPLAY` is set, and Wayland where `WAYLAND_DISPLAY` is). They need a
 //! display and a Vulkan driver, so they are ignored by default:
 //!
@@ -7,7 +7,7 @@
 //! xvfb-run -a cargo test -p pragma_rhi --all-features --test window -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `PRAGMA_WINDOW` names one window system and `PRAGMA_PROVIDER` one provider to run alone.
+//! `PRAGMA_WINDOW` names one window system to run alone.
 #![cfg(feature = "native")]
 // Test arithmetic on small bounded sizes.
 #![allow(
@@ -36,16 +36,6 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const SIZE: (u32, u32) = (96, 64);
 const BACK: Color = Color::new(0.2, 0.4, 0.6, 1.0);
 
-fn providers() -> Vec<Provider> {
-    let only = std::env::var("PRAGMA_PROVIDER").ok();
-    let mut all = vec![(Provider::Native, "native")];
-    if cfg!(feature = "wgpu") {
-        all.push((Provider::Wgpu, "wgpu"));
-    }
-    all.retain(|(_, name)| only.as_deref().is_none_or(|only| only == *name));
-    all.into_iter().map(|(provider, _)| provider).collect()
-}
-
 fn kinds() -> Vec<Kind> {
     let only = std::env::var("PRAGMA_WINDOW").ok();
     let mut kinds = Kind::available();
@@ -57,23 +47,21 @@ fn kinds() -> Vec<Kind> {
     kinds
 }
 
-/// Run `program` on every provider and window system.
-fn each(program: impl Fn(Provider, Kind) -> Result) -> Result {
-    for provider in providers() {
-        for kind in kinds() {
-            eprintln!("-- {provider:?} on {kind:?}");
-            program(provider, kind)?;
-        }
+/// Run `program` on every window system.
+fn each(program: impl Fn(Kind) -> Result) -> Result {
+    for kind in kinds() {
+        eprintln!("-- Native on {kind:?}");
+        program(kind)?;
     }
     Ok(())
 }
 
-fn instance(provider: Provider) -> Result<Instance> {
+fn instance() -> Result<Instance> {
     let desc = InstanceDescriptor {
         backends: Backends::VULKAN,
         ..Default::default()
     };
-    Ok(Instance::try_new(&desc, provider)?)
+    Ok(Instance::try_new(&desc, Provider::Native)?)
 }
 
 /// The first adapter that presents to `surface`.
@@ -87,16 +75,16 @@ fn adapter(instance: &Instance, surface: &Surface) -> Result<Adapter> {
 
 struct Rig {
     window: Arc<Window>,
-    // Before the device, which wgpu asks for; the drop orders have their own program.
+    // The drop orders have their own program.
     surface: Surface,
     device: Device,
     adapter: Adapter,
     instance: Instance,
 }
 
-fn rig(provider: Provider, kind: Kind) -> Result<Rig> {
+fn rig(kind: Kind) -> Result<Rig> {
     let window = Window::open(kind, SIZE.0, SIZE.1).ok_or("no window")?;
-    let instance = instance(provider)?;
+    let instance = instance()?;
     let surface = instance.create_surface(window.clone())?;
     let adapter = adapter(&instance, &surface)?;
     let device = adapter.request_device(&DeviceDescriptor::default())?;
@@ -132,14 +120,9 @@ impl Rig {
 
 impl Rig {
     /// The size in the capabilities once it is `size`: a window system may take a moment. None
-    /// on wgpu, which does not tell, and on Wayland, where the swapchain sets the size.
-    fn size_becomes(
-        &self,
-        provider: Provider,
-        kind: Kind,
-        size: (u32, u32),
-    ) -> Result<Option<(u32, u32)>> {
-        let expected = (provider == Provider::Native && kind.sized()).then_some(size);
+    /// on Wayland, where the swapchain sets the size.
+    fn size_becomes(&self, kind: Kind, size: (u32, u32)) -> Result<Option<(u32, u32)>> {
+        let expected = (kind.sized()).then_some(size);
         let mut current = None;
         for _ in 0..50 {
             self.window.pump();
@@ -242,8 +225,8 @@ fn texels(d: &mut Device, buffer: Buffer, size: (u32, u32)) -> Result<Vec<u8>> {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn the_protocol_is_that_of_the_null_backend() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let (d, s) = (&mut r.device, &mut r.surface);
         assert_eq!(fault(d.acquire_frame(s)), SurfaceError::NotConfigured);
         assert_eq!(fault(d.present(s)), SurfaceError::NoFrame);
@@ -305,10 +288,8 @@ fn the_protocol_is_that_of_the_null_backend() -> Result {
         // Another device configures the surface for itself, also with a frame acquired here.
         let mut other = r.adapter.request_device(&DeviceDescriptor::default())?;
         assert_eq!(fault(other.acquire_frame(s)), SurfaceError::OtherDevice);
-        if provider == Provider::Native {
-            let frame = acquire(d, s)?;
-            d.submit([clear(frame.view, BACK)])?;
-        }
+        let frame = acquire(d, s)?;
+        d.submit([clear(frame.view, BACK)])?;
         other.configure_surface(s, &good)?;
         let frame = acquire(&mut other, s)?;
         other.submit([clear(frame.view, BACK)])?;
@@ -332,14 +313,56 @@ fn picture(d: &mut Device, quad: &Quad, target: (Texture, TextureView)) -> Resul
     texels(d, out, SIZE)
 }
 
-/// What is rendered into an acquired image is what the same commands render offscreen, and
-/// what wgpu renders.
+/// The picture as the commands define it: the cleared colour, and a quad over 48 x 32 pixels
+/// whose colour runs from corner to corner. Each channel is within one step of 255.
+fn check_drawn(format: TextureFormat, picture: &[u8]) {
+    let (swapped, srgb) = match format {
+        TextureFormat::Bgra8Unorm => (true, false),
+        TextureFormat::Bgra8UnormSrgb => (true, true),
+        TextureFormat::Rgba8Unorm => (false, false),
+        TextureFormat::Rgba8UnormSrgb => (false, true),
+        other => return eprintln!("{other:?}: the picture is compared, not computed"),
+    };
+    let encode = |c: f64| {
+        let c = match (srgb, c <= 0.003_130_8) {
+            (false, _) => c,
+            (true, true) => c * 12.92,
+            (true, false) => 1.055 * c.powf(1.0 / 2.4) - 0.055,
+        };
+        (c * 255.0).round()
+    };
+    let (pixels, _) = picture.as_chunks::<4>();
+    for (at, pixel) in (0..).zip(pixels) {
+        let (x, y) = (at % SIZE.0, at / SIZE.0);
+        let color = if (12..60).contains(&x) && (8..40).contains(&y) {
+            let across = (f64::from(x - 12) + 0.5) / 48.0;
+            let up = 1.0 - (f64::from(y - 8) + 0.5) / 32.0;
+            [1.0, across, up]
+        } else {
+            [BACK.r, BACK.g, BACK.b]
+        };
+        let mut expected = color.map(encode);
+        if swapped {
+            expected.reverse();
+        }
+        for (found, expected) in pixel.iter().zip(expected) {
+            assert!(
+                (f64::from(*found) - expected).abs() <= 1.0,
+                "{format:?} at {x}, {y}: {pixel:?}, not {expected:?}"
+            );
+        }
+        assert_eq!(pixel[3], 255);
+    }
+}
+
+/// What is rendered into an acquired image is what the commands define and what they render
+/// offscreen.
 #[test]
 #[ignore = "a display and a Vulkan driver"]
-fn pixels_are_those_of_an_offscreen_target_and_of_wgpu() -> Result {
+fn pixels_are_the_computed_ones_and_those_of_an_offscreen_target() -> Result {
     let pictures = std::cell::RefCell::new(Vec::new());
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
         let (d, s) = (&mut r.device, &mut r.surface);
         if !config.usage.contains(TextureUsages::COPY_SRC) {
@@ -361,6 +384,7 @@ fn pixels_are_those_of_an_offscreen_target_and_of_wgpu() -> Result {
         let corner = &expected[..4];
         assert_ne!(corner, [0; 4]);
         assert!(expected.chunks(4).any(|t| t != corner), "the quad is there");
+        check_drawn(config.format, &expected);
         // More frames than images, so every image is used again.
         for _ in 0..8 {
             let frame = acquire(d, s)?;
@@ -383,8 +407,8 @@ fn pixels_are_those_of_an_offscreen_target_and_of_wgpu() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn an_acquired_image_takes_copies_and_is_sampled() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let caps = r.device.surface_capabilities(&r.surface);
         eprintln!("{caps:?}");
         let copies = TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
@@ -532,8 +556,8 @@ fn sample(d: &mut Device, view: TextureView, expected: &[u8]) -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn a_frame_without_a_submission_is_presented_empty() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
         let (d, s) = (&mut r.device, &mut r.surface);
         for round in 0..12 {
@@ -547,16 +571,13 @@ fn a_frame_without_a_submission_is_presented_empty() -> Result {
                     let (out, copy) = readback(d, frame.texture, SIZE)?;
                     d.submit([copy])?;
                     let zero = texels(d, out, SIZE)?.iter().all(|b| *b == 0);
-                    // wgpu knows an image as written once it has been, and shows the old one.
-                    assert!(zero || provider != Provider::Native, "round {round}");
+                    assert!(zero, "round {round}");
                 }
                 // Drawn and given back.
                 2 => {
                     d.submit([clear(frame.view, Color::WHITE)])?;
-                    if provider == Provider::Native {
-                        d.discard_frame(s)?;
-                        continue;
-                    }
+                    d.discard_frame(s)?;
+                    continue;
                 }
                 _ => {}
             }
@@ -572,7 +593,7 @@ fn a_frame_without_a_submission_is_presented_empty() -> Result {
 #[ignore = "a display and a Vulkan driver"]
 fn discarded_frames_are_not_lost() -> Result {
     for kind in kinds() {
-        let mut r = rig(Provider::Native, kind)?;
+        let mut r = rig(kind)?;
         r.configure(SIZE)?;
         let (d, s) = (&mut r.device, &mut r.surface);
         for round in 0..20 {
@@ -592,8 +613,8 @@ fn discarded_frames_are_not_lost() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn a_resized_window_is_outdated_until_configured() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
         let frame = acquire(&mut r.device, &mut r.surface)?;
         r.device.submit([clear(frame.view, BACK)])?;
@@ -620,7 +641,7 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
                 assert!(told, "nobody reported the new size");
             }
             // What the surface says, or the window where nobody tells.
-            let current = r.size_becomes(provider, kind, size)?;
+            let current = r.size_becomes(kind, size)?;
             let (width, height) = current.unwrap_or(size);
             let config = SurfaceConfiguration {
                 width,
@@ -634,7 +655,7 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
             r.device.present(&mut r.surface)?;
         }
         // Configured ahead of the window: a size it does not have yet gives no frame.
-        if provider == Provider::Native && kind.sized() {
+        if kind.sized() {
             r.configure((200, 100))?;
             assert_eq!(
                 fault(r.device.acquire_frame(&mut r.surface)),
@@ -658,7 +679,7 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
                 )) => {}
                 Err(err) => return Err(err.into()),
             }
-            r.size_becomes(provider, kind, (0, 0))?;
+            r.size_becomes(kind, (0, 0))?;
             r.window.minimize(false);
             acquire(&mut r.device, &mut r.surface)?;
             r.device.present(&mut r.surface)?;
@@ -671,8 +692,8 @@ fn a_resized_window_is_outdated_until_configured() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn several_surfaces_share_a_device() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
         let window = Window::open(kind, 50, 40).ok_or("no window")?;
         let mut second = r.instance.create_surface(window)?;
@@ -711,7 +732,7 @@ fn several_surfaces_share_a_device() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn everything_can_be_dropped_in_any_order() -> Result {
-    each(|provider, kind| {
+    each(|kind| {
         for order in [
             [0, 1, 2],
             [0, 2, 1],
@@ -721,11 +742,7 @@ fn everything_can_be_dropped_in_any_order() -> Result {
             [2, 1, 0],
         ] {
             for acquired in [false, true] {
-                // wgpu 30 panics when a surface goes with its frame.
-                if acquired && provider == Provider::Wgpu {
-                    continue;
-                }
-                let mut r = rig(provider, kind)?;
+                let mut r = rig(kind)?;
                 r.configure(SIZE)?;
                 let (d, s) = (&mut r.device, &mut r.surface);
                 for _ in 0..3 {
@@ -764,7 +781,7 @@ fn everything_can_be_dropped_in_any_order() -> Result {
 #[ignore = "a display and a Vulkan driver"]
 fn a_frame_is_dead_without_its_surface() -> Result {
     for kind in kinds() {
-        let mut r = rig(Provider::Native, kind)?;
+        let mut r = rig(kind)?;
         r.configure(SIZE)?;
         let frame = acquire(&mut r.device, &mut r.surface)?;
         let drawn = [clear(frame.view, BACK)];
@@ -789,7 +806,7 @@ fn a_frame_is_dead_without_its_surface() -> Result {
 #[ignore = "a display and a Vulkan driver"]
 fn a_surface_ends_while_its_frame_is_drawn_to() -> Result {
     for kind in kinds() {
-        let mut r = rig(Provider::Native, kind)?;
+        let mut r = rig(kind)?;
         r.configure(SIZE)?;
         let (mut drawn, mut refused) = (0, 0);
         for round in 0..60 {
@@ -828,13 +845,9 @@ fn a_surface_ends_while_its_frame_is_drawn_to() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn a_new_device_takes_the_surface_over_after_a_loss() -> Result {
-    each(|provider, kind| {
+    each(|kind| {
         for acquired in [false, true] {
-            // wgpu cannot take a surface with an image out from its old device.
-            if acquired && provider == Provider::Wgpu {
-                continue;
-            }
-            let mut r = rig(provider, kind)?;
+            let mut r = rig(kind)?;
             let config = r.configure(SIZE)?;
             let frame = acquire(&mut r.device, &mut r.surface)?;
             r.device.submit([clear(frame.view, BACK)])?;
@@ -874,7 +887,7 @@ fn a_destroyed_window_is_a_surface_error() -> Result {
         if kind == Kind::Wayland {
             continue;
         }
-        let mut r = rig(Provider::Native, kind)?;
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
         acquire(&mut r.device, &mut r.surface)?;
         r.device.present(&mut r.surface)?;
@@ -914,12 +927,12 @@ fn a_destroyed_window_is_a_surface_error() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn a_surface_of_a_destroyed_window_is_lost() -> Result {
-    each(|provider, kind| {
+    each(|kind| {
         if kind == Kind::Wayland {
             return Ok(());
         }
         for configured in [false, true] {
-            let mut r = rig(provider, kind)?;
+            let mut r = rig(kind)?;
             let config = config(&r.adapter.surface_capabilities(&r.surface), SIZE);
             if configured {
                 r.device.configure_surface(&mut r.surface, &config)?;
@@ -947,8 +960,8 @@ fn a_surface_of_a_destroyed_window_is_lost() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn every_offered_configuration_presents() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         let caps = r.device.surface_capabilities(&r.surface);
         assert!(caps.is_supported());
         assert!(caps.present_modes.contains(&PresentMode::Fifo));
@@ -983,24 +996,22 @@ fn every_offered_configuration_presents() -> Result {
             });
         }
         let (d, s) = (&mut r.device, &mut r.surface);
-        if provider == Provider::Native {
-            // Usages are the window's; a format may not have them all.
-            for format in &caps.formats {
-                let config = SurfaceConfiguration {
-                    format: *format,
-                    usage: caps.usages,
-                    ..base
-                };
-                match d.configure_surface(s, &config) {
-                    Ok(()) => {
-                        acquire(d, s)?;
-                        d.present(s)?;
-                    }
-                    Err(RhiError::Surface(SurfaceError::InvalidConfiguration(why))) => {
-                        eprintln!("{format:?} with every usage: {why}");
-                    }
-                    Err(err) => return Err(err.into()),
+        // Usages are the window's; a format may not have them all.
+        for format in &caps.formats {
+            let config = SurfaceConfiguration {
+                format: *format,
+                usage: caps.usages,
+                ..base
+            };
+            match d.configure_surface(s, &config) {
+                Ok(()) => {
+                    acquire(d, s)?;
+                    d.present(s)?;
                 }
+                Err(RhiError::Surface(SurfaceError::InvalidConfiguration(why))) => {
+                    eprintln!("{format:?} with every usage: {why}");
+                }
+                Err(err) => return Err(err.into()),
             }
         }
         for config in all {
@@ -1023,9 +1034,9 @@ fn every_offered_configuration_presents() -> Result {
 #[ignore = "a display and a Vulkan driver"]
 fn foreign_surfaces_are_unsupported() -> Result {
     for kind in kinds() {
-        let mut r = rig(Provider::Native, kind)?;
+        let mut r = rig(kind)?;
         let config = r.configure(SIZE)?;
-        let foreign = instance(Provider::Native)?;
+        let foreign = instance()?;
         for adapter in foreign.try_adapters()? {
             assert!(!adapter.surface_capabilities(&r.surface).is_supported());
             let mut device = adapter.request_device(&DeviceDescriptor::default())?;
@@ -1052,8 +1063,8 @@ fn foreign_surfaces_are_unsupported() -> Result {
 #[test]
 #[ignore = "a display and a Vulkan driver"]
 fn a_render_thread_presents() -> Result {
-    each(|provider, kind| {
-        let mut r = rig(provider, kind)?;
+    each(|kind| {
+        let mut r = rig(kind)?;
         r.configure(SIZE)?;
         let (mut device, mut surface) = (r.device, r.surface);
         let back = std::thread::spawn(move || -> std::result::Result<_, String> {
@@ -1085,10 +1096,10 @@ fn spread(mut times: Vec<Duration>) -> (f64, f64) {
     (at(50), at(95))
 }
 
-/// The host time of `acquire_frame`, `submit` and `present`, 4 seconds for each provider and
+/// The host time of `acquire_frame`, `submit` and `present`, 4 seconds for each
 /// mode; the first 100 frames are not counted. A frame is one cleared pass.
 ///
-/// `acquire` covers the wait for a free image and, on native and wgpu alike, for the frame
+/// `acquire` covers the wait for a free image and for the frame
 /// that last used its semaphore. `present` covers the queue's present and what the provider
 /// submits for a frame without the right layout. `frame` is from one acquire to the next.
 #[test]
@@ -1102,46 +1113,44 @@ fn measure_acquire_and_present() -> Result {
             PresentMode::Mailbox,
             PresentMode::Fifo,
         ] {
-            for provider in providers() {
-                let mut r = rig(provider, kind)?;
-                let caps = r.device.surface_capabilities(&r.surface);
-                if !caps.present_modes.contains(&mode) {
-                    continue;
-                }
-                let config = SurfaceConfiguration {
-                    present_mode: mode,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
-                    ..config(&caps, SIZE)
-                };
-                let (d, s) = (&mut r.device, &mut r.surface);
-                d.configure_surface(s, &config)?;
-                let mut times = [const { Vec::new() }; 4];
-                let end = Instant::now() + span;
-                let mut last = Instant::now();
-                while last < end {
-                    r.window.pump();
-                    let start = Instant::now();
-                    let frame = d.acquire_frame(s)?;
-                    let acquired = Instant::now();
-                    d.submit([clear(frame.view, BACK)])?;
-                    let submitted = Instant::now();
-                    d.present(s)?;
-                    let presented = Instant::now();
-                    d.poll()?;
-                    times[0].push(acquired - start);
-                    times[1].push(submitted - acquired);
-                    times[2].push(presented - submitted);
-                    times[3].push(start - last);
-                    last = start;
-                }
-                let frames = times[0].len();
-                let mut line = format!("present-cost {provider:?} {kind:?} {mode:?} n={frames}");
-                for (name, times) in ["acquire", "submit", "present", "frame"].iter().zip(times) {
-                    let (median, high) = spread(times.into_iter().skip(100).collect());
-                    line += &format!(" {name}={median:.1}/{high:.1}us");
-                }
-                println!("{line}");
+            let mut r = rig(kind)?;
+            let caps = r.device.surface_capabilities(&r.surface);
+            if !caps.present_modes.contains(&mode) {
+                continue;
             }
+            let config = SurfaceConfiguration {
+                present_mode: mode,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                ..config(&caps, SIZE)
+            };
+            let (d, s) = (&mut r.device, &mut r.surface);
+            d.configure_surface(s, &config)?;
+            let mut times = [const { Vec::new() }; 4];
+            let end = Instant::now() + span;
+            let mut last = Instant::now();
+            while last < end {
+                r.window.pump();
+                let start = Instant::now();
+                let frame = d.acquire_frame(s)?;
+                let acquired = Instant::now();
+                d.submit([clear(frame.view, BACK)])?;
+                let submitted = Instant::now();
+                d.present(s)?;
+                let presented = Instant::now();
+                d.poll()?;
+                times[0].push(acquired - start);
+                times[1].push(submitted - acquired);
+                times[2].push(presented - submitted);
+                times[3].push(start - last);
+                last = start;
+            }
+            let frames = times[0].len();
+            let mut line = format!("present-cost Native {kind:?} {mode:?} n={frames}");
+            for (name, times) in ["acquire", "submit", "present", "frame"].iter().zip(times) {
+                let (median, high) = spread(times.into_iter().skip(100).collect());
+                line += &format!(" {name}={median:.1}/{high:.1}us");
+            }
+            println!("{line}");
         }
     }
     Ok(())

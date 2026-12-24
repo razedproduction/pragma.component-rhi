@@ -3,8 +3,8 @@
 //! [`Device::submit`] checks every command of every command buffer against the device's
 //! resources and limits before any of them reaches the backend, and resolves handles to
 //! backend objects on the way; a broken rule rejects the whole submission. The rules are
-//! WebGPU's for the commands this crate records — the ones wgpu would otherwise report as an
-//! opaque validation error — so the null backend rejects exactly what wgpu rejects.
+//! WebGPU's for the commands this crate records, without which Vulkan's behaviour would be
+//! undefined, and both backends apply them alike.
 
 use core::ops::Range;
 
@@ -236,7 +236,6 @@ impl<'d> Ctx<'d> {
             .iter()
             .fold(0usize, |sum, pass| sum.saturating_add(pass.indirect));
         Ok(Batch {
-            label,
             ops,
             passes,
             indirect,
@@ -1095,7 +1094,6 @@ impl<'d> Ctx<'d> {
             ops.push(op);
         }
         Ok(RenderPassOp {
-            label: pass.label.as_deref(),
             colors,
             depth,
             ops,
@@ -1262,11 +1260,7 @@ impl<'d> Ctx<'d> {
             .iter()
             .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
             .count();
-        Ok(ComputePassOp {
-            label: pass.label.as_deref(),
-            ops,
-            indirect,
-        })
+        Ok(ComputePassOp { ops, indirect })
     }
 }
 
@@ -1430,8 +1424,7 @@ impl Device {
                 let bytes = buffers.len() as u64;
                 (RhiError::OutOfMemory { bytes }, true)
             })?;
-        // Native staging is unmapped after each host write. No belt state
-        // needs to change until the queue has accepted the entire batch.
+        // No belt state changes until the queue has accepted the entire batch.
         let native = self.backend.native();
         if let Some(uploads) = uploads {
             batches.push(ctx.batch(uploads).map_err(|err| (err, native))?);
@@ -1482,10 +1475,6 @@ impl Device {
             }
             _ => None,
         };
-        if uploads.is_some() && !native {
-            self.belt
-                .unmap_pending(&mut self.backend, &self.buffers, index);
-        }
         self.backend
             .execute(&batches, index, probe.as_mut().map(|(_, _, probe)| probe))
             .map_err(|err| (err, native))?;
@@ -1496,9 +1485,8 @@ impl Device {
                 started, validated, executed, &probe, &batches, first, index, frame,
             );
         }
-        if native && uploads.is_some() {
-            self.belt
-                .unmap_pending(&mut self.backend, &self.buffers, index);
+        if uploads.is_some() {
+            self.belt.submit_pending(index);
         }
         drop(batches);
         Ok(())
@@ -1616,8 +1604,8 @@ impl Device {
         site.check(within(offset, size, entry.info.size), || {
             "the range is out of bounds".to_owned()
         })?;
-        let (obj, info) = (entry.obj.clone(), entry.info);
-        let bytes = self.backend.read_buffer(&obj, &info, offset, size)?;
+        let obj = entry.obj.clone();
+        let bytes = self.backend.read_buffer(&obj, offset, size)?;
         self.settle()?;
         Ok(bytes)
     }
