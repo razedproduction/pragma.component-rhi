@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/rhi-v6-vulkan-only] # temporary: the branch has no pull request yet
+    branches: [main]
   pull_request:
 
 # A new push to a pull request ends the run of the one before. Runs of main always finish.
