@@ -274,3 +274,77 @@ fn native_measures_passes() -> Result {
     ));
     Ok(())
 }
+
+/// A submission the backend refuses after its checks gives the only slot back, and the next
+/// reports are complete.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines, timestamps and BC"]
+fn native_refused_execution_frees_the_slot() -> Result {
+    let features = DeviceFeatures::PASS_TIMESTAMPS | DeviceFeatures::TEXTURE_COMPRESSION_BC;
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::try_new(&desc, Provider::Native)?.try_adapters()?;
+    let Some(adapter) = adapters.iter().find(|a| a.features().contains(features)) else {
+        eprintln!("skipped: no BC or no timestamps");
+        return Ok(());
+    };
+    let mut device =
+        adapter.request_device_with_features(&DeviceDescriptor::default(), features)?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 2))?;
+    let view = target(&mut device)?;
+    let blocks = TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 3,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+    };
+    let (texture, other) = (
+        device.create_texture(&blocks)?,
+        device.create_texture(&blocks)?,
+    );
+    let at = |texture, mip_level| TexelCopyTextureInfo {
+        texture,
+        mip_level,
+        origin: Origin3d::default(),
+    };
+    for _ in 0..3 {
+        // Vulkan cannot copy the 2 by 2 texels of mip 2 into the 4 by 4 of mip 1.
+        let mut copy = CommandEncoder::new(None);
+        let size = Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        };
+        copy.copy_texture_to_texture(at(texture, 2), at(other, 1), size);
+        let refused = device.submit([passes(view, "refused"), copy.finish()]);
+        assert!(
+            matches!(refused, Err(RhiError::Backend { .. })),
+            "{refused:?}"
+        );
+
+        let index = device.submit([passes(view, "next")])?;
+        device.wait(index)?;
+        let mut report = PassTimes::default();
+        assert!(device.poll_pass_times(&mut report)?);
+        assert_eq!(report.submission(), Some(index));
+        assert_eq!(report.skipped_submissions(), 0);
+        let times = report.passes();
+        assert!(!times.is_empty());
+        assert!(
+            times
+                .iter()
+                .all(|p| matches!(p.time, PassTime::Measured(_)))
+        );
+    }
+    Ok(())
+}
