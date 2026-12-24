@@ -13,18 +13,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: mesa-25.2.8-w128, mesa: 25.2.8, width: 128 }
-          - { name: mesa-25.3.6, mesa: 25.3.6, width: "" }
-          - { name: mesa-26.3.3, mesa: 26.3.3, width: "" }
-          - { name: swiftshader, mesa: "", width: "" }
+          - { name: repeat-1, ref: "", caps: sse4.1 }
+          - { name: repeat-2, ref: "", caps: sse4.1 }
+          - { name: repeat-3, ref: "", caps: sse4.1 }
+          - { name: wgpu-avx, ref: f282827, caps: "" }
+          - { name: wgpu-sse, ref: f282827, caps: sse4.1 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.ref != ''
+        run: git checkout --detach ${{ matrix.ref }}
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - shell: bash
         env:
-          MESA: ${{ matrix.mesa }}
-          WIDTH: ${{ matrix.width }}
+          MESA: 25.2.8
+          CAPS: ${{ matrix.caps }}
         run: |
           set -euo pipefail
           mkdir -p target/driver target/tmp && cd target/driver
@@ -44,11 +49,17 @@ jobs:
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/$icd")" /t REG_DWORD /d 0 /f
           echo "TEMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
           echo "TMP=$(cygpath -w "$PWD/../tmp")" >> "$GITHUB_ENV"
-          if [ -n "$WIDTH" ]; then echo "LP_NATIVE_VECTOR_WIDTH=$WIDTH" >> "$GITHUB_ENV"; fi
-      - run: python tools/package_slang.py
-      - run: python tools/native_tests.py --no-validation --driver ""
+          if [ -n "$CAPS" ]; then echo "GALLIUM_OVERRIDE_CPU_CAPS=$CAPS" >> "$GITHUB_ENV"; fi
+      - if: matrix.ref == ''
+        run: python tools/package_slang.py
+      - if: matrix.ref == ''
+        run: python tools/native_tests.py --no-validation
+      - if: matrix.ref == ''
+        run: python tools/native_tests.py --no-validation
+      - if: matrix.ref == ''
+        run: python tools/native_tests.py --no-validation
       - if: always()
-        run: cargo run -p pragma_rhi --example rhi_golden -- --dump target/golden
+        run: cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --dump target/golden
       - if: always()
         uses: actions/upload-artifact@v4
         with:
