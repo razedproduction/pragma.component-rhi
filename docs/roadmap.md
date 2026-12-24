@@ -2451,7 +2451,9 @@ Xvfb. Hosted: the last run named below.
   (L-40). Then: workspace tests 292 passed; `render_sim`, `ui_path`, `views_pick`, `custom_shader` and
   `shared_device` pass on Null; on lavapipe under synchronization validation the core's 39 tests, the
   six test files of the facade, `ui_path`, `views_pick`, its diagnostics, `pass_images`,
-  `custom_shader` and `shared_device` pass without a report. Not run: `samples` and `frame_budget`.
+  `custom_shader` and `shared_device` pass without a report. Without the layer, the 20 tests of
+  `samples`, the gallery and `frame_budget` (200 batches) run to the end on lavapipe. The gallery's
+  pictures were not compared with those of the renderer's own pin.
 
 #### Windows on a hosted runner
 
@@ -2467,12 +2469,15 @@ Details and what was rejected: DECISIONS #86. There is no validation layer in th
 
 | | `f282827` | This branch |
 |---|---|---|
-| Push, all jobs | 8.6 min | 5.0 and 7.4 min; Miri is the longest, 279 and 434 s for the same code |
-| Longest wait for a GPU answer on Linux | 334 s (485 s in a PR), in one job with everything else | 145 to 169 s |
-| Windows | 152 s with WARP | 193 to 230 s for the host checks, 239 s for lavapipe, side by side |
+| Push, all jobs | 8.6 min | 5.0, 7.4 and 7.3 min; Miri is the longest, 279, 434 and 432 s for the same code |
+| Longest wait for a GPU answer on Linux | 334 s (485 s in a PR), in one job with everything else | 145 to 171 s |
+| Windows | 152 s with WARP | 193 to 230 s for the host checks, 239 to 281 s for lavapipe, side by side |
 | Pull request | 12.5 min, set by the bench gate on Windows (456 to 615 s) | not measured, there is no PR. The gate is unchanged and still sets it; its base builds wgpu for the last time in this PR |
 
-Hosted runs: 51670815561 (red, the crash above was found there) and 51672492734 (green); before: 51621522619 and, for a PR, 51614906911.
+Hosted runs: 51670815561 (red, the crash above was found there), 51672492734 and 51675819795 (green,
+the last at `7dcf3e6`); before: 51621522619 and, for a PR, 51614906911. After `7dcf3e6` only documents
+changed and the temporary trigger for this branch went. `tmp-windows.yml` and the commits that ran it
+are in the history alone; they can be squashed.
 
 #### Found on the way
 
