@@ -27,6 +27,11 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 - `ProviderError` is `Clone`, `PartialEq` and `Eq`.
 - `tools/native_tests.py` runs every suite of the native provider, on lavapipe or a GPU.
 
+### Fixed (V6 Vulkan only)
+
+- Leaf: compiling Slang on Windows no longer fails with "missing import" when `TEMP` has an 8.3
+  name such as `RUNNER~1`.
+
 ### Changed (S11 renderer findings, breaking toward 2.0)
 
 - Native: `compile_render_pipeline` and `compile_compute_pipeline` compile on the executor's

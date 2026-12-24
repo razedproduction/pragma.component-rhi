@@ -51,6 +51,17 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+/// The directory without links and 8.3 names, as the check of the imports sees it: the compiler
+/// lists its files under the name of its working directory. Windows takes no `\\?\` there, so a
+/// drive path loses it, and a share keeps the name it was given.
+fn resolved(dir: &Path) -> io::Result<PathBuf> {
+    let full = dir.canonicalize()?;
+    Ok(match full.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(share) if share.starts_with(r"UNC\") => dir.to_owned(),
+        Some(drive) => drive.into(),
+        None => full,
+    })
+}
 /// Load the packaged integer variant on a blocking worker. Returns the
 /// checked token and compiler invocation count. Trust the installation
 /// directory as executable code. A cache miss requires the bundled tool.
@@ -187,7 +198,7 @@ fn load<T>(
     ));
     fs::create_dir(&dir)?;
     let scratch = Scratch(dir);
-    let dir = &scratch.0;
+    let dir = &resolved(&scratch.0)?;
     for (name, src) in sources {
         fs::write(dir.join(name), src)?;
     }
@@ -270,6 +281,77 @@ mod tests {
     use super::*;
     const SPV: &[u8] = include_bytes!("../shaders/integer.spv");
     const JSON: &str = include_str!("../shaders/integer.json");
+
+    /// Runs the compiler on `sources`, the first of which is the module.
+    fn compile(sources: &[(&str, &str)]) -> Result<(), String> {
+        let cache = std::env::temp_dir().join(format!("pragma-no-cache-{}", std::process::id()));
+        let _cache = Scratch(cache.clone());
+        let variant = Variant {
+            stem: "main",
+            flags: "main.slang -entry main -target spirv -o main.spv -reflection-json main.json -depfile deps",
+            sources,
+            key: "test".into(),
+        };
+        let install = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/slang");
+        let result = load(&install, &cache, variant, |_, _| Ok(()));
+        result.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    #[ignore = "requires the packaged Slang compiler"]
+    fn imports_are_exactly_the_sources() -> io::Result<()> {
+        const KERNEL: &str = "[shader(\"compute\")] [numthreads(1, 1, 1)] void main() {}";
+        let temp = std::env::temp_dir();
+        println!("imports in {}", temp.display());
+        let part = ("part.slang", "");
+        let main = format!("#include \"part.slang\"\n{KERNEL}");
+        assert_eq!(compile(&[("main.slang", &main), part]), Ok(()));
+
+        let missing = compile(&[("main.slang", KERNEL), part]).unwrap_err();
+        assert!(
+            missing.starts_with("missing import part.slang"),
+            "{missing}"
+        );
+
+        let outside = Scratch(temp.join(format!("pragma-foreign-{}", std::process::id())));
+        fs::create_dir(&outside.0)?;
+        let foreign = outside.0.join("foreign.slang");
+        fs::write(&foreign, "")?;
+        let foreign = foreign.to_string_lossy().replace('\\', "/");
+        let main = format!("#include \"{foreign}\"\n{main}");
+        let foreign = compile(&[("main.slang", &main), part]).unwrap_err();
+        assert_eq!(foreign, "unexpected import");
+        Ok(())
+    }
+
+    /// The same with an 8.3 name in `TEMP`, as Windows sets it for some users.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the packaged Slang compiler"]
+    fn imports_with_a_short_temp() -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        let name = format!("pragma slang long name {}", std::process::id());
+        let long = Scratch(std::env::temp_dir().join(&name));
+        fs::create_dir(&long.0)?;
+        let command = format!("/d /c for %I in (\"{}\") do @echo %~sI", long.0.display());
+        let out = Command::new("cmd").raw_arg(command).output()?;
+        let short = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if short.file_name() == long.0.file_name() || !short.is_dir() {
+            println!("skipped: {} has no 8.3 name", long.0.display());
+            return Ok(());
+        }
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", "slang::tests::imports_are_exactly_the_sources"])
+            .args(["--ignored", "--nocapture"])
+            .env("TEMP", &short)
+            .env("TMP", &short)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!("{text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success());
+        assert!(text.contains(&format!("imports in {}", short.display())));
+        Ok(())
+    }
 
     #[test]
     fn scan_admission() {
