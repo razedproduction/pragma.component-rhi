@@ -1,5 +1,5 @@
 //! One closed, audited compute profile. See decision #39.
-use super::{Adapter, BUDGET, Device, Error};
+use super::{Adapter, Device, Error};
 use ash::vk;
 
 const CODE: &[u8] = include_bytes!("../../shaders/integer.spv");
@@ -215,20 +215,16 @@ impl Probe<'_> {
                 None,
             )?;
             let req = r.get_image_memory_requirements(h.image);
-            if req.size > a.max_alloc
-                || self
-                    .d
-                    .allocated
-                    .checked_add(req.size)
-                    .is_none_or(|x| x > BUDGET)
-                || req.memory_type_bits == 0
-            {
+            if req.size > a.max_alloc || req.memory_type_bits == 0 {
                 return Err(Error::Memory(req.size));
             }
+            let index = super::select_memory(&a.memory, req, false, false)?;
+            let heap = super::memory::heap_of(&a.memory, index);
+            self.d.accounts.check(heap, req.size)?;
             h.memory = r.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(super::select_memory(&a.memory, req, false, false)?),
+                    .memory_type_index(index),
                 None,
             )?;
             r.bind_image_memory(h.image, h.memory, 0)?;

@@ -8,8 +8,8 @@ use ash::vk;
 
 /// Bytes of one staging block, and of the readback block.
 pub(super) const BLOCK: u64 = 4 << 20;
-/// Most upload blocks: 32 MiB. They and the readback block come on top of the budget for
-/// buffers and textures, and stay until the device is dropped.
+/// Most upload blocks: 32 MiB. They and the readback block come on top of the limits
+/// for buffers and textures, and stay until the device is dropped.
 pub(super) const BLOCKS: usize = 8;
 /// Most copies that wait for a submission; fewer in the unit tests, which reach the bound
 /// under the validation layer.
@@ -433,7 +433,7 @@ impl Device {
             non_coherent: false,
             host_read,
         };
-        Ok(self.make_buffer(BLOCK, usage, place, None)?.0)
+        Ok(self.make_buffer(BLOCK, usage, place, false)?.0)
     }
 
     pub(super) fn read_inner(&mut self, id: u64, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
@@ -724,7 +724,7 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FAILURE, Fault, MAX_SIZE, SLOTS, Transfer};
+    use super::super::{FAILURE, Fault, SLOTS, Transfer};
     use super::*;
     use crate::{BufferUse, Command};
     use vk::MemoryPropertyFlags as F;
@@ -1049,7 +1049,7 @@ mod tests {
     fn frames_reuse_their_blocks() -> Result<(), Error> {
         let mut d = device(true)?;
         let (a, b) = (buffer(&mut d, 65536)?, buffer(&mut d, 65536)?);
-        let held = d.allocated;
+        let held = d.accounts.total();
         let mut settled = None;
         for frame in 1..=200u64 {
             for i in 0..64u64 {
@@ -1060,7 +1060,7 @@ mod tests {
             let capacity = d.staging.commands.capacity();
             assert_eq!(*settled.get_or_insert(capacity), capacity);
         }
-        assert_eq!(d.allocated, held, "staging has its own bound");
+        assert_eq!(d.accounts.total(), held, "staging has its own bound");
         assert_eq!(d.read(b, 63 << 10, 4)?, [200; 4]);
         Ok(())
     }
@@ -1100,14 +1100,14 @@ mod tests {
     fn destruction_with_writes_waiting() -> Result<(), Error> {
         let mut d = device(true)?;
         let keep = buffer(&mut d, 64)?;
-        let held = d.allocated;
+        let held = d.accounts.total();
         let gone = buffer(&mut d, 1 << 20)?;
         d.write(gone, 0, &[1; 64])?;
         d.write(keep, 0, &[2; 64])?;
         d.write(gone, 0, &[3; 64])?;
         d.write(keep, 0, &[4; 32])?;
         d.release(gone);
-        assert_eq!(d.allocated, held);
+        assert_eq!(d.accounts.total(), held);
         d.submit(&[], 1)?;
         assert_eq!(d.read(keep, 0, 64)?, [[4; 32], [2; 32]].concat());
         // And one that a submission uses stays until then.
@@ -1118,7 +1118,7 @@ mod tests {
         d.release(used);
         d.submit(&[], 3)?;
         assert_eq!(d.read(keep, 0, 64)?, [5; 64]);
-        assert_eq!(d.allocated, held);
+        assert_eq!(d.accounts.total(), held);
         Ok(())
     }
 
@@ -1137,8 +1137,9 @@ mod tests {
             d.release(id);
             FAILURE.set(Some(Fault::Bound));
             assert!(buffer(&mut d, 64).is_err());
-            assert_eq!(d.allocated, 0);
-            assert!(buffer(&mut d, MAX_SIZE.saturating_add(1)).is_err());
+            assert_eq!(d.accounts.total(), 0);
+            let most = d.adapter.limits().max_buffer_size;
+            assert!(buffer(&mut d, most.saturating_add(1)).is_err());
         }
         let mut d = device(true)?;
         let id = buffer(&mut d, 64)?;

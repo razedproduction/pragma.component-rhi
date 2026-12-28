@@ -65,7 +65,16 @@ struct Bench {
 fn bench(provider: Provider, features: DeviceFeatures) -> Result<Bench> {
     let instance = Instance::try_new(&InstanceDescriptor::default(), provider)?;
     let adapter = instance.try_adapters()?.into_iter().next();
-    let adapter = adapter.ok_or("no adapter")?;
+    let mut adapter = adapter.ok_or("no adapter")?;
+    // The runner's suite `depth-stored`: a good driver as one without the store operation `NONE`.
+    if std::env::var_os("PRAGMA_RHI_DEPTH_STORED").is_some() {
+        adapter = adapter.without_features(DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL);
+    }
+    if provider == Provider::Native {
+        let any = adapter.features();
+        let any = any.contains(DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL);
+        eprintln!("read-only depth, any texel: {any}");
+    }
     let mut device = adapter.request_device_with_features(
         &DeviceDescriptor::default(),
         adapter.features() & features,

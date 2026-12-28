@@ -212,14 +212,12 @@ impl<'d> Ctx<'d> {
 
     fn batch(&self, buffer: &'d CommandBuffer) -> Result<Batch<'d>, RhiError> {
         if buffer.out_of_memory {
-            return Err(RhiError::OutOfMemory { bytes: 0 });
+            return Err(RhiError::out_of_memory(0));
         }
         let label = buffer.label.as_deref();
         let mut ops = smallvec::SmallVec::<[Op; 1]>::new();
         ops.try_reserve_exact(buffer.commands.len())
-            .map_err(|_| RhiError::OutOfMemory {
-                bytes: buffer.commands.len() as u64,
-            })?;
+            .map_err(|_| RhiError::out_of_memory(buffer.commands.len() as u64))?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
         let mut indirect = 0usize;
         for command in &buffer.commands {
@@ -369,12 +367,11 @@ impl<'d> Ctx<'d> {
             }
             Command::RenderPass(pass) => {
                 let pass = self.render_pass(site, pass)?;
-                let index = u32::try_from(passes.len()).map_err(|_| RhiError::OutOfMemory {
-                    bytes: passes.len() as u64,
-                })?;
+                let index = u32::try_from(passes.len())
+                    .map_err(|_| RhiError::out_of_memory(passes.len() as u64))?;
                 passes
                     .try_reserve(1)
-                    .map_err(|_| RhiError::OutOfMemory { bytes: 1 })?;
+                    .map_err(|_| RhiError::out_of_memory(1))?;
                 passes.push(pass);
                 Ok(Op::RenderPass(index))
             }
@@ -1437,7 +1434,7 @@ impl Device {
             .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
-                (RhiError::OutOfMemory { bytes }, true)
+                (RhiError::out_of_memory(bytes), true)
             })?;
         // No belt state changes until the queue has accepted the entire batch.
         let native = self.backend.native();

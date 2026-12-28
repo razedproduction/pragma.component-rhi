@@ -445,6 +445,21 @@ impl Device {
         Ok(serial)
     }
 
+    /// Makes an object with memory. If there is none, frees what the GPU is done with, without
+    /// waiting, and tries once more.
+    fn allocate<T>(
+        &mut self,
+        make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
+    ) -> Result<T, RhiError> {
+        match make(&mut self.backend) {
+            Err(RhiError::OutOfMemory { .. }) => {
+                self.poll()?;
+                make(&mut self.backend)
+            }
+            made => made,
+        }
+    }
+
     // -- buffers --------------------------------------------------------------------------
 
     /// Creates a buffer.
@@ -454,11 +469,38 @@ impl Device {
     /// [`RhiError::InvalidDescriptor`] / [`RhiError::LimitExceeded`] for a descriptor the
     /// device cannot create, [`RhiError::OutOfMemory`], [`RhiError::DeviceLost`],
     /// [`RhiError::Backend`].
+    ///
+    /// Memory of a destroyed resource that the GPU is done with is free here, even if nobody
+    /// polled since; memory that a submission in flight still needs is not. To take a large
+    /// resource's place where both do not fit, wait for it:
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let instance = Instance::new(&InstanceDescriptor {
+    /// #     null: NullConfig { latency: 2, ..NullConfig::default() },
+    /// #     ..InstanceDescriptor::null()
+    /// # });
+    /// # let adapter = instance.adapters().remove(0).with_memory_limit(6 << 20);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let desc = BufferDescriptor { label: None, size: 4 << 20, usage: BufferUsages::STORAGE };
+    /// let old = device.create_buffer(&desc)?;
+    /// let used_in = device.submit([])?;
+    /// device.destroy_buffer(old)?;
+    /// let new = match device.create_buffer(&desc) {
+    ///     Err(RhiError::OutOfMemory { .. }) => {
+    ///         device.wait(used_in)?;
+    ///         device.create_buffer(&desc)?
+    ///     }
+    ///     made => made?,
+    /// };
+    /// # device.buffer_info(new)?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
     pub fn create_buffer(&mut self, desc: &BufferDescriptor<'_>) -> Result<Buffer, RhiError> {
         self.alive()?;
         let info = validate_buffer(desc, &self.limits)?;
         self.buffers.reserve()?;
-        let obj = self.backend.create_buffer(&info)?;
+        let obj = self.allocate(|backend| backend.create_buffer(&info))?;
         self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -525,7 +567,7 @@ impl Device {
         self.require(desc.format.required_features())?;
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
-        let obj = self.backend.create_texture(&info, bytes)?;
+        let obj = self.allocate(|backend| backend.create_texture(&info, bytes))?;
         self.textures.insert(TextureEntry {
             info,
             bytes,
@@ -780,11 +822,9 @@ impl Device {
         self.alive()?;
         let ShaderSource::SpirV(source) = desc.source;
         let mut words = Vec::new();
-        words
-            .try_reserve_exact(source.len())
-            .map_err(|_| RhiError::OutOfMemory {
-                bytes: u64::try_from(size_of_val(source)).unwrap_or(u64::MAX),
-            })?;
+        words.try_reserve_exact(source.len()).map_err(|_| {
+            RhiError::out_of_memory(u64::try_from(size_of_val(source)).unwrap_or(u64::MAX))
+        })?;
         words.extend_from_slice(source);
         let (admission, features) = (self.backend.admission(), self.features);
         let task = executor.unblock(move || admission.admit(ShaderSource::SpirV(&words), features));

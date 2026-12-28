@@ -6,9 +6,10 @@
 //! replaces the committed one only after the queue accepted it, so a rejected or failed
 //! submission changes nothing. A subresource in `UNDEFINED` has never been written: it is
 //! zeroed before its first use, unless a copy overwrites all of it.
+use super::memory::Accounts;
 use super::present::{Gates, Queue, Swapped};
 use super::staging::Place;
-use super::{Adapter, BUDGET, Core, Device, Error, IdMap, NEXT, next_id, select_memory};
+use super::{Adapter, Core, Device, Error, IdMap, NEXT, next_id, select_memory};
 use crate::Scalar;
 use ash::vk;
 use std::{ops::Range, sync::atomic::Ordering};
@@ -602,6 +603,8 @@ struct Image {
     raw: vk::Image,
     memory: vk::DeviceMemory,
     bytes: u64,
+    /// The heap the bytes are of.
+    heap: usize,
     spec: TextureSpec,
     format: vk::Format,
     cube: bool,
@@ -898,9 +901,8 @@ impl State {
 
     /// Free released objects whose last submission completed. Returns the freed bytes.
     #[allow(unsafe_code)]
-    fn retire(&mut self, r: &ash::Device, completed: u64) -> u64 {
+    fn retire(&mut self, r: &ash::Device, completed: u64, accounts: &mut Accounts) {
         let idle = |dead: bool, last: u64| dead && last <= completed;
-        let mut freed = 0u64;
         // SAFETY: a released object is unreachable and every submission that used it has
         // completed (or the device drained). Each handle was created by this device and is
         // removed from its table as it is destroyed. Views go before their images: a view's
@@ -924,7 +926,7 @@ impl State {
             self.images.retain(|_, i| {
                 let go = idle(i.dead, i.last);
                 if go {
-                    freed = freed.saturating_add(i.bytes);
+                    accounts.give(i.heap, i.bytes);
                     if i.swapped.is_none() {
                         r.destroy_image(i.raw, None);
                         r.free_memory(i.memory, None);
@@ -933,7 +935,6 @@ impl State {
                 !go
             });
         }
-        freed
     }
 
     /// Teardown after the device drained.
@@ -941,7 +942,8 @@ impl State {
         self.views.values_mut().for_each(|v| v.dead = true);
         self.samplers.values_mut().for_each(|s| s.dead = true);
         self.images.values_mut().for_each(|i| i.dead = true);
-        self.retire(r, u64::MAX);
+        // The accounts go with the device.
+        self.retire(r, u64::MAX, &mut Accounts::default());
     }
 }
 
@@ -1763,19 +1765,18 @@ impl Device {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
-            let allocated = d.allocated;
+            let accounts = &d.accounts;
             let max = d.adapter.max_alloc;
             let memory = &d.adapter.memory;
             let device = &d.raw;
             // SAFETY: the format, type, usage, flags, extent, mips, layers and samples were
             // queried above. The dedicated allocation matches the image's requirements and is
             // bound at offset zero. Every failure destroys what was created.
-            let (raw, allocation, bytes) = unsafe {
+            let (raw, allocation, heap, bytes) = unsafe {
                 let raw = device.create_image(&info, None)?;
                 let bound = (|| {
                     let req = device.get_image_memory_requirements(raw);
-                    if req.size > max || allocated.checked_add(req.size).is_none_or(|t| t > BUDGET)
-                    {
+                    if req.size > max {
                         return Err(Error::Memory(req.size));
                     }
                     let mut local = 0u32;
@@ -1798,6 +1799,8 @@ impl Device {
                     };
                     let index = select_memory(memory, preferred, false, false)
                         .or_else(|_| select_memory(memory, req, false, false))?;
+                    let heap = super::memory::heap_of(memory, index);
+                    accounts.check(heap, req.size)?;
                     let allocation = device.allocate_memory(
                         &vk::MemoryAllocateInfo::default()
                             .allocation_size(req.size)
@@ -1808,10 +1811,10 @@ impl Device {
                         device.free_memory(allocation, None);
                         return Err(Error::from(e));
                     }
-                    Ok((allocation, req.size))
+                    Ok((allocation, heap, req.size))
                 })();
                 match bound {
-                    Ok((allocation, bytes)) => (raw, allocation, bytes),
+                    Ok((allocation, heap, bytes)) => (raw, allocation, heap, bytes),
                     Err(e) => {
                         device.destroy_image(raw, None);
                         return Err(e);
@@ -1819,13 +1822,14 @@ impl Device {
                 }
             };
             let filterable = d.adapter.filters(raw_format);
-            d.allocated = d.allocated.saturating_add(bytes);
+            d.accounts.take(heap, bytes);
             d.dispatch.textures.images.insert(
                 id,
                 Image {
                     raw,
                     memory: allocation,
                     bytes,
+                    heap,
                     spec,
                     format: raw_format,
                     cube,
@@ -1882,6 +1886,7 @@ impl Device {
                 raw,
                 memory: vk::DeviceMemory::null(),
                 bytes: 0,
+                heap: 0,
                 spec: *spec,
                 format,
                 cube: false,
@@ -2124,8 +2129,9 @@ impl Device {
         self.dispatch
             .render
             .retire(&self.raw, &self.dispatch.textures, self.completed);
-        let freed = self.dispatch.textures.retire(&self.raw, self.completed);
-        self.allocated = self.allocated.saturating_sub(freed);
+        self.dispatch
+            .textures
+            .retire(&self.raw, self.completed, &mut self.accounts);
     }
 }
 

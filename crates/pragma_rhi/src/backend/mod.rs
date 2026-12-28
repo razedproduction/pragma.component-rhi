@@ -569,9 +569,11 @@ impl DeviceBackend {
                         entry.visibility.contains(ShaderStages::VERTEX),
                         entry.visibility.contains(ShaderStages::FRAGMENT),
                     );
-                    bindings.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
-                            .unwrap_or(u64::MAX),
+                    bindings.try_reserve(1).map_err(|_| {
+                        RhiError::out_of_memory(
+                            u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
+                                .unwrap_or(u64::MAX),
+                        )
                     })?;
                     bindings.push(match kind {
                         pragma_rhi_vk::BindingKind::Buffer(buffer) => {
@@ -605,9 +607,11 @@ impl DeviceBackend {
             Self::Native(d) => {
                 let mut list = smallvec::SmallVec::<[pragma_rhi_vk::GroupEntry; 8]>::new();
                 for (binding, bound) in entries {
-                    list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
-                            .unwrap_or(u64::MAX),
+                    list.try_reserve(1).map_err(|_| {
+                        RhiError::out_of_memory(
+                            u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
+                                .unwrap_or(u64::MAX),
+                        )
                     })?;
                     list.push(match *bound {
                         BoundObj::Buffer { obj, offset, size } => pragma_rhi_vk::GroupEntry::new(
@@ -936,6 +940,8 @@ impl DeviceBackend {
                     measured: now.measured,
                     limit: now.limit,
                     allocated: now.allocated,
+                    host_limit: now.host_limit,
+                    host_allocated: now.host_allocated,
                 }
             }
             Self::Null(d) => d.memory_budget(),
@@ -973,7 +979,11 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     match e {
         Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
-        Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
+        Error::Memory(bytes) => RhiError::out_of_memory(bytes),
+        Error::MemoryLimit { bytes, limit } => RhiError::OutOfMemory {
+            bytes,
+            limit: Some(limit),
+        },
         Error::Limit {
             limit,
             requested,

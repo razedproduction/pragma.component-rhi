@@ -806,7 +806,7 @@ pub(crate) fn validate_texture(
         format: desc.format,
         usage: desc.usage,
     };
-    let bytes = texture_bytes(&info).ok_or(RhiError::OutOfMemory { bytes: u64::MAX })?;
+    let bytes = texture_bytes(&info).ok_or(RhiError::out_of_memory(u64::MAX))?;
     Ok((info, bytes))
 }
 

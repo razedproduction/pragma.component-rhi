@@ -308,9 +308,7 @@ impl<H: Handle, T> Table<H, T> {
 }
 
 fn oom<T>() -> RhiError {
-    RhiError::OutOfMemory {
-        bytes: core::mem::size_of::<T>() as u64,
-    }
+    RhiError::out_of_memory(core::mem::size_of::<T>() as u64)
 }
 
 #[cfg(test)]

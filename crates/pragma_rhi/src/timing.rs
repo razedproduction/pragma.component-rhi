@@ -313,9 +313,7 @@ impl Timing {
         }
         let count = desc.slots as usize;
         let passes = desc.max_passes as usize;
-        let oom = |bytes: usize| RhiError::OutOfMemory {
-            bytes: bytes as u64,
-        };
+        let oom = |bytes: usize| RhiError::out_of_memory(bytes as u64);
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).map_err(|_| oom(count))?;
         for _ in 0..count {
@@ -538,8 +536,8 @@ pub struct AdapterMemory {
 /// What this process may take of the device's memory, and has taken, at one moment; see
 /// [`Device::memory_budget`].
 ///
-/// All numbers are bytes, and `heap`, `budget` and `used` are about the largest heap of the
-/// device, where textures go. It is a report and not a promise: another program may take the
+/// All numbers are bytes, and all but the last two are about the largest heap of the device,
+/// where textures go and buffers that the host does not map. It is a report and not a promise: another program may take the
 /// memory between the call and the allocation, so an allocation that fits can still fail with
 /// [`RhiError::OutOfMemory`].
 ///
@@ -564,11 +562,24 @@ pub struct MemoryBudget {
     /// is a guess of four fifths of the heap and `used` is `allocated`: nothing is known about
     /// other programs, so leave more room. Null knows its numbers exactly.
     pub measured: bool,
-    /// What this crate lets one device allocate in all, however much the driver has.
+    /// What this device may allocate of the heap in all. An allocation over it is
+    /// [`RhiError::OutOfMemory`] with this number, and the driver is not asked. It is the heap
+    /// less a reserve for the driver, for the images of surfaces and for the desktop: an eighth
+    /// of the heap, at most 512 MiB; a quarter where the GPU has no memory of its own. Or it is
+    /// what [`Adapter::with_memory_limit`](crate::Adapter::with_memory_limit) set. On Null it is
+    /// [`NullConfig::memory_budget`](crate::NullConfig::memory_budget).
     pub limit: u64,
-    /// What this device has allocated, in memory of the machine too. What was destroyed counts
-    /// until the GPU is done with it.
+    /// What this device has allocated of the heap for buffers and textures. What was destroyed
+    /// counts until the GPU is done with it.
     pub allocated: u64,
+    /// The same limit for the memory of the machine, where buffers with
+    /// [`BufferUsages::MAP_READ`](crate::BufferUsages::MAP_READ) or
+    /// [`MAP_WRITE`](crate::BufferUsages::MAP_WRITE) live and the device's own ones for uploads
+    /// and readbacks: half of it. They take nothing from `limit`. A GPU without memory of its
+    /// own, and Null, has one memory for all: then this is `limit`.
+    pub host_limit: u64,
+    /// What this device has allocated of that; the same as `allocated` where there is one memory.
+    pub host_allocated: u64,
 }
 
 impl MemoryBudget {

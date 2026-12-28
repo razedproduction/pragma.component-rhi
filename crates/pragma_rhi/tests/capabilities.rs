@@ -34,13 +34,15 @@ fn memory(provider: Provider) -> Result {
     let before = device.memory_budget()?;
     eprintln!(
         "memory: heap={} MiB of {} MiB device local, budget={} MiB, used={} MiB, \
-         available={} MiB, measured={}",
+         available={} MiB, measured={}, limit={} MiB, host limit={} MiB",
         before.heap / MIB,
         has.device_local / MIB,
         before.budget / MIB,
         before.used / MIB,
         before.available() / MIB,
-        before.measured
+        before.measured,
+        before.limit / MIB,
+        before.host_limit / MIB
     );
     assert_eq!(before.heap, has.largest_heap);
     assert!(before.budget > 0);
@@ -83,6 +85,60 @@ fn memory(provider: Provider) -> Result {
     let each = start.elapsed().checked_div(QUESTIONS).unwrap_or_default();
     eprintln!("a question costs {each:?}");
 
+    // A buffer above 256 MiB, bound as a whole, where there is room for it.
+    let limits = adapter.limits();
+    let most = limits.max_buffer_size;
+    let most = most.min(limits.max_storage_buffer_binding_size);
+    let large = 320 * MIB;
+    if most >= large && before.available() >= large + 64 * MIB {
+        let mut device = adapter.request_device(&DeviceDescriptor {
+            required_limits: *limits,
+            ..DeviceDescriptor::default()
+        })?;
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: large,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        })?;
+        device.write_buffer(buffer, large - 4, &[1, 2, 3, 4])?;
+        assert_eq!(
+            device.read_buffer(buffer, large - 8, 8)?,
+            [0, 0, 0, 0, 1, 2, 3, 4]
+        );
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            }],
+        })?;
+        device.create_bind_group(
+            layout,
+            &BindGroupDescriptor {
+                label: None,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer,
+                        offset: 0,
+                        size: None,
+                    }),
+                }],
+            },
+        )?;
+        eprintln!("a buffer of {} MiB is bound", large / MIB);
+    } else {
+        eprintln!(
+            "no buffer of {} MiB: the largest here is {most}",
+            large / MIB
+        );
+    }
+
     device.simulate_device_loss();
     assert_eq!(device.memory_budget(), Err(RhiError::DeviceLost));
     Ok(())
@@ -97,6 +153,149 @@ fn memory_null() -> Result {
 #[ignore = "Vulkan hardware"]
 fn memory_native() -> Result {
     memory(Provider::Native)
+}
+
+/// A program's limit: what is over it is an error with the limit in it, memory of the host is
+/// apart, and what was destroyed comes back once the GPU is done with it.
+fn limited(provider: Provider) -> Result {
+    const LIMIT: u64 = 24 << 20;
+    let adapter = match provider {
+        // Two submissions stay in flight, as on a GPU that is two frames behind.
+        Provider::Null => Instance::new(&InstanceDescriptor {
+            null: NullConfig {
+                latency: 2,
+                ..NullConfig::default()
+            },
+            ..InstanceDescriptor::null()
+        })
+        .adapters()
+        .remove(0),
+        _ => adapter(provider)?,
+    };
+    let default = adapter.request_device(&DeviceDescriptor::default())?;
+    let default = default.memory_budget()?;
+    assert!(default.limit > LIMIT && default.limit <= default.heap);
+    // A higher limit than the card's own changes nothing.
+    let same = adapter.with_memory_limit(u64::MAX);
+    let same = same.request_device(&DeviceDescriptor::default())?;
+    assert_eq!(same.memory_budget()?.limit, default.limit);
+
+    let mut device = adapter
+        .with_memory_limit(LIMIT)
+        .request_device(&DeviceDescriptor::default())?;
+    assert_eq!(device.memory_budget()?.limit, LIMIT);
+    // 16 MiB: one fits and two do not.
+    let texture = TextureDescriptor {
+        size: Extent3d {
+            width: 2048,
+            height: 2048,
+            depth_or_array_layers: 1,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        ..TextureDescriptor::default()
+    };
+    let over = |made: std::result::Result<_, RhiError>| {
+        assert!(
+            matches!(made, Err(RhiError::OutOfMemory { bytes, limit: Some(LIMIT), .. })
+                if bytes >= 16 << 20),
+            "{made:?}"
+        );
+    };
+    let mut held = device.create_texture(&texture)?;
+    over(device.create_texture(&texture).map(|_| ()));
+    let buffer = BufferDescriptor {
+        label: None,
+        size: 16 << 20,
+        usage: BufferUsages::STORAGE,
+    };
+    // Not in memory of the host instead.
+    over(device.create_buffer(&buffer).map(|_| ()));
+    let now = device.memory_budget()?;
+    assert_eq!(now.available(), now.available().min(LIMIT - (16 << 20)));
+    if now.host_limit != now.limit {
+        // Memory of the host is apart: four times what the limit leaves.
+        let mut mapped = Vec::new();
+        for _ in 0..2 {
+            mapped.push(device.create_buffer(&BufferDescriptor {
+                usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+                ..buffer
+            })?);
+        }
+        let with = device.memory_budget()?;
+        assert_eq!(with.allocated, now.allocated);
+        assert!(with.host_allocated >= now.host_allocated.saturating_add(32 << 20));
+        for one in mapped {
+            device.destroy_buffer(one)?;
+        }
+    }
+
+    // Another of the same size again and again, each used by a submission of its own. A wait for
+    // the last use is always enough, and never more than one is held after it.
+    let texel = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: BufferUsages::COPY_SRC,
+    })?;
+    let touch = |encoder: &mut CommandEncoder, texture| {
+        encoder.copy_buffer_to_texture(
+            TexelCopyBufferInfo {
+                buffer: texel,
+                layout: TexelCopyBufferLayout::default(),
+            },
+            TexelCopyTextureInfo::new(texture),
+            Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    let mut waits = 0_u32;
+    for _ in 0..6 {
+        let mut encoder = CommandEncoder::new(None);
+        touch(&mut encoder, held);
+        let used = device.submit([encoder.finish()])?;
+        device.destroy_texture(held)?;
+        held = match device.create_texture(&texture) {
+            Err(RhiError::OutOfMemory { limit, .. }) => {
+                assert_eq!(limit, Some(LIMIT));
+                waits = waits.saturating_add(1);
+                device.wait(used)?;
+                device.create_texture(&texture)?
+            }
+            made => made?,
+        };
+        assert_eq!(device.deferred_destructions(), 0);
+    }
+    eprintln!("{waits} of 6 textures waited for the one before");
+    if provider == Provider::Null {
+        assert_eq!(waits, 6);
+    }
+    // Once the GPU is done, nobody has to poll: the creation looks by itself.
+    let mut encoder = CommandEncoder::new(None);
+    touch(&mut encoder, held);
+    let used = device.submit([encoder.finish()])?;
+    device.destroy_texture(held)?;
+    if provider == Provider::Null {
+        // Two more submissions, and the null GPU is done with the first.
+        device.submit([])?;
+        device.submit([])?;
+        assert!(!device.is_complete(used));
+        device.create_texture(&texture)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_program_sets_a_lower_limit_null() -> Result {
+    limited(Provider::Null)
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_program_sets_a_lower_limit_native() -> Result {
+    limited(Provider::Native)
 }
 
 #[test]

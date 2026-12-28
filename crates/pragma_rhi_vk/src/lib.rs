@@ -58,7 +58,7 @@ pub use transfer::{graphics, scan};
 #[non_exhaustive]
 pub enum Error {
     /// Missing library or entry point.
-    #[error("Vulkan loader unavailable: {0}")]
+    #[error("the Vulkan library is missing, so no Vulkan driver is installed: {0}")]
     Loader(String),
     /// The loader failed its version query.
     #[error("Vulkan version query failed: {0}")]
@@ -78,9 +78,18 @@ pub enum Error {
     /// Lost device epoch.
     #[error("Vulkan device lost")]
     Lost,
-    /// Host or device budget exhausted.
+    /// The driver or the system refused memory.
     #[error("Vulkan allocation failed for {0} bytes")]
     Memory(u64),
+    /// An allocation would go over what the device may take of a heap; the driver was not asked.
+    /// See [`MemoryBudget::limit`].
+    #[error("an allocation of {bytes} bytes goes over the device's limit of {limit} bytes")]
+    MemoryLimit {
+        /// The size of the allocation.
+        bytes: u64,
+        /// What the device may allocate of that heap in all.
+        limit: u64,
+    },
     /// No eligible host-visible type for the buffer's memoryTypeBits.
     #[error(
         "no compatible host-visible type (bits {bits:#010x}, require non-coherent: {non_coherent})"
@@ -130,7 +139,10 @@ pub enum Error {
     #[error("native texture: {0}")]
     Texture(&'static str),
     /// No suitable native adapter.
-    #[error("native Vulkan adapter enumeration unavailable")]
+    #[error(
+        "unavailable: no Vulkan driver, no device with Vulkan 1.2, timeline semaphores and a \
+         queue for graphics and compute, or a feature this device lacks"
+    )]
     Unavailable,
 }
 
@@ -326,10 +338,15 @@ mod tests {
             transfer::instance_error(vk::Result::ERROR_INCOMPATIBLE_DRIVER),
             Error::Unavailable
         ));
-        // Other creation failures keep their code or type.
+        // An older loader has another code for it: 1.2.176 on the GTX 650, with no driver file.
         assert!(matches!(
             transfer::instance_error(vk::Result::ERROR_INITIALIZATION_FAILED),
-            Error::Driver(-3)
+            Error::Unavailable
+        ));
+        // Other failures keep their code or type.
+        assert!(matches!(
+            transfer::instance_error(vk::Result::ERROR_LAYER_NOT_PRESENT),
+            Error::Driver(-6)
         ));
         assert!(matches!(
             transfer::instance_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),

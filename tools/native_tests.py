@@ -72,7 +72,9 @@ SUITES = {
     "capabilities": (FACADE, "capabilities", ALL + ONE,
                      ["memory: heap=", "format table:"]),
     # Copies of a part, depth clamp and attachments that are only read (#92 to #94).
-    "depth": (FACADE, "depth", ALL + ONE, []),
+    "depth": (FACADE, "depth", ALL + ONE, ["read-only depth, any texel: "]),
+    # The same as on a driver without VK_EXT_load_store_op_none, as the GTX 650 is.
+    "depth-stored": (FACADE, "depth", ALL + ONE, ["read-only depth, any texel: false"]),
     # Samples, bounded depth, halves and layers in shaders (#95 to #98).
     "reads": (FACADE, "reads", ALL + ONE, []),
     "limits": (FACADE, "limits", ALL + ONE, []),
@@ -87,6 +89,7 @@ SUITES = {
 }
 STAGED = ["headless", "oracle", "compute", "textures", "render", "limits", "leaf-dispatch",
           "leaf-render"]
+EXTRA = {"depth-stored": {"PRAGMA_RHI_DEPTH_STORED": "1"}}  # more environment for a suite
 NAMED = ["scan", "slang", "closed"]  # these print the adapter
 
 SETTINGS = """khronos_validation.validate_sync = true
@@ -138,7 +141,7 @@ def run(name, suite, executables, env, options):
     with log.open("w", encoding="utf-8") as sink:
         try:
             code = subprocess.run(command, cwd=ROOT if golden else ROOT / "crates" / package,
-                                  env=env, stdout=sink, stderr=subprocess.STDOUT,
+                                  env={**env, **EXTRA.get(name, {})}, stdout=sink, stderr=subprocess.STDOUT,
                                   timeout=900).returncode
         except subprocess.TimeoutExpired:
             code = "no end after 900 s"

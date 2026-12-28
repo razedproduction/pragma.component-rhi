@@ -214,13 +214,16 @@ pub enum ProviderError {
     #[error("{0:?} provider not compiled")]
     NotCompiled(Provider),
     /// The native loader could not be opened.
-    #[error("Vulkan loader unavailable: {0}")]
+    #[error("no Vulkan driver is installed: the Vulkan library did not load ({0})")]
     Loader(String),
-    /// No suitable runtime or adapter.
-    #[error("unsupported {0:?} runtime or device")]
+    /// The Vulkan library is older than the provider needs.
+    #[error("the {0:?} provider needs Vulkan 1.2, and the Vulkan library here is older")]
     Unsupported(Provider),
-    /// Enumeration is unavailable or no adapter meets the required profile.
-    #[error("{0:?} adapter enumeration unavailable")]
+    /// There is no driver, or no device of the machine meets the required profile.
+    #[error(
+        "the {0:?} provider found no GPU to use: no Vulkan driver is installed, or no device has \
+         Vulkan 1.2, timeline semaphores and a queue for graphics and compute"
+    )]
     Unavailable(Provider),
     /// Other initialization error.
     #[error("{0}")]
@@ -257,6 +260,21 @@ fn native_startup_diagnostics() {
         native_error(Error::Unavailable),
         ProviderError::Unavailable(Provider::Native)
     ));
+    // Each says in words what is missing.
+    for (error, words) in [
+        (
+            Error::Loader("missing".into()),
+            "no Vulkan driver is installed",
+        ),
+        (Error::Version(0), "needs Vulkan 1.2"),
+        (
+            Error::Unavailable,
+            "no Vulkan driver is installed, or no device",
+        ),
+    ] {
+        let message = native_error(error).to_string();
+        assert!(message.contains(words), "{message}");
+    }
 }
 
 /// The loaded library and the one Vulkan instance of the adapters and surfaces. A driver that
@@ -481,6 +499,8 @@ pub struct Adapter {
     limits: Limits,
     /// What [`Adapter::without_features`] took away.
     hidden: DeviceFeatures,
+    /// What [`Adapter::with_memory_limit`] set.
+    memory_limit: Option<u64>,
     pub(crate) inner: AdapterInner,
 }
 
@@ -512,6 +532,15 @@ bitflags::bitflags! {
         /// Render pipelines that clamp depth instead of clipping
         /// ([`RenderPipelineOptions::depth_clamp`](crate::RenderPipelineOptions::depth_clamp)).
         const DEPTH_CLAMP = 64;
+        /// In a pass whose depth attachment is only read
+        /// ([`read_only`](crate::RenderPassDepthStencilAttachment::read_only)) a shader may read
+        /// every texel of it. Without this such a pass works, but only the read of the fragment's
+        /// own texel is guaranteed: the driver lacks `VK_EXT_load_store_op_none`, so the pass ends
+        /// with a store of what was there, which Vulkan counts as a write. A program that reads
+        /// neighbours, as ambient occlusion or a blur does, then copies the depth first.
+        ///
+        /// A device behaves the same whether it was requested or not; requesting it makes sure.
+        const READ_ONLY_DEPTH_ANY_TEXEL = 128;
         /// BC1 RGBA UNORM for the integer probe only. No general BC support.
         #[cfg(feature="native")]
         const TILE_BC1 = 4;
@@ -552,6 +581,10 @@ impl Adapter {
                 );
                 flags.set(DeviceFeatures::CUBE_ARRAY_TEXTURES, a.cube_arrays());
                 flags.set(DeviceFeatures::DEPTH_CLAMP, a.depth_clamp());
+                flags.set(
+                    DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL,
+                    a.read_only_depth_is_unwritten(),
+                );
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),
@@ -577,6 +610,27 @@ impl Adapter {
         adapter
     }
 
+    /// The adapter with a lower limit on what one device takes of its memory: `bytes` of the
+    /// largest heap for buffers and textures together. By default the limit follows the card
+    /// ([`MemoryBudget::limit`](crate::MemoryBudget::limit)), and a higher one than that changes
+    /// nothing. Buffers in memory of the machine keep a limit of their own
+    /// ([`MemoryBudget::host_limit`](crate::MemoryBudget::host_limit)).
+    ///
+    /// ```
+    /// use pragma_rhi::*;
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// // A tool that leaves the card to the game beside it.
+    /// let device = adapter.with_memory_limit(64 << 20).request_device(&DeviceDescriptor::default())?;
+    /// assert_eq!(device.memory_budget()?.limit, 64 << 20);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[must_use]
+    pub fn with_memory_limit(&self, bytes: u64) -> Self {
+        let mut adapter = self.clone();
+        adapter.memory_limit = Some(bytes);
+        adapter
+    }
+
     #[cfg(feature = "native")]
     fn native(adapter: pragma_rhi_vk::Adapter) -> Self {
         let (vendor, device, kind) = adapter.identity();
@@ -597,6 +651,7 @@ impl Adapter {
             },
             limits: Limits::from_native(&adapter.limits()),
             hidden: DeviceFeatures::empty(),
+            memory_limit: None,
             inner: AdapterInner::Native(Box::new(adapter)),
         }
     }
@@ -612,6 +667,7 @@ impl Adapter {
             },
             limits: config.limits,
             hidden: DeviceFeatures::empty(),
+            memory_limit: None,
             inner: AdapterInner::Null(config),
         }
     }
@@ -682,6 +738,16 @@ impl Adapter {
         let backend = match &self.inner {
             #[cfg(feature = "native")]
             AdapterInner::Native(a) => {
+                let mut a = (**a).clone();
+                if let Some(bytes) = self.memory_limit {
+                    a = a.with_memory_limit(bytes);
+                }
+                if self
+                    .hidden
+                    .contains(DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL)
+                {
+                    a = a.without_store_none();
+                }
                 DeviceBackend::Native(crate::backend::native::NativeDevice::new(
                     a.open_with_features(
                         pragma_rhi_vk::TileFeatures {
@@ -696,9 +762,11 @@ impl Adapter {
                     .map_err(crate::backend::native_error)?,
                 ))
             }
-            AdapterInner::Null(config) => {
-                DeviceBackend::Null(NullDevice::new(config.memory_budget, config.latency))
-            }
+            AdapterInner::Null(config) => DeviceBackend::Null(NullDevice::new(
+                config.memory_budget,
+                self.memory_limit,
+                config.latency,
+            )),
         };
         Device::new(backend, desc, features)
     }
