@@ -202,6 +202,7 @@ fn with_capability(bytes: &[u8], capability: u32) -> Vec<u32> {
 }
 
 /// The structure rules hold on Null, which has no subset: first vertex and instance included.
+/// So does the rule for a loop that naga would read as endless.
 #[test]
 fn null_refuses_structure_and_keeps_the_rest() -> Result {
     let mut d = device(Provider::Null)?;
@@ -214,6 +215,8 @@ fn null_refuses_structure_and_keeps_the_rest() -> Result {
     let mut wide = good;
     wide[3] = 65_537;
     assert_eq!(rule(spirv(&mut d, &wide)), "id-bound");
+    let endless = include_bytes!("shaders/refused/loop_exit.spv");
+    assert_eq!(rule(spirv(&mut d, &words(endless))), "loop-exit");
     for bytes in [FORWARD, OUTLINE, MASK, EDGE, MEMORY, QUAD_VS] {
         module(&mut d, bytes)?;
     }

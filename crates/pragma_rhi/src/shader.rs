@@ -352,18 +352,19 @@ pub(crate) fn parse(source: ShaderSource<'_>, native: bool) -> Result<ParsedShad
     #[cfg(feature = "native")]
     if let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words) {
         let entries = trusted_reflection(trusted)?;
-        let module = match naga_reflection(words) {
+        let module = match screen::structure(words).and_then(|()| naga_reflection(words)) {
             Ok(read) if read.entries == entries => Ok(Arc::new(read.module)),
             Ok(_) => Err("naga reads another interface than the registry's".to_owned()),
             Err(err) => Err(err.to_string()),
         };
         return Ok(parsed(module, entries));
     }
+    screen::structure(words)?;
     #[cfg(feature = "native")]
     if native {
-        screen::structure(words)?;
         screen::native_subset(words)?;
     }
+    screen::loop_exits(words)?;
     let read = naga_reflection(words)?;
     Ok(parsed(Ok(Arc::new(read.module)), read.entries))
 }
@@ -459,8 +460,8 @@ fn trusted_reflection(
     }])
 }
 
+/// Reads words whose structure the screen accepted.
 fn naga_reflection(words: &[u32]) -> Result<Read, RhiError> {
-    screen::structure(words)?;
     screen::contained(|| translate(words))
 }
 
