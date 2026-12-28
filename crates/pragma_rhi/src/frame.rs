@@ -422,7 +422,10 @@ impl Device {
         Ok(())
     }
 
-    /// Inlined, because every destruction passes here and `retire` has several callers.
+    #[expect(
+        clippy::inline_always,
+        reason = "a fifth of the time of a buffer's life; the compiler does not take the hint"
+    )]
     #[inline(always)]
     fn free(&mut self, garbage: Garbage) {
         match garbage {

@@ -447,7 +447,7 @@ impl Device {
 
     /// Makes an object with memory. If there is none, frees what the GPU is done with, without
     /// waiting, and tries once more.
-    #[inline(always)]
+    #[inline]
     fn allocate<T>(
         &mut self,
         make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
