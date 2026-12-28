@@ -507,7 +507,8 @@ module is read, checked and written anew, and Vulkan gets only what `pragma_rhi_
 **Subset.** Vertex, fragment and compute stages; 32-bit integers and floats, bool, vectors,
 matrices; structured control flow; uniform and storage buffers, workgroup, private and local
 memory; 32-bit atomics on buffers and workgroup memory; sampled 2D, 2D array, 3D, cube and cube
-array textures, depth textures, filtering and comparison samplers; write-only or read-write storage
+array textures, single samples of 2D multisampled textures, depth textures, filtering and
+comparison samplers; a depth written with or without a bound; write-only or read-write storage
 textures in `rgba8unorm`, `rgba16float`, `r32float`, `rgba32float` or `r32uint`; capabilities
 Matrix, Shader, SampledCubeArray, ImageQuery, DerivativeControl and DrawParameters.
 
@@ -517,6 +518,13 @@ Matrix, Shader, SampledCubeArray, ImageQuery, DerivativeControl and DrawParamete
 it, and `create_texture_view` a view of dimension `CubeArray`, both with `UnsupportedFeatures` and
 the same on Null. The index chooses a cube of the view; one outside is clamped by Vulkan. It should
 be a whole number: SPIR-V rounds the layer, and naga cuts off its fraction, as for 2D arrays.
+
+**Samples, depth, halves, layers** (#95 to #98). `Texture2DMS.Load` works for color and depth,
+arrays of them and `SV_SampleIndex` do not. `SV_DepthLessEqual` and `SV_DepthGreaterEqual` are a
+promise that the driver may use for a test before the shader runs; a shader that breaks it gets a
+wrong depth test and no error. `unpackHalf2x16ToFloat` and `packHalf2x16` stand in for `f16tof32`
+and `f32tof16`, which need 16-bit types. `GetDimensions` gives the layers of a 2D array and the
+cubes of an array of cubes, of the view and not of the texture.
 
 **What becomes defined.** An index out of range is clamped to the last element; a texel outside
 an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
@@ -533,9 +541,9 @@ or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory
 | array layer outside | zero | the last layer | zero |
 | mip level the view lacks | zero | the last level | zero |
 | alpha the format lacks | 0 or 1 | 1 | 0 |
-| sample | multisampled textures are refused | the same | the same |
+| sample the texture lacks | zero | the last sample | zero |
 | storage write outside | discarded by Vulkan | the same | the same |
-| in the shader | nothing; for a level that is not constant zero one query, a comparison and two selects | two queries and three clamps | the same queries, comparisons and branches |
+| in the shader | nothing; for a level or a sample that is not constant zero one query, a comparison and two selects | two queries and three clamps | the same queries, comparisons and branches |
 
 A program must not rely on more than "zero or a texel of this image".
 `cargo test --release -p pragma_rhi --all-features --lib guards::cost -- --ignored --nocapture`
@@ -563,7 +571,7 @@ prints what each costs.
 | `linkage`, `push-constants`, `specialization-constant`, `unreachable`, `image-atomic` | the construct of that name in the source; the last is an atomic on a texel |
 | `scalar-width` | any width but 32 bits |
 | `subgroup` | subgroup operations and barriers |
-| `descriptor-array`, `formatless-storage-image`, `multisampled-texture`, `texture-dimension`, `storage-texture-format`, `binding` | resources outside the subset; `texture-dimension` covers 1D textures, arrays of 3D textures and storage arrays of cubes. The capabilities of 1D textures and of storage arrays of cubes are met first, by the rule `capability` |
+| `descriptor-array`, `formatless-storage-image`, `multisampled-texture`, `texture-dimension`, `storage-texture-format`, `binding` | resources outside the subset; `multisampled-texture` covers arrays of them; `texture-dimension` covers 1D textures, arrays of 3D textures and storage arrays of cubes. The capabilities of 1D textures and of storage arrays of cubes are met first, by the rule `capability` |
 | `pointer`, `pointer-argument` | variable and physical pointers; a pointer into a variable passed to a function |
 | `capability`, `extension`, `instruction`, `builtin`, `address-space`, `type`, `stage`, `stage-io` | anything not listed in the subset |
 | `loop-exit` | a loop left from inside a `switch` (below) |
@@ -571,6 +579,8 @@ prints what each costs.
 | `type-layout`, `constant-expression` | array elements or members that overlap; a constant computed or made of a named constant vector |
 | `workgroup-layout` | one structure or nested array used in a buffer and in workgroup memory |
 | `graphics-storage`, `graphics-workgroup` | writable buffers, storage textures or workgroup memory in a vertex or fragment stage |
+| `depth-mode` (Null, too) | early fragment tests, an unchanged depth, or a bound on a depth that is not written |
+| `image-query` | the number of layers of a storage or multisampled texture |
 | `texel-offset` | a constant offset outside -8..=7 |
 | `varying-location` | a value between stages at a location beyond what every device has |
 | `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all |
@@ -589,8 +599,8 @@ case comes before it. The rewrite repairs that.
 **What naga cannot read, on native and on Null.** Comparing and reading the same depth texture in
 one entry point (`Invalid access into expression`); `Texture2DArray.Load` with a constant
 coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); the
-number of layers or cubes of an array from `GetDimensions` (`Index 2 is out of bounds`; its other
-results are fine, so leave that one unused and pass the number); a
+number of layers of a storage texture from `GetDimensions` (`Index 2 is out of bounds`), or of any
+array into signed integers; a
 matrix whose stride does not fit its columns, which is what Slang's default layout gives a
 `float2x3` in a buffer (declare it `row_major`, or use rows).
 
@@ -693,8 +703,11 @@ the V5a stream:
   copy overwrites all of it: clears for color and depth, tiles of a private zero buffer for
   block-compressed formats.
 - Copies use `TRANSFER_SRC_OPTIMAL` and `TRANSFER_DST_OPTIMAL`; a dispatch moves the views of
-  its bound groups to `SHADER_READ_ONLY_OPTIMAL` (sampled) or `GENERAL` (storage). One
-  subresource cannot be both in one dispatch.
+  its bound groups to `SHADER_READ_ONLY_OPTIMAL` (sampled) or `GENERAL` (storage). A sampled depth
+  texture that can be an attachment uses `DEPTH_STENCIL_READ_ONLY_OPTIMAL` instead (#94), because a
+  descriptor names its layout when the group is made. One subresource cannot be both in one
+  dispatch.
+- Depth textures are copied to textures of their format, any part, both aspects at once (#92).
 - Barriers use the stream's stages (compute, transfer, indirect) on both sides, so they chain
   with the global memory dependency before every data-moving command. Render stages join in
   part B.
@@ -737,6 +750,17 @@ offer, so it is refused; `colorUniformVS` reads the same block from a uniform. `
 `quadVS` subtracts the draw's base from the instance index; the difference from WGSL's `instance_index` is
 ledger L-27.
 
+**Depth attachments that are only read** (#94). `RenderPassDepthStencilAttachment::read_only`: the
+pass tests, its shaders read the same texture, and its pipelines write neither depth nor stencil.
+The render pass keeps the attachment in the read-only layout and stores with
+`VK_ATTACHMENT_STORE_OP_NONE` where the driver has `VK_EXT_load_store_op_none` or the `KHR` form.
+Elsewhere it stores the values it loaded. Vulkan counts that as a write after the last fragment
+test, so a shader that reads its own pixel is safe and one that reads other texels has no guarantee;
+synchronization validation may report `SYNC-HAZARD-WRITE-AFTER-READ` there for both.
+
+**Depth clamp** (#93) is an option beside the pipeline's descriptor and needs
+`DeviceFeatures::DEPTH_CLAMP`. A clamped fragment gets the near or far end of the viewport's range.
+
 ## Pass timing and memory reports
 
 Decisions #47 and #62 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
@@ -767,6 +791,40 @@ while timing is on.
 `Device::memory_report` returns the bytes and number of the device's allocations, one for each
 buffer and texture. It is `None` on Null, which keeps `allocated_bytes`. What the driver allocates
 for itself is in neither.
+
+### What memory is left
+
+Decision #88. `Adapter::memory` gives the size of the device's own heaps, which never changes.
+`Device::memory_budget` gives the rest at this moment, for the heap where textures go:
+
+| Field | With `VK_EXT_memory_budget` (`measured`) | Without |
+|---|---|---|
+| `heap` | the size of the heap | the same |
+| `budget` | what the driver says this process may hold now | four fifths of the heap |
+| `used` | what this process holds, other devices and libraries included | what this device allocated |
+| `limit`, `allocated` | the 512 MiB this crate gives one device, and what it took of them | the same |
+
+`available()` is the smaller of the two rests. On Windows the system divides the card among the
+programs: the budget falls when another one, in front or full screen, takes memory, and rises
+again. It is no reservation. An allocation above it may succeed and then be moved to the memory of
+the host, which shows as frames that stall and not as an error; so ask before a large texture and
+leave a margin. A value from the estimate knows nothing of other programs: on a small card a
+program should then start with its lower setting.
+
+## What a format can do
+
+Decision #91. `Device::format_capabilities` cuts what this crate allows of a format by what the
+driver answers for a 2D texture: usages, filtering, blending, sample counts. A device created
+without the feature behind a format gets the empty answer. On Null it is the rules alone.
+`tests/capabilities.rs` prints the table and checks it against what the device then does.
+
+## Making instances and devices
+
+Decision #89. Vulkan lets threads make instances and devices at once, and one version of its loader
+crashed when two did. The leaf therefore holds one lock of the process while it is inside the
+loader: opening the library, making and dropping instances and devices, listing adapters, making a
+surface. No path of a frame takes it. It does not reach other libraries that use Vulkan on their
+own, and that the loader was the cause is likely and not proven.
 
 ## Presentation and recovery
 
@@ -918,7 +976,8 @@ A compiled pipeline is cached per device under a key of everything it depends on
 is dropped with its module or layout. `compile_*_pipeline` validates on the calling thread and
 runs only the backend compilation on the pragma.core executor's blocking pool, on every provider
 (#77); `poll_*` installs the result on the device at a point the frame thread chooses, so the
-device has a single owner and no locks. A pipeline whose module was destroyed meanwhile works but
+device has a single owner and no locks. `compile_shader_module` does the same for a module (#90),
+all of whose checks run on the pool. A pipeline whose module was destroyed meanwhile works but
 is not cached (#78).
 
 ## 4. Command recording on the frame graph and submission

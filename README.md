@@ -72,6 +72,8 @@ let adapter = instance.adapters().into_iter().next();         // GPUs first, Nul
   `Backends::VULKAN` alone and use `try_adapters()` when a missing GPU has to be an error: it says
   whether the Vulkan library, the driver or a feature is missing.
 - `Instance::try_new(&descriptor, Provider::Native)` opens that provider or fails at once.
+- `Adapter::features` and `Adapter::memory` tell what a card has. On a device, `memory_budget` tells
+  what is left of its memory now, and `format_capabilities` what a texture format can do.
 - The feature `native` is on by default. The Vulkan library is opened at run time, so the same
   program starts on a machine without one. `default-features = false` builds Null alone.
 

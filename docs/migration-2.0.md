@@ -280,7 +280,8 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   textures, or sample multisampled textures.
 - **Rework.** Copy such mips through a buffer; resolve before sampling.
 - **Verify.** `native_leaf_rejection_keeps_tracked_state`.
-- **Status.** done: no consumer copies such mips or samples multisampled textures.
+- **Status.** done: no consumer copies such mips or samples multisampled textures. (b) is gone
+  since L-42.
 
 ### L-22 Leaf binding and group types carry textures and samplers
 
@@ -641,7 +642,33 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
 - **Affects.** Code that creates views of dimension `CubeArray`. The consumers were not searched for them.
   The renderer's reflection probes will.
 - **Rework.** `adapter.features() & DeviceFeatures::CUBE_ARRAY_TEXTURES` in
-  `request_device_with_features`; where it is missing, choose another way to draw. Pass the number of
-  cubes to the shader: `GetDimensions` cannot give it.
+  `request_device_with_features`; where it is missing, choose another way to draw. The number of
+  cubes comes from `GetDimensions` since #98.
 - **Verify.** `cargo test -p pragma_rhi --test cube_arrays -- --include-ignored`.
+- **Status.** open for renderer.
+
+### L-42 What the renderer had to go around
+
+- **Change.** Nothing stops compiling. Three errors became successes (DECISIONS #92, #94, #95): a
+  copy of a part of a depth texture, a depth attachment without operations, and on native a binding
+  of a multisampled texture. The rest is new and is used by asking for it.
+- **Affects.** The renderer's ways around the RHI in its `docs/roadmap.md`. Code that took one of the
+  three errors for a probe; none is known.
+- **Rework.** For each item, when the renderer wants it:
+
+  | Item | Instead of the way around |
+  |---|---|
+  | memory | `device.memory_budget()?.available()` before the large textures of a level, and `measured` to know whether other programs are counted. The device's limit of 512 MiB is part of the answer |
+  | shader modules | `compile_shader_module(&desc, &executor)`, then `poll_shader_module` once in a frame; pipelines after that |
+  | instances | nothing. A lock of the renderer's own around them can go |
+  | motion vectors | `TextureFormat::Rg16Float` |
+  | what a card can do | `device.format_capabilities(format)?` once after the device is made |
+  | shadow atlas | `copy_texture_to_texture` between two textures of one depth format, with `COPY_SRC` and `COPY_DST` |
+  | casters before the near plane | request `adapter.features() & DeviceFeatures::DEPTH_CLAMP`; `create_render_pipeline_with(&desc, &RenderPipelineOptions::default().with_depth_clamp(true))` |
+  | the copy of the scene's depth | `RenderPassDepthStencilAttachment::read_only(view)`, pipelines with `depth_write_enabled: false`, and a group with the same texture. Without `VK_EXT_load_store_op_none` only the read of a fragment's own texel is guaranteed |
+  | resolve of depth | `Texture2DMS` with `BindingType::Texture { multisampled: true, .. }`, sample type `Depth` or `Float { filterable: false }`, by how the shader declares it |
+  | depth from a shader | `SV_DepthLessEqual`, `SV_DepthGreaterEqual` as they are |
+  | halves | `unpackHalf2x16ToFloat(word)` for `f16tof32`, `packHalf2x16(float2)` for `f32tof16` |
+  | layers | `GetDimensions` as it is; the uniform that carried the number can go |
+- **Verify.** `cargo test -p pragma_rhi --test depth --test reads --test capabilities -- --include-ignored`.
 - **Status.** open for renderer.
