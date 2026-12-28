@@ -2644,8 +2644,6 @@ it came documents and the removal of the temporary trigger.
 
 #### Gaps
 
-- No GPU. lavapipe is one implementation of the filter across edges and of the derivatives of a
-  cube; the GTX 650 is to confirm both.
 - No device without `imageCubeArray` was at hand: its absence is simulated, by not asking for the
   feature in the facade and by a changed adapter in the leaf.
 - Gradients, gather and the sizes are read in compute alone, and the comparison with a texture of one
@@ -2654,6 +2652,17 @@ it came documents and the removal of the temporary trigger.
   tested with arrays of cubes.
 - A cube index with a fraction is cut off, not rounded, as for 2D arrays: naga makes an integer of it.
 - The bench gate and semver-checks run on hosted runners in pull requests alone.
+
+#### Acceptance on the GTX 650 — 2026-12-28
+
+`f083810` on Windows 10, NVIDIA GeForce GTX 650, driver 475.14, after a review of the code by the
+coordinator. The commit after it only removes the temporary trigger.
+
+- All 23 suites of `tools/native_tests.py` pass without the layer.
+- `leaf`, `textures`, `render`, `admission` and `cube-arrays` pass under synchronization validation,
+  without a report.
+- `cube-arrays` ran its nine tests on the card: it filters across the edges of a cube and takes the
+  level from the derivatives as the tests expect, which lavapipe alone had shown before.
 
 #### Commands for the GTX 650
 
