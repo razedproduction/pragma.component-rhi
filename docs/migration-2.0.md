@@ -668,7 +668,7 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   | the copy of the scene's depth | `RenderPassDepthStencilAttachment::read_only(view)`, pipelines with `depth_write_enabled: false`, and a group with the same texture. Without `VK_EXT_load_store_op_none` only the read of a fragment's own texel is guaranteed |
   | resolve of depth | `Texture2DMS` with `BindingType::Texture { multisampled: true, .. }`, sample type `Depth` or `Float { filterable: false }`, by how the shader declares it |
   | depth from a shader | `SV_DepthLessEqual`, `SV_DepthGreaterEqual` as they are |
-  | halves | `unpackHalf2x16ToFloat(word)` for `f16tof32`, `packHalf2x16(float2)` for `f32tof16` |
+  | halves | `unpackHalf2x16ToFloat(word)` for `f16tof32`, `packHalf2x16(float2)` for `f32tof16`. Where a test job sets `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` for lavapipe, set `LP_NATIVE_VECTOR_WIDTH=128` instead (DECISIONS #99) |
   | layers | `GetDimensions` as it is; the uniform that carried the number can go |
 - **Verify.** `cargo test -p pragma_rhi --test depth --test reads --test capabilities -- --include-ignored`.
 - **Status.** open for renderer.

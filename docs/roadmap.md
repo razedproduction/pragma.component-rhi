@@ -2808,13 +2808,15 @@ naga is neither patched nor forked.
 - Shader mutants: 400,000 with five new seeds, no invalid module from an accepted one.
 - Bench gate against `4a9f477`, three rounds: every measurement in its limit; 0.99 to 1.03 where
   three rounds were run. On hosted runners it runs in a pull request alone.
-- Hosted CI: green, except that `lavapipe (windows-latest)` failed for `f81119d` and `ae5a25a`, see
+- Hosted CI: green on the last code, `855915d` (run 52376722023); what follows it changes documents
+  and removes the trigger for this branch. Before that, `lavapipe (windows-latest)` failed for `f81119d` and `ae5a25a`, see
   "Found on the way". With the new setting `rhi_golden` ran 80 times there, and none failed.
 - Time of hosted jobs, before (`1c81a95`) and with this work: `lavapipe` on Linux 244 and 154 to 253 s,
   on Windows 240 and 215 to 323 s, the last with the eighty runs in it. The longest is Miri: 337 s
-  before, 381 s at `f81119d` and 506 s for the same tests one commit later, so the runner matters more
-  than the work. One of its tests had grown by five cases of multisampled textures; it is two tests now,
-  which run side by side.
+  before, then 381, 506 and 547 s. The work adds 15% to it, about 45 s: eight tests more, and five
+  cases of multisampled textures. The rest is the runner: in the last two runs the tests that this
+  work did not touch took 1.3 to 1.5 times as long as before. The five cases are a test of their
+  own now, so that Miri runs them beside the others.
 
 #### Gaps
 
