@@ -3018,6 +3018,37 @@ The text without a driver. The variable must not be set in an elevated shell, wh
 $env:VK_DRIVER_FILES="C:\missing.json"; $env:VK_ICD_FILENAMES="C:\missing.json"; cargo test -p pragma_rhi --test providers -- --nocapture native_never_falls_back; Remove-Item Env:VK_DRIVER_FILES, Env:VK_ICD_FILENAMES
 ```
 
+#### Accepted on the GTX 650, 2026-12-29
+
+Windows 10, driver 475.14 (Vulkan 1.2.175), validation layer 1.4.370. This covers the twelve gaps and
+the memory limit.
+
+- `aefacfb`: all 26 suites; seven of them (`capabilities`, `depth`, `reads`, `cube-arrays`,
+  `admission`, `textures`, `render`) under synchronization validation without a report; fifty runs of
+  `instances_of_several_threads`, all `ok`. The crash of the loader was not provoked here either.
+- `5b3207e`: all 27 suites, and all 27 again under synchronization validation without a report,
+  `depth-stored` included. At `2f124fb` one test of the leaf had failed on the card: it looked for a
+  mapped buffer on the account of the device. The test was wrong and is repaired.
+- Memory: heap 984 MiB, limit 861 MiB, host limit 4600 MiB, budget 836 MiB as the driver measures it,
+  835 MiB available; 16 MiB more are seen as 16 MiB; a buffer of 320 MiB works; a question costs 4.5 us.
+- Without a driver (`VK_DRIVER_FILES` and `VK_ICD_FILENAMES` at a missing file): "the Native provider
+  found no GPU to use: no Vulkan driver is installed, or no device has Vulkan 1.2, ...".
+- The driver has `VK_EXT_memory_budget` and `depthClamp`, and lacks `load_store_op_none`.
+
+| Small resource (release) | Allocated | Asked for | Made in |
+|---|---|---|---|
+| buffer of 256 B | 256 B | 256 B | 0.156 ms |
+| buffer of 64 KiB | 64 KiB | 64 KiB | 0.150 ms |
+| texture 4x4 | 512 B | 64 B | 0.013 ms |
+| texture 256x256 | 256 KiB | 256 KiB | 0.034 ms |
+
+Rounding loses nothing worth a word. Seven new buffers in a frame cost 1 ms, so a consumer keeps its
+buffers; whether the renderer makes that many while it streams, and its number of allocations at
+`Ultra`, is measured when it uses this version. Shared blocks wait for that.
+
+Not tried on the card: the budget with a game in full screen beside it, a refusal of the driver itself
+(`limit: None`), and whether frames stall between `available()` and the limit.
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
