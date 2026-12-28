@@ -2700,6 +2700,38 @@ Every suite, with windows that open and close:
 python tools/native_tests.py --no-validation --driver "" --jobs 1
 ```
 
+### Gaps found by the renderer: plan — 2026-12-28
+
+Branch `codex/rhi-renderer-gaps` from `4a9f477`. Each gap was looked up in the code first; all twelve
+are there. The plan is additive throughout: every public name below is new, and what changes in
+behaviour turns an error into a success. Where a new field in a plain descriptor would have been the
+obvious form (item 7), it is a separate argument instead, because a program that writes all fields of
+the struct would stop compiling.
+
+| # | Where the gap is | Public API | Native |
+|---|---|---|---|
+| 1 | only `Device::memory_report`, what this device allocated itself | `Adapter::memory() -> AdapterMemory`, `Device::memory_budget() -> Result<MemoryBudget, _>` with `available()` | `VK_EXT_memory_budget` for the heap textures are in; without it an estimate that says so |
+| 2 | `create_shader_module` screens, parses, rewrites and writes on the caller | `Device::{compile,poll,wait}_shader_module`, `PendingShaderModule` | nothing: admission needs no device |
+| 3 | nothing orders the loader's calls of two instances | none | one lock of the process around the calls in which the loader changes or walks its lists of drivers |
+| 4 | twelve colour formats; of the one and two channel ones of WebGPU's core table fourteen are missing | 14 `TextureFormat` variants, `Rg16Float` among them | the same in `TexelFormat` |
+| 5 | the facade's rules are fixed, and the device is asked only when a texture is made | `Device::format_capabilities(format) -> FormatCapabilities` | format features and image format properties |
+| 6 | `submit.rs` and `check_region` refuse every depth format | `copy_texture_to_texture` takes depth formats, any region | both aspects in one region |
+| 7 | the rasterizer state has no clamp | `DeviceFeatures::DEPTH_CLAMP`, `RenderPipelineOptions`, `create_render_pipeline_with`, `compile_render_pipeline_with` | `depthClamp` |
+| 8 | `depth_ops` is required, and an attachment excludes every other use | `depth_ops: None` and `stencil_ops: None` read only | layout `DEPTH_STENCIL_READ_ONLY_OPTIMAL` |
+| 9 | bindings: refused by the native conversion; shaders: rule `multisampled-texture` in the admission | none new: `BindingType::Texture { multisampled: true }` starts to work | view kind and samples checked at the binding; the index of the sample guarded like a coordinate |
+| 10 | naga reads and writes `DepthLess` and `DepthGreater`, but its validator wants the capability `EARLY_DEPTH_TEST`, which both our validators leave out | none | the capability; refused where the shader writes no depth |
+| 11 | naga reads and writes `UnpackHalf2x16`, but its validator wants `SHADER_FLOAT16_IN_FLOAT32`; `f16tof32` of Slang is another matter, it makes 16-bit types | none | the capability |
+| 12 | naga's reader takes the three numbers of an array's size for two; its own representation has the number of layers | none | the read of the third number becomes the query for the layers, before validation |
+
+So 10 to 12 are not limits of naga that only naga can close. What stays outside: the 16-bit types
+behind `f16tof32` (a program calls `unpackHalf2x16ToFloat`), and the size of an array of *storage*
+textures, for which naga's writer makes invalid SPIR-V.
+
+To let a test do without something: `Adapter::without_features(features)`, on every backend, hides
+features that the adapter has. `NullConfig` stays as it is.
+
+Order: 1, 2, 3, then 4 to 12, one commit or more each; the audit of this file's open boxes last.
+
 ## Scope
 
 RHI owns backend-neutral validation, native execution and reusable shader
