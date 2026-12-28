@@ -29,12 +29,12 @@ use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutInfo, BindingResource,
     BindingType, Buffer, BufferDescriptor, BufferInfo, ComputePipeline, ComputePipelineDescriptor,
-    ComputePipelineInfo, Limits, PendingComputePipeline, PendingRenderPipeline, PipelineCacheStats,
-    PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo, RenderPipeline,
-    RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind, RhiError, Sampler,
+    ComputePipelineInfo, DeviceFeatures, Limits, PendingComputePipeline, PendingRenderPipeline,
+    PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo,
+    RenderPipeline, RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind, RhiError, Sampler,
     SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo,
     ShaderStage, Texture, TextureDescriptor, TextureInfo, TextureView, TextureViewDescriptor,
-    TextureViewInfo,
+    TextureViewDimension, TextureViewInfo,
 };
 
 /// Describes a [`Device`].
@@ -419,6 +419,17 @@ impl Device {
         self.backend.allocated()
     }
 
+    /// An error with the features of `needed` this device was created without.
+    fn require(&self, needed: DeviceFeatures) -> Result<(), RhiError> {
+        if self.features.contains(needed) {
+            Ok(())
+        } else {
+            Err(RhiError::UnsupportedFeatures(
+                needed.difference(self.features),
+            ))
+        }
+    }
+
     pub(crate) fn alive(&self) -> Result<(), RhiError> {
         if self.backend.is_lost() {
             Err(RhiError::DeviceLost)
@@ -516,11 +527,7 @@ impl Device {
     /// As [`Self::create_buffer`].
     pub fn create_texture(&mut self, desc: &TextureDescriptor<'_>) -> Result<Texture, RhiError> {
         self.alive()?;
-        if !self.features.contains(desc.format.required_features()) {
-            return Err(RhiError::UnsupportedFeatures(
-                desc.format.required_features().difference(self.features),
-            ));
-        }
+        self.require(desc.format.required_features())?;
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
         let obj = self.backend.create_texture(&info, bytes)?;
@@ -567,7 +574,8 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// The texture handle's errors, then as [`Self::create_buffer`].
+    /// The texture handle's errors, [`RhiError::UnsupportedFeatures`] for an array of cubes on a
+    /// device without [`DeviceFeatures::CUBE_ARRAY_TEXTURES`], then as [`Self::create_buffer`].
     pub fn create_texture_view(
         &mut self,
         texture: Texture,
@@ -581,6 +589,9 @@ impl Device {
             u32::MAX,
         ))?;
         let info = validate_texture_view(texture, &parent.info, desc)?;
+        if info.dimension == TextureViewDimension::CubeArray {
+            self.require(DeviceFeatures::CUBE_ARRAY_TEXTURES)?;
+        }
         self.views.reserve()?;
         let obj = self.backend.create_texture_view(&parent.obj, &info)?;
         let view = self.views.insert(ViewEntry {
@@ -692,13 +703,16 @@ impl Device {
     /// # Errors
     ///
     /// [`RhiError::ShaderRejected`] with the rule that refused the module, [`RhiError::Shader`]
-    /// when naga finds it invalid; otherwise as [`Self::create_buffer`].
+    /// when naga finds it invalid, [`RhiError::UnsupportedFeatures`] when it has an array of cubes
+    /// and the device was created without [`DeviceFeatures::CUBE_ARRAY_TEXTURES`]; otherwise as
+    /// [`Self::create_buffer`].
     pub fn create_shader_module(
         &mut self,
         desc: &ShaderModuleDescriptor<'_>,
     ) -> Result<ShaderModule, RhiError> {
         self.alive()?;
         let parsed = shader::parse(desc.source, self.backend.native())?;
+        self.require(parsed.required_features())?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
         let obj = self.backend.create_shader_module(desc.source, &parsed)?;

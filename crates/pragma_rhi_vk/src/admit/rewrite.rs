@@ -244,12 +244,17 @@ fn check_type(ty: &TypeInner) -> Result<(), Rejection> {
             ..
         }
         | TypeInner::Image {
-            dim: naga::ImageDimension::Cube | naga::ImageDimension::D3,
+            dim: naga::ImageDimension::D3,
             arrayed: true,
             ..
+        }
+        | TypeInner::Image {
+            dim: naga::ImageDimension::Cube,
+            arrayed: true,
+            class: naga::ImageClass::Storage { .. },
         } => refuse(
             "texture-dimension",
-            "a one-dimensional texture, or an array of cube or 3D textures",
+            "a one-dimensional texture, an array of 3D textures, or a storage array of cubes",
         ),
         TypeInner::Image { class, .. } => match class {
             naga::ImageClass::Sampled { multi: true, .. }

@@ -346,8 +346,8 @@ fn loop_exits(words: &[u32]) -> Result<(), RhiError> {
 #[cfg(feature = "native")]
 const fn capability(value: u32) -> Option<&'static str> {
     Some(match value {
-        // Matrix, Shader, ImageQuery, DerivativeControl, DrawParameters.
-        0 | 1 | 50 | 51 | 4427 => return None,
+        // Matrix, Shader, SampledCubeArray, ImageQuery, DerivativeControl, DrawParameters.
+        0 | 1 | 45 | 50 | 51 | 4427 => return None,
         5 => "linkage",
         // Float16, Float64, Int64, Int64Atomics, Int16, Int8, and 16 and 8 bit storage.
         9..=12 | 22 | 39 | 4433..=4436 | 4448..=4450 => "scalar-width",
@@ -491,8 +491,10 @@ mod tests {
             _ => "accepted",
         };
         assert_eq!(rule(&[&[17, 1], &[17, 4427]]), "accepted");
-        // Geometry, Sampled1D, SampledCubeArray, SampleRateShading and one nobody assigned.
-        for value in [2, 43, 45, 35, u32::MAX] {
+        // SampledCubeArray.
+        assert_eq!(rule(&[&[17, 1], &[17, 45]]), "accepted");
+        // Geometry, ImageCubeArray, Sampled1D, Image1D, SampleRateShading and one nobody assigned.
+        for value in [2, 34, 43, 44, 35, u32::MAX] {
             assert_eq!(rule(&[&[17, value]]), "capability", "{value}");
         }
         for (rules, values) in [

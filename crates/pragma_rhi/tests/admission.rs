@@ -277,7 +277,7 @@ fn native_names_the_rule() -> Result {
         "formatless_image" "formatless-storage-image",
         "multisampled" "multisampled-texture",
         "one_dimensional" "capability",
-        "cube_array" "texture-dimension",
+        "storage_cube_array" "capability",
         "image_atomic" "image-atomic",
         "vertex_write" "graphics-storage",
         "loop_exit" "loop-exit",

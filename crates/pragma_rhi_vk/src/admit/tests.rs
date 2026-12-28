@@ -184,13 +184,6 @@ fn each_rule_refuses() {
             ),
         ),
         (
-            "texture-dimension",
-            compute(
-                "@group(0) @binding(0) var t: texture_cube_array<f32>;",
-                "let n = textureNumLayers(t);",
-            ),
-        ),
-        (
             "graphics-workgroup",
             "var<workgroup> w: u32; @fragment fn main() { w = 1u; }".into(),
         ),
@@ -321,6 +314,41 @@ fn hand_built_modules_are_refused() {
         },
     );
     assert_eq!(refused(&module), "type");
+    // What stays refused around arrays of cubes (DECISIONS.md #87).
+    let (cube, solid) = (naga::ImageDimension::Cube, naga::ImageDimension::D3);
+    let sampled = |multi| naga::ImageClass::Sampled {
+        kind: naga::ScalarKind::Float,
+        multi,
+    };
+    let stored = naga::ImageClass::Storage {
+        format: naga::StorageFormat::Rgba8Unorm,
+        access: naga::StorageAccess::STORE,
+    };
+    for (dim, class, rule) in [
+        (cube, stored, "texture-dimension"),
+        (cube, sampled(true), "multisampled-texture"),
+        (
+            cube,
+            naga::ImageClass::Depth { multi: true },
+            "multisampled-texture",
+        ),
+        (solid, sampled(false), "texture-dimension"),
+        (solid, stored, "texture-dimension"),
+        (
+            naga::ImageDimension::D1,
+            sampled(false),
+            "texture-dimension",
+        ),
+    ] {
+        let mut module = base.clone();
+        let inner = naga::TypeInner::Image {
+            dim,
+            arrayed: true,
+            class,
+        };
+        global(&mut module, naga::AddressSpace::Handle, inner);
+        assert_eq!(refused(&module), rule, "{dim:?} {class:?}");
+    }
     // Elements closer to each other than their size, and an offset whose end overflows.
     let source = "struct S { a: vec4u, b: u32 }
          @group(0) @binding(0) var<storage, read_write> o: array<S>;
@@ -654,6 +682,65 @@ fn the_interface_is_reflected() {
         ]
     );
     assert_eq!(view.samplings, [((0, 0), (0, 1)), ((0, 2), (0, 3))]);
+}
+
+/// Every way to sample an array of cubes is admitted (DECISIONS.md #87), and only a module that
+/// has one needs the device feature. naga writes every type for every stage of a module.
+#[test]
+fn arrays_of_cubes_are_sampled() {
+    let globals = "@group(0) @binding(0) var t: texture_cube_array<f32>;
+         @group(0) @binding(1) var s: sampler;
+         @group(0) @binding(2) var d: texture_depth_cube_array;
+         @group(0) @binding(3) var c: sampler_comparison;";
+    let source = format!(
+        "{globals}
+         @group(0) @binding(5) var<storage, read_write> o: array<vec4f>;
+         @fragment fn pixel(@location(0) at: vec3f, @location(1) @interpolate(flat) i: u32)
+             -> @location(0) vec4f {{
+             return textureSample(t, s, at, i) + textureSampleBias(t, s, at, i, 1.0)
+                 + textureSampleCompare(d, c, at, i, 0.5);
+         }}
+         @compute @workgroup_size(1) fn kernel(@builtin(global_invocation_id) id: vec3u) {{
+             let at = vec3f(id);
+             o[0] = textureSampleLevel(t, s, at, id.x, 1.5)
+                 + textureSampleGrad(t, s, at, id.x, at, at)
+                 + textureGather(1, t, s, at, id.x)
+                 + textureSampleCompareLevel(d, c, at, id.x, 0.5);
+             o[1] = vec4f(vec4u(textureDimensions(t, 1), textureNumLayers(t), textureNumLevels(t)));
+         }}"
+    );
+    let module = admit(&source);
+    for (stage, name) in [
+        (ModuleStage::Fragment, "pixel"),
+        (ModuleStage::Compute, "kernel"),
+    ] {
+        let stage = module.entry(stage, name).unwrap();
+        assert!(stage.view().cube_arrays, "{name}");
+        assert_eq!(
+            stage
+                .code()
+                .windows(2)
+                .filter(|w| **w == [(2 << 16) | 17, 45])
+                .count(),
+            1
+        );
+        let texture = |sample| Access::Texture {
+            view: ViewKind::CubeArray,
+            sample,
+        };
+        let found: Vec<_> = stage.view().slots.iter().map(|s| s.access).collect();
+        assert_eq!(found[0], texture(SampleKind::Float));
+        assert_eq!(found[2], texture(SampleKind::Depth));
+    }
+    let single = admit(
+        "@group(0) @binding(0) var t: texture_cube<f32>;
+         @group(0) @binding(1) var s: sampler;
+         @fragment fn main(@location(0) at: vec3f) -> @location(0) vec4f {
+             return textureSample(t, s, at);
+         }",
+    );
+    let single = single.entry(ModuleStage::Fragment, "main").unwrap();
+    assert!(!single.view().cube_arrays);
 }
 
 /// The corrections of `finish` and the guards of `rewrite` exist because naga's writer leaves

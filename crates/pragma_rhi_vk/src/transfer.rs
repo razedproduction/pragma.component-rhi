@@ -357,6 +357,12 @@ impl Adapter {
     pub fn compression(&self) -> texture::Compression {
         texture::Compression::new(self.compression.0, self.compression.1)
     }
+    /// Whether this adapter has arrays of cube maps (`imageCubeArray`), which every device of
+    /// it then enables. Without it their views and the pipelines that sample them are
+    /// [`Error::Unavailable`].
+    pub fn cube_arrays(&self) -> bool {
+        self.cube_array
+    }
     /// Create an independent headless device.
     pub fn open(&self) -> Result<Device, Error> {
         self.open_with_tiles(TileFeatures::default())
@@ -471,9 +477,7 @@ impl Adapter {
             dispatch: Default::default(),
             staging: Default::default(),
         };
-        d.dispatch
-            .textures
-            .enable(compressed, self.anisotropy, self.cube_array);
+        d.dispatch.textures.enable(compressed, self.anisotropy);
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let sem = vk::SemaphoreCreateInfo::default().push_next(&mut kind);

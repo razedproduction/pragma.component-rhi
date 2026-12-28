@@ -1334,6 +1334,7 @@ impl Device {
         }
         if (interface.draw_parameters && !self.adapter.draw_parameters)
             || (interface.robust_images && !self.adapter.robust_images)
+            || (interface.cube_arrays && !self.adapter.cube_array)
         {
             return Err(Error::Unavailable);
         }

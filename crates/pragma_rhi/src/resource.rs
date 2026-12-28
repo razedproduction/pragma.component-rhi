@@ -762,7 +762,8 @@ pub enum TextureViewDimension {
     D2Array,
     /// Six layers of a square 2D texture as a cube.
     Cube,
-    /// A multiple of six layers of a square 2D texture as an array of cubes.
+    /// A multiple of six layers of a square 2D texture as an array of cubes; needs
+    /// [`DeviceFeatures::CUBE_ARRAY_TEXTURES`](crate::DeviceFeatures::CUBE_ARRAY_TEXTURES).
     CubeArray,
     /// A 3D texture.
     D3,
