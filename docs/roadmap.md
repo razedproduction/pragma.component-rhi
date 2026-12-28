@@ -2945,8 +2945,8 @@ second try and its poll happen only after a failure.
   `depth-stored`, on the hosted runner, and so is 1.4.370 on the GTX 650, whose driver 475.14 lacks the
   extension. So the layers differ, not the devices. The runner stays strict. A silent layer is
   no guarantee; the specification gives one for the fragment's own texel only.
-- **The layer 1.3.275 crashes with threads.** `instances_of_several_threads` died twice here with
-  `SIGSEGV` under the validation layer, once in 47 runs of a loop. The dump shows the layer's own code
+- **The layer 1.3.275 crashes with threads.** `instances_of_several_threads` died three times here
+  with `SIGSEGV` under the validation layer, twice of them in 247 runs of a loop. The dump shows the layer's own code
   below `vkDestroyDescriptorPool`, on a device that one thread alone uses, while two other threads
   destroyed or used devices of theirs. Without the layer 44 runs passed. It is not the crash of
   #89, which was in the loader, and nothing was changed for it.
