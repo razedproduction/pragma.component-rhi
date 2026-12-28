@@ -479,6 +479,8 @@ pub(crate) enum AdapterInner {
 pub struct Adapter {
     info: AdapterInfo,
     limits: Limits,
+    /// What [`Adapter::without_features`] took away.
+    hidden: DeviceFeatures,
     pub(crate) inner: AdapterInner,
 }
 
@@ -507,6 +509,9 @@ bitflags::bitflags! {
         /// that sample one (`TextureCubeArray` in Slang). Without it both are
         /// [`RhiError::UnsupportedFeatures`].
         const CUBE_ARRAY_TEXTURES = 32;
+        /// Render pipelines that clamp depth instead of clipping
+        /// ([`RenderPipelineOptions::depth_clamp`](crate::RenderPipelineOptions::depth_clamp)).
+        const DEPTH_CLAMP = 64;
         /// BC1 RGBA UNORM for the integer probe only. No general BC support.
         #[cfg(feature="native")]
         const TILE_BC1 = 4;
@@ -531,7 +536,7 @@ impl Adapter {
     /// Optional capabilities this adapter can enable. Null stores opaque blocks for both families.
     #[must_use]
     pub fn features(&self) -> DeviceFeatures {
-        match &self.inner {
+        let has = match &self.inner {
             #[cfg(feature = "native")]
             AdapterInner::Native(a) => {
                 let tiles = a.tile_features();
@@ -546,10 +551,30 @@ impl Adapter {
                     a.timestamp_period_ns().is_some(),
                 );
                 flags.set(DeviceFeatures::CUBE_ARRAY_TEXTURES, a.cube_arrays());
+                flags.set(DeviceFeatures::DEPTH_CLAMP, a.depth_clamp());
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),
-        }
+        };
+        has.difference(self.hidden)
+    }
+
+    /// The adapter as if it had none of `features`: for a test, or a run on a good card, of what
+    /// a program does without them. It works on every backend.
+    ///
+    /// ```
+    /// use pragma_rhi::*;
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let old = adapter.without_features(DeviceFeatures::DEPTH_CLAMP);
+    /// assert!(!old.features().contains(DeviceFeatures::DEPTH_CLAMP));
+    /// let asked = old.request_device_with_features(&DeviceDescriptor::default(), DeviceFeatures::DEPTH_CLAMP);
+    /// assert!(matches!(asked, Err(RhiError::UnsupportedFeatures(DeviceFeatures::DEPTH_CLAMP))));
+    /// ```
+    #[must_use]
+    pub fn without_features(&self, features: DeviceFeatures) -> Self {
+        let mut adapter = self.clone();
+        adapter.hidden |= features;
+        adapter
     }
 
     #[cfg(feature = "native")]
@@ -571,6 +596,7 @@ impl Adapter {
                 backend: Backend::Vulkan,
             },
             limits: Limits::from_native(&adapter.limits()),
+            hidden: DeviceFeatures::empty(),
             inner: AdapterInner::Native(Box::new(adapter)),
         }
     }
@@ -585,6 +611,7 @@ impl Adapter {
                 backend: Backend::Null,
             },
             limits: config.limits,
+            hidden: DeviceFeatures::empty(),
             inner: AdapterInner::Null(config),
         }
     }

@@ -158,6 +158,7 @@ pub struct Adapter {
     compression: (bool, bool),
     anisotropy: bool,
     cube_array: bool,
+    depth_clamp: bool,
     draw_parameters: bool,
     /// Full 32-bit indices, per-target blending, depth bias clamping.
     full_index: bool,
@@ -165,6 +166,8 @@ pub struct Adapter {
     bias_clamp: bool,
     /// The driver tells what is left of its memory (`VK_EXT_memory_budget`).
     memory_budget: bool,
+    /// The extension with a store operation that writes nothing, if there is one.
+    store_none: Option<&'static std::ffi::CStr>,
     wave: bool,
     robust: bool,
     /// Texel loads outside an image read zero by themselves (`robustImageAccess`).
@@ -282,6 +285,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
         let robust = features.features.robust_buffer_access != 0;
         let anisotropy = features.features.sampler_anisotropy != 0;
         let cube_array = features.features.image_cube_array != 0;
+        let depth_clamp = features.features.depth_clamp != 0;
         let full_index = features.features.full_draw_index_uint32 != 0;
         let independent_blend = features.features.independent_blend != 0;
         let bias_clamp = features.features.depth_bias_clamp != 0;
@@ -295,11 +299,18 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 compression,
                 anisotropy,
                 cube_array,
+                depth_clamp,
                 draw_parameters: draw.shader_draw_parameters != 0,
                 full_index,
                 independent_blend,
                 bias_clamp,
                 memory_budget: has(ash::ext::memory_budget::NAME),
+                store_none: [
+                    ash::ext::load_store_op_none::NAME,
+                    ash::khr::load_store_op_none::NAME,
+                ]
+                .into_iter()
+                .find(|name| has(name)),
                 robust,
                 robust_images: images.robust_image_access != 0,
                 wave: subgroup
@@ -372,6 +383,11 @@ impl Adapter {
     pub fn cube_arrays(&self) -> bool {
         self.cube_array
     }
+    /// Whether pipelines of this adapter's devices can clamp depth instead of clipping
+    /// (`depthClamp`). Without it a pipeline that asks for it is [`Error::Unavailable`].
+    pub fn depth_clamp(&self) -> bool {
+        self.depth_clamp
+    }
     /// Create an independent headless device.
     pub fn open(&self) -> Result<Device, Error> {
         self.open_with_tiles(TileFeatures::default())
@@ -424,6 +440,7 @@ impl Adapter {
             .texture_compression_astc_ldr(compressed.astc)
             .sampler_anisotropy(self.anisotropy)
             .image_cube_array(self.cube_array)
+            .depth_clamp(self.depth_clamp)
             .full_draw_index_uint32(self.full_index)
             .independent_blend(self.independent_blend)
             .depth_bias_clamp(self.bias_clamp)
@@ -437,6 +454,9 @@ impl Adapter {
         }
         if self.robust_images {
             extensions.push(ash::ext::image_robustness::NAME.as_ptr());
+        }
+        if let Some(name) = self.store_none {
+            extensions.push(name.as_ptr());
         }
         if self.memory_budget {
             extensions.push(ash::ext::memory_budget::NAME.as_ptr());

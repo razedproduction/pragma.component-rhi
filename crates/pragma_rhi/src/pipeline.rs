@@ -1021,6 +1021,42 @@ pub struct PipelineCacheStats {
 // ---------------------------------------------------------------------------------------------
 // Cache keys (internal)
 
+/// State of a render pipeline that needs an optional feature of the device; for
+/// [`Device::create_render_pipeline_with`](crate::Device::create_render_pipeline_with). The
+/// default is what a pipeline without options has.
+///
+/// ```
+/// use pragma_rhi::RenderPipelineOptions;
+/// let options = RenderPipelineOptions::default().with_depth_clamp(true);
+/// assert!(options.depth_clamp && !RenderPipelineOptions::default().depth_clamp);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct RenderPipelineOptions {
+    /// Keeps what lies before the near plane or behind the far plane, with its depth clamped to
+    /// the depth range of the viewport, instead of clipping it away: a shadow map keeps casters
+    /// between the light and its volume. Needs
+    /// [`DeviceFeatures::DEPTH_CLAMP`](crate::DeviceFeatures::DEPTH_CLAMP).
+    pub depth_clamp: bool,
+}
+
+impl RenderPipelineOptions {
+    /// Sets [`Self::depth_clamp`].
+    #[must_use]
+    pub const fn with_depth_clamp(mut self, depth_clamp: bool) -> Self {
+        self.depth_clamp = depth_clamp;
+        self
+    }
+
+    pub(crate) const fn required_features(&self) -> crate::DeviceFeatures {
+        if self.depth_clamp {
+            crate::DeviceFeatures::DEPTH_CLAMP
+        } else {
+            crate::DeviceFeatures::empty()
+        }
+    }
+}
+
 /// Everything a compiled pipeline depends on, owned: equal keys compile to equal pipelines.
 /// Shader modules and pipeline layouts are named by serials that are never reused on a device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1032,6 +1068,7 @@ pub(crate) struct RenderKey {
     pub(crate) depth_stencil: Option<DepthStencilKey>,
     pub(crate) multisample: MultisampleState,
     pub(crate) fragment: Option<FragmentKey>,
+    pub(crate) options: RenderPipelineOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1064,7 +1101,20 @@ pub(crate) struct DepthStencilKey {
     pub(crate) bias_clamp: u32,
 }
 
-impl DepthStencilKey {}
+impl DepthStencilKey {
+    fn writes(&self) -> bool {
+        let keeps = |face: &StencilFaceState| {
+            [face.fail_op, face.depth_fail_op, face.pass_op]
+                .iter()
+                .all(|op| *op == StencilOperation::Keep)
+        };
+        let stencil = &self.stencil;
+        self.depth_write_enabled
+            || (self.format.has_stencil()
+                && stencil.write_mask != 0
+                && !(keeps(&stencil.front) && keeps(&stencil.back)))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FragmentKey {
@@ -1118,6 +1168,8 @@ pub(crate) struct PipelineMeta {
     pub(crate) strip_index_format: Option<IndexFormat>,
     /// Whether the topology is a strip, which makes that format required by indexed draws.
     pub(crate) strip: bool,
+    /// Whether the depth and stencil state can change its attachment.
+    pub(crate) writes_depth_stencil: bool,
 }
 
 /// The buffer bindings of `entries` whose layout entry has no `min_binding_size`.
@@ -1186,6 +1238,10 @@ impl RenderKey {
                 .collect(),
             strip_index_format: self.primitive.strip_index_format,
             strip: self.primitive.topology.is_strip(),
+            writes_depth_stencil: self
+                .depth_stencil
+                .as_ref()
+                .is_some_and(DepthStencilKey::writes),
         }
     }
 }
@@ -1218,6 +1274,7 @@ fn mismatch(stage: ShaderStage, message: String) -> RhiError {
 /// Validates a render pipeline; returns its cache key and properties.
 pub(crate) fn validate_render(
     desc: &RenderPipelineDescriptor<'_>,
+    options: &RenderPipelineOptions,
     layout_serial: u64,
     groups: &[&[BindGroupLayoutEntry]],
     vertex: Stage<'_>,
@@ -1294,6 +1351,7 @@ pub(crate) fn validate_render(
         depth_stencil,
         multisample,
         fragment: fragment_key,
+        options: *options,
     };
     Ok((key, info))
 }
@@ -1894,6 +1952,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         let fragment = parsed.entry_point(ShaderStage::Fragment, None).unwrap();
         validate_render(
             desc,
+            &RenderPipelineOptions::default(),
             7,
             &[group],
             Stage {

@@ -375,6 +375,8 @@ pub struct RenderPipelineSpec<'a> {
     pub sample_mask: u32,
     /// Coverage from the first output's alpha.
     pub alpha_to_coverage: bool,
+    /// Whether depth outside the viewport's range is clamped instead of clipped.
+    pub depth_clamp: bool,
 }
 
 impl RenderPipelineSpec<'_> {
@@ -394,6 +396,7 @@ impl RenderPipelineSpec<'_> {
             samples: 1,
             sample_mask: u32::MAX,
             alpha_to_coverage: false,
+            depth_clamp: false,
         }
     }
 }
@@ -453,6 +456,11 @@ impl DepthAttachmentSpec {
             stencil: None,
         }
     }
+
+    /// Whether the pass changes neither aspect. Its shaders may then read the texture.
+    const fn read_only(&self) -> bool {
+        self.depth.is_none() && self.stencil.is_none()
+    }
 }
 
 /// The attachments of one render pass.
@@ -486,6 +494,7 @@ struct PipelineKey {
     samples: u32,
     sample_mask: u32,
     alpha_to_coverage: bool,
+    depth_clamp: bool,
 }
 
 /// The formats and sample count a pipeline and a pass must share.
@@ -510,8 +519,8 @@ type ColorKey = (vk::Format, bool, bool, bool);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PassKey {
     colors: [Option<ColorKey>; MAX_COLOR],
-    /// Format, then depth clears and stores, stencil clears and stores.
-    depth: Option<(vk::Format, [bool; 4])>,
+    /// Format, then depth clears and stores, stencil clears and stores, read only.
+    depth: Option<(vk::Format, [bool; 5])>,
     samples: u32,
 }
 
@@ -954,7 +963,7 @@ impl Device {
     ) -> Result<(u64, Option<PipelineJob>), Error> {
         // Vertex and index ranges are bounded against the buffers as far as the CPU sees
         // them; index values are covered only by the device's robust access.
-        if !self.adapter.robust {
+        if !self.adapter.robust || (spec.depth_clamp && !self.adapter.depth_clamp) {
             return Err(Error::Unavailable);
         }
         self.dispatch.check_named_layout(spec.layout)?;
@@ -982,6 +991,7 @@ impl Device {
             samples: spec.samples,
             sample_mask: spec.sample_mask,
             alpha_to_coverage: spec.alpha_to_coverage,
+            depth_clamp: spec.depth_clamp,
         };
         let state = &mut self.dispatch.render;
         if let Some(id) = state.pipeline_keys.get(&key).copied()
@@ -1216,6 +1226,7 @@ impl Device {
         let mut views = [None; MAX_COLOR * 2 + 1];
         let mut extent = None;
         let mut attached = Attached::default();
+        let read_only = spec.depth.is_some_and(|depth| depth.read_only());
         let mut add = |view: u64, depth: bool| -> Result<(vk::Format, u32), Error> {
             let target = textures.target(view)?;
             if !target.usage.attachment
@@ -1229,7 +1240,11 @@ impl Device {
                 return Err(BAD);
             }
             extent = Some(target.extent);
-            attached.push(target.texture, target.mips.start, target.layers.start)?;
+            // What is only read is in the layout shaders read it in, and only one attachment of
+            // a pass has a depth format.
+            if !(depth && read_only) {
+                attached.push(target.texture, target.mips.start, target.layers.start)?;
+            }
             Ok((target.raw_format, target.samples))
         };
         let same = |samples: &mut u32, n: u32| -> Result<(), Error> {
@@ -1287,7 +1302,7 @@ impl Device {
             let [sc, ss] = depth
                 .stencil
                 .map_or([false, stencil], |s| [s.clear.is_some(), s.store]);
-            pass.depth = Some((format, [dc, ds, sc, ss]));
+            pass.depth = Some((format, [dc, ds, sc, ss, depth.read_only()]));
             *views.last_mut().ok_or(BAD)? = Some(depth.view);
             depth_format = Some(format);
         }
@@ -1525,7 +1540,7 @@ impl Device {
                     .passes
                     .try_reserve(1)
                     .map_err(|_| Error::Memory(0))?;
-                let raw = create_pass(&self.raw, &planned.pass)?;
+                let raw = create_pass(&self.raw, &planned.pass, self.adapter.store_none.is_some())?;
                 self.dispatch.render.passes.insert(
                     planned.pass,
                     Cached {
@@ -1666,10 +1681,23 @@ impl Device {
     }
 }
 
+const fn depth_layout(read_only: bool) -> vk::ImageLayout {
+    if read_only {
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    } else {
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    }
+}
+
 /// One subpass over the attachments of `key`. The stream's own barriers order it, so it
 /// declares no dependencies and moves no layouts.
+///
+/// Shaders may read a read-only depth attachment while the pass goes on, and a store operation
+/// counts as a write even there. `store_none` says that the device has the one that does not
+/// (`VK_EXT_load_store_op_none`). Without it the values are stored as they were loaded, which
+/// Vulkan calls free of races for a fragment that reads the texel of its own pixel.
 #[allow(unsafe_code)]
-fn create_pass(r: &ash::Device, key: &PassKey) -> Result<vk::RenderPass, Error> {
+fn create_pass(r: &ash::Device, key: &PassKey, store_none: bool) -> Result<vk::RenderPass, Error> {
     use vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout};
     let load = |clear| if clear { Load::CLEAR } else { Load::LOAD };
     let store = |keep| if keep { Store::STORE } else { Store::DONT_CARE };
@@ -1711,9 +1739,26 @@ fn create_pass(r: &ash::Device, key: &PassKey) -> Result<vk::RenderPass, Error> 
             attachments.push(plain(*format, vk::SampleCountFlags::TYPE_1, color));
         }
     }
-    let depth_layout = Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     let mut depth = None;
-    if let Some((format, [depth_clear, depth_store, stencil_clear, stencil_store])) = key.depth {
+    if let Some((
+        format,
+        [
+            depth_clear,
+            depth_store,
+            stencil_clear,
+            stencil_store,
+            read_only,
+        ],
+    )) = key.depth
+    {
+        let depth_layout = depth_layout(read_only);
+        let store = |keep| {
+            if read_only && store_none {
+                Store::NONE
+            } else {
+                store(keep)
+            }
+        };
         depth = Some(
             vk::AttachmentReference::default()
                 .attachment(next(&attachments)?)
@@ -1804,6 +1849,7 @@ impl Recipe {
             .scissor_count(1);
         let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
             .line_width(1.0)
+            .depth_clamp_enable(spec.depth_clamp)
             .front_face(if spec.clockwise {
                 vk::FrontFace::CLOCKWISE
             } else {
@@ -1878,7 +1924,7 @@ impl Recipe {
             spec.vertex.name(),
             spec.fragment.as_ref().map_or(c"main", StageModule::name),
         ];
-        let pass = create_pass(r, &compatible_key(&self.signature))?;
+        let pass = create_pass(r, &compatible_key(&self.signature), false)?;
         let mut modules = [vk::ShaderModule::null(); 2];
         // SAFETY: the words are reviewed registry binaries, or were written by the admission
         // from validated modules with their bounds checks (never the caller's); their stage,
@@ -2052,7 +2098,7 @@ fn compatible_key(signature: &Signature) -> PassKey {
             .map(|f| f.map(|format| (format, false, true, false))),
         depth: signature
             .depth
-            .map(|format| (format, [false, true, false, true])),
+            .map(|format| (format, [false, true, false, true, false])),
         samples: signature.samples,
     }
 }
@@ -2183,15 +2229,9 @@ impl Device {
                             // The tracked layouts left the device for this recording.
                             let view = textures.view(view)?;
                             let (texture, (mips, layers)) = (view.texture, view.ranges());
-                            recorder.prepare(
-                                textures,
-                                zero,
-                                texture,
-                                mips,
-                                layers,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                false,
-                            )?;
+                            let layout = textures.spec(texture)?.read_layout();
+                            recorder
+                                .prepare(textures, zero, texture, mips, layers, layout, false)?;
                         }
                     }
                 }
@@ -2223,7 +2263,7 @@ impl Device {
         let mut attach = |view: u64, overwrites: bool| -> Result<TexelFormat, Error> {
             let target = textures.target(view)?;
             let layout = if target.format.has_depth() {
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                depth_layout(spec.depth.is_some_and(|depth| depth.read_only()))
             } else {
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
             };

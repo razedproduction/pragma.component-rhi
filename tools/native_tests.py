@@ -71,6 +71,8 @@ SUITES = {
     # What the device has and what is left of it, printed for a person too (#88, #91).
     "capabilities": (FACADE, "capabilities", ALL + ONE,
                      ["memory: heap=", "format table:"]),
+    # Copies of a part, depth clamp and attachments that are only read (#92 to #94).
+    "depth": (FACADE, "depth", ALL + ONE, []),
     "limits": (FACADE, "limits", ALL + ONE, []),
     "empty-groups": (FACADE, "empty_groups", ALL + ONE, []),
     "object-cost": (FACADE, "object_cost", ALL + ONE, ["expected variant=change"]),

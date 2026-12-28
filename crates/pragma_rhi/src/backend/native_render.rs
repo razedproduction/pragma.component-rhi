@@ -200,6 +200,7 @@ pub(super) fn pipeline(
     });
     spec.samples = key.multisample.count;
     spec.sample_mask = u32::try_from(key.multisample.mask & u64::from(u32::MAX)).unwrap_or(0);
+    spec.depth_clamp = key.options.depth_clamp;
     spec.alpha_to_coverage = key.multisample.alpha_to_coverage_enabled;
     d.begin_render_pipeline(&spec).map_err(native_error)
 }

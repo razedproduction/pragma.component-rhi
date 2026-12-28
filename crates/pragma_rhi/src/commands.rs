@@ -232,11 +232,49 @@ impl RenderPassColorAttachment {
 pub struct RenderPassDepthStencilAttachment {
     /// A view of one mip level and one layer of a texture with a depth format.
     pub view: TextureView,
-    /// The depth operations; required, since every depth format has depth. A clear value is
-    /// in `0.0..=1.0`.
+    /// The depth operations. A clear value is in `0.0..=1.0`.
+    ///
+    /// `None`, with `stencil_ops` `None` too, makes the whole attachment read only: the pass tests
+    /// against what is there and changes nothing, and its shaders may read the same texture. A
+    /// pipeline of such a pass writes neither depth nor stencil.
     pub depth_ops: Option<Operations<f32>>,
-    /// The stencil operations; required exactly when the format has stencil.
+    /// The stencil operations; required exactly when the format has stencil, unless the
+    /// attachment is read only.
     pub stencil_ops: Option<Operations<u32>>,
+}
+
+impl RenderPassDepthStencilAttachment {
+    /// An attachment that the pass only reads.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// # let depth = device.create_texture(&TextureDescriptor {
+    /// #     size: Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+    /// #     format: TextureFormat::Depth32Float,
+    /// #     usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+    /// #     ..TextureDescriptor::default()
+    /// # })?;
+    /// # let view = device.create_texture_view(depth, &TextureViewDescriptor::default())?;
+    /// // Soft particles: tested against the depth of the scene, which their shader reads as well.
+    /// let mut encoder = CommandEncoder::new(Some("particles"));
+    /// encoder.begin_render_pass(&RenderPassDescriptor {
+    ///     label: Some("particles"),
+    ///     color_attachments: &[],
+    ///     depth_stencil_attachment: Some(RenderPassDepthStencilAttachment::read_only(view)),
+    /// });
+    /// device.submit([encoder.finish()])?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[must_use]
+    pub const fn read_only(view: TextureView) -> Self {
+        Self {
+            view,
+            depth_ops: None,
+            stencil_ops: None,
+        }
+    }
 }
 
 /// Describes a render pass.
@@ -396,7 +434,7 @@ pub struct TexelCopyBufferInfo {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TexelCopyTextureInfo {
-    /// The texture; single-sampled, with a color format.
+    /// The texture; single-sampled. A depth format is copied only between textures.
     pub texture: Texture,
     /// The mip level.
     pub mip_level: u32,
@@ -809,7 +847,8 @@ impl CommandEncoder {
     }
 
     /// Copies a region between two textures of the same format; within one texture the
-    /// regions must not overlap.
+    /// regions must not overlap. This is the only copy of a depth format, and it takes depth and
+    /// stencil together.
     pub fn copy_texture_to_texture(
         &mut self,
         src: TexelCopyTextureInfo,

@@ -319,6 +319,16 @@ pub struct TextureSpec {
 }
 
 impl TextureSpec {
+    /// The layout shaders sample the texture in. For a depth attachment it is one that a pass can
+    /// also test against, since a descriptor names the layout long before a pass does.
+    pub(super) const fn read_layout(&self) -> vk::ImageLayout {
+        if self.format.has_depth() && self.usage.attachment {
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        }
+    }
+
     /// A texture description.
     pub const fn new(
         kind: ImageKind,
@@ -720,6 +730,14 @@ impl State {
         self.images
             .get(&id)
             .map(|i| i.filterable)
+            .ok_or(Error::ForeignOwner)
+    }
+
+    /// The Vulkan format a texture was given.
+    fn raw_format(&self, id: u64) -> Result<vk::Format, Error> {
+        self.images
+            .get(&id)
+            .map(|i| i.format)
             .ok_or(Error::ForeignOwner)
     }
 
@@ -1317,9 +1335,9 @@ const LAYOUT: Error = Error::Texture("a buffer layout does not fit the copy");
 /// Checks that a region is block aligned and inside its mip, whose size is rounded up to
 /// whole blocks.
 fn check_region(spec: &TextureSpec, at: TexturePoint, size: [u32; 3]) -> Result<(), Error> {
-    if at.mip >= spec.mips || size.contains(&0) || spec.samples != 1 || spec.format.has_depth() {
+    if at.mip >= spec.mips || size.contains(&0) || spec.samples != 1 {
         return Err(Error::Texture(
-            "a copy of a missing mip, an empty size, or a depth or multisampled texture",
+            "a copy of a missing mip, an empty size, or a multisampled texture",
         ));
     }
     let side = spec.format.block_side();
@@ -1429,7 +1447,7 @@ fn image_region(
     };
     let volume = src.kind == ImageKind::D3;
     let subresource = |mip, layers: Range<u32>| vk::ImageSubresourceLayers {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
+        aspect_mask: src.format.aspects(),
         mip_level: mip,
         base_array_layer: layers.start,
         layer_count: layers.end.saturating_sub(layers.start),
@@ -1546,6 +1564,9 @@ impl Device {
                     return Err(Error::Texture("the texture lacks the copy usage"));
                 }
                 check_region(spec, at, size)?;
+                if spec.format.has_depth() {
+                    return Err(Error::Texture("a depth texture copied through a buffer"));
+                }
                 let buffer = self.get(buffer)?;
                 if buffer_end(spec, layout, size).is_none_or(|end| end > buffer.size) {
                     return Err(LAYOUT);
@@ -1562,6 +1583,10 @@ impl Device {
                     return Err(Error::Texture(
                         "textures of different formats or dimensions, or without the copy usage",
                     ));
+                }
+                // One facade format may be two Vulkan formats.
+                if textures.raw_format(from.texture)? != textures.raw_format(to.texture)? {
+                    return Err(Error::Texture("depth textures of different layouts"));
                 }
                 check_region(src, from, size)?;
                 check_region(dst, to, size)?;

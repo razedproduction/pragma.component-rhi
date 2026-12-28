@@ -1766,7 +1766,7 @@ impl Device {
                 if sample == SampleKind::Float && !textures.filterable(bound.texture)? {
                     return Err(Error::Texture("the device cannot filter this format"));
                 }
-                Ok(image(bound.raw, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
+                Ok(image(bound.raw, spec.read_layout()))
             }
             (BindingKind::StorageTexture { view, format }, GroupResource::View(id)) => {
                 let bound = textures.view(id)?;
@@ -1959,13 +1959,13 @@ impl Device {
         Ok(layout.sets.len())
     }
 
-    /// The texture views one dispatch sees in the first `sets` bound groups, with the layout
-    /// each binding needs.
+    /// The texture views one dispatch sees in the first `sets` bound groups, and whether each
+    /// is written as storage.
     fn bound_views<'a>(
         &'a self,
         sets: usize,
         bound: &'a [Option<(u64, &[u32])>; MAX_SETS],
-    ) -> impl Iterator<Item = (u64, vk::ImageLayout)> + 'a {
+    ) -> impl Iterator<Item = (u64, bool)> + 'a {
         bound
             .iter()
             .take(sets)
@@ -1986,12 +1986,7 @@ impl Device {
                             return None;
                         };
                         let storage = matches!(binding.kind, BindingKind::StorageTexture { .. });
-                        let layout = if storage {
-                            vk::ImageLayout::GENERAL
-                        } else {
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                        };
-                        Some((view, layout))
+                        Some((view, storage))
                     })
             })
     }
@@ -2007,8 +2002,8 @@ impl Device {
         let overlap = |a: &core::ops::Range<u32>, b: &core::ops::Range<u32>| {
             a.start < b.end && b.start < a.end
         };
-        for (first, layout) in self.bound_views(sets, bound) {
-            if layout != vk::ImageLayout::GENERAL {
+        for (first, storage) in self.bound_views(sets, bound) {
+            if !storage {
                 continue;
             }
             let first = textures.view(first)?;
@@ -2016,7 +2011,7 @@ impl Device {
             for (second, other) in self.bound_views(sets, bound) {
                 let second = textures.view(second)?;
                 let (other_mips, other_layers) = second.ranges();
-                if other != layout
+                if other != storage
                     && first.texture == second.texture
                     && overlap(&mips, &other_mips)
                     && overlap(&layers, &other_layers)
@@ -2474,9 +2469,14 @@ impl Device {
                                 .pipeline_layouts
                                 .get(&p.layout)
                                 .ok_or(Error::ForeignOwner)?;
-                            for (view, target) in self.bound_views(layout.sets.len(), &bound) {
+                            for (view, storage) in self.bound_views(layout.sets.len(), &bound) {
                                 let view = textures.view(view)?;
                                 let (texture, (mips, layers)) = (view.texture, view.ranges());
+                                let target = if storage {
+                                    vk::ImageLayout::GENERAL
+                                } else {
+                                    textures.spec(texture)?.read_layout()
+                                };
                                 recorder.prepare(
                                     textures, zero, texture, mips, layers, target, false,
                                 )?;

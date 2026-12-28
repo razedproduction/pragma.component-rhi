@@ -333,9 +333,9 @@ pub use pipeline::{
     BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState, ColorWrites,
     ComputePipelineDescriptor, ComputePipelineInfo, DepthBiasState, DepthStencilState, Face,
     FragmentState, FrontFace, IndexFormat, MultisampleState, PipelineCacheStats, PrimitiveState,
-    PrimitiveTopology, RenderPipelineDescriptor, RenderPipelineInfo, StencilFaceState,
-    StencilOperation, StencilState, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
-    VertexStepMode,
+    PrimitiveTopology, RenderPipelineDescriptor, RenderPipelineInfo, RenderPipelineOptions,
+    StencilFaceState, StencilOperation, StencilState, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexState, VertexStepMode,
 };
 pub use resource::{
     AddressMode, BufferDescriptor, BufferInfo, BufferUsages, CompareFunction, Extent3d, FilterMode,

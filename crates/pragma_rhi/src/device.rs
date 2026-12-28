@@ -32,9 +32,9 @@ use crate::{
     ComputePipelineInfo, DeviceFeatures, FormatCapabilities, Limits, PendingComputePipeline,
     PendingRenderPipeline, PendingShaderModule, PipelineCacheStats, PipelineLayout,
     PipelineLayoutDescriptor, PipelineLayoutInfo, RenderPipeline, RenderPipelineDescriptor,
-    RenderPipelineInfo, ResourceKind, RhiError, Sampler, SamplerDescriptor, SamplerInfo,
-    ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage, Texture,
-    TextureDescriptor, TextureFormat, TextureInfo, TextureUsages, TextureView,
+    RenderPipelineInfo, RenderPipelineOptions, ResourceKind, RhiError, Sampler, SamplerDescriptor,
+    SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
+    Texture, TextureDescriptor, TextureFormat, TextureInfo, TextureUsages, TextureView,
     TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
 };
 
@@ -1157,8 +1157,10 @@ impl Device {
     fn prepare_render(
         &mut self,
         desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
     ) -> Result<PreparedRender, RhiError> {
         self.alive()?;
+        self.require(options.required_features())?;
         let layout = self.pipeline_layouts.get(desc.layout)?;
         let groups = layout
             .info
@@ -1190,8 +1192,15 @@ impl Device {
             }),
             _ => None,
         };
-        let (key, info) =
-            validate_render(desc, layout.serial, &groups, vertex, fragment, &self.limits)?;
+        let (key, info) = validate_render(
+            desc,
+            options,
+            layout.serial,
+            &groups,
+            vertex,
+            fragment,
+            &self.limits,
+        )?;
         // Vulkan counts an output without a color target too (DECISIONS.md #66). Outputs are
         // sorted by location.
         if self.backend.native()
@@ -1293,7 +1302,51 @@ impl Device {
         &mut self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipeline, RhiError> {
-        let (key, info, prepared) = self.prepare_render(desc)?;
+        self.create_render_pipeline_with(desc, &RenderPipelineOptions::default())
+    }
+
+    /// [`Self::create_render_pipeline`] with state that needs an optional feature.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::UnsupportedFeatures`] for an option whose feature the device was created
+    /// without, then as [`Self::create_render_pipeline`].
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+    /// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    /// # let source = ShaderSource::SpirV(&spirv);
+    /// let clamp = adapter.features() & DeviceFeatures::DEPTH_CLAMP;
+    /// let mut device = adapter.request_device_with_features(&DeviceDescriptor::default(), clamp)?;
+    /// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
+    /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
+    /// let casters = RenderPipelineDescriptor {
+    ///     label: Some("shadow casters"),
+    ///     layout,
+    ///     vertex: VertexState { module, entry_point: Some("vs"), buffers: &[] },
+    ///     primitive: PrimitiveState::default(),
+    ///     depth_stencil: Some(DepthStencilState {
+    ///         format: TextureFormat::Depth32Float,
+    ///         depth_write_enabled: true,
+    ///         depth_compare: CompareFunction::Less,
+    ///         stencil: StencilState::default(),
+    ///         bias: DepthBiasState::default(),
+    ///     }),
+    ///     multisample: MultisampleState::default(),
+    ///     fragment: None,
+    /// };
+    /// let options = RenderPipelineOptions::default().with_depth_clamp(!clamp.is_empty());
+    /// device.create_render_pipeline_with(&casters, &options)?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn create_render_pipeline_with(
+        &mut self,
+        desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
+    ) -> Result<RenderPipeline, RhiError> {
+        let (key, info, prepared) = self.prepare_render(desc, options)?;
         let sources = Sources {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
@@ -1325,7 +1378,22 @@ impl Device {
         desc: &RenderPipelineDescriptor<'_>,
         executor: &Executor,
     ) -> Result<PendingRenderPipeline, RhiError> {
-        let (key, info, prepared) = self.prepare_render(desc)?;
+        self.compile_render_pipeline_with(desc, &RenderPipelineOptions::default(), executor)
+    }
+
+    /// [`Self::compile_render_pipeline`] with state that needs an optional feature.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::UnsupportedFeatures`] for an option whose feature the device was created
+    /// without, then as [`Self::compile_render_pipeline`].
+    pub fn compile_render_pipeline_with(
+        &mut self,
+        desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
+        executor: &Executor,
+    ) -> Result<PendingRenderPipeline, RhiError> {
+        let (key, info, prepared) = self.prepare_render(desc, options)?;
         let sources = Sources {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
