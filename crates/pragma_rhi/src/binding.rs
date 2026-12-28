@@ -526,11 +526,9 @@ pub(crate) fn validate_bind_group_layout(
 ) -> Result<Vec<BindGroupLayoutEntry>, RhiError> {
     const KIND: ResourceKind = ResourceKind::BindGroupLayout;
     let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(desc.entries.len())
-        .map_err(|_| RhiError::OutOfMemory {
-            bytes: u64::try_from(desc.entries.len()).unwrap_or(u64::MAX),
-        })?;
+    entries.try_reserve_exact(desc.entries.len()).map_err(|_| {
+        RhiError::out_of_memory(u64::try_from(desc.entries.len()).unwrap_or(u64::MAX))
+    })?;
     for entry in desc.entries {
         if entry.binding >= limits.max_bindings_per_bind_group {
             return Err(RhiError::limit(
@@ -786,10 +784,11 @@ pub(crate) fn check_buffer_binding(
     if size > max_size {
         return Err(RhiError::limit(max_name, size, max_size));
     }
-    if matches!(ty, BufferBindingType::Storage { .. }) && !size.is_multiple_of(4) {
+    // A shader reads whole words; the leaf refuses anything else too.
+    if !size.is_multiple_of(4) {
         return Err(RhiError::invalid(
             GROUP,
-            "a storage buffer range is a multiple of 4 bytes",
+            "the size of a buffer range is not a multiple of 4 bytes",
         ));
     }
     if min_binding_size.is_some_and(|min| size < min.get()) {
@@ -1114,7 +1113,16 @@ mod tests {
         let min = NonZeroU64::new(128);
         assert!(check_buffer_binding(uniform, min, &info, &range(0, Some(64)), &limits).is_err());
         let storage = BufferBindingType::Storage { read_only: true };
-        assert!(check_buffer_binding(storage, None, &info, &range(0, Some(6)), &limits).is_err());
+        for ty in [storage, uniform] {
+            assert!(check_buffer_binding(ty, None, &info, &range(0, Some(6)), &limits).is_err());
+            // The rest of a buffer of an odd size.
+            let odd = BufferInfo { size: 1021, ..info };
+            assert!(check_buffer_binding(ty, None, &odd, &range(0, None), &limits).is_err());
+            assert_eq!(
+                check_buffer_binding(ty, None, &odd, &range(0, Some(1020)), &limits),
+                Ok(1020)
+            );
+        }
         let vertex_only = BufferInfo {
             usage: BufferUsages::VERTEX,
             ..info
