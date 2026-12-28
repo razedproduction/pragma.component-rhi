@@ -111,6 +111,7 @@ pub(super) fn reflect(
             words: Vec::new(),
             draw_parameters: false,
             robust_images: false,
+            cube_arrays: false,
             name,
             stage,
             workgroup: if stage == ModuleStage::Compute {
@@ -165,6 +166,7 @@ fn access(space: AddressSpace, ty: &TypeInner) -> Result<Access, Rejection> {
                 (D::D2, true) => ViewKind::D2Array,
                 (D::D3, false) => ViewKind::D3,
                 (D::Cube, false) => ViewKind::Cube,
+                (D::Cube, true) => ViewKind::CubeArray,
                 _ => return refuse("texture-dimension", format!("{dim:?}, arrayed: {arrayed}")),
             };
             let sample = match class {

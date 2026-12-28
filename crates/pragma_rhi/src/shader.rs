@@ -13,7 +13,7 @@ use bitflags::bitflags;
 
 use crate::binding::StorageTextureAccess;
 use crate::screen;
-use crate::{RhiError, TextureFormat, TextureViewDimension};
+use crate::{DeviceFeatures, RhiError, TextureFormat, TextureViewDimension};
 
 /// The source of a [`ShaderModule`](crate::ShaderModule).
 ///
@@ -298,6 +298,27 @@ pub(crate) struct ParsedShader {
 }
 
 impl ParsedShader {
+    /// The optional features a device needs for this module.
+    pub(crate) fn required_features(&self) -> DeviceFeatures {
+        let cubes = self.module.as_deref().is_ok_and(|module| {
+            module.types.iter().any(|(_, ty)| {
+                matches!(
+                    ty.inner,
+                    naga::TypeInner::Image {
+                        dim: naga::ImageDimension::Cube,
+                        arrayed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if cubes {
+            DeviceFeatures::CUBE_ARRAY_TEXTURES
+        } else {
+            DeviceFeatures::empty()
+        }
+    }
+
     /// Resolves an entry point: the named one of `stage`, or the only one of `stage`.
     pub(crate) fn entry_point(
         &self,

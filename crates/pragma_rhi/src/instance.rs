@@ -502,6 +502,11 @@ bitflags::bitflags! {
         /// [`Device::enable_pass_timing`](crate::Device::enable_pass_timing). Null accepts it
         /// for portable tests and reports [`PassTime::Unsupported`](crate::PassTime::Unsupported).
         const PASS_TIMESTAMPS = 16;
+        /// Arrays of cube maps: views of
+        /// [`TextureViewDimension::CubeArray`](crate::TextureViewDimension::CubeArray) and shaders
+        /// that sample one (`TextureCubeArray` in Slang). Without it both are
+        /// [`RhiError::UnsupportedFeatures`].
+        const CUBE_ARRAY_TEXTURES = 32;
         /// BC1 RGBA UNORM for the integer probe only. No general BC support.
         #[cfg(feature="native")]
         const TILE_BC1 = 4;
@@ -529,6 +534,7 @@ impl Adapter {
                     DeviceFeatures::PASS_TIMESTAMPS,
                     a.timestamp_period_ns().is_some(),
                 );
+                flags.set(DeviceFeatures::CUBE_ARRAY_TEXTURES, a.cube_arrays());
                 flags
             }
             AdapterInner::Null(_) => DeviceFeatures::all(),

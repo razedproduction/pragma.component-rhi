@@ -86,6 +86,7 @@ struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
     robust_images: bool,
+    cube_arrays: bool,
     name: CString,
     stage: ModuleStage,
     workgroup: [u32; 3],
@@ -148,6 +149,7 @@ impl AdmittedModule {
             let emitted = finish::finish(&emit(&guarded, &info, source, guard)?)?;
             entry.words = emitted.words;
             entry.draw_parameters = emitted.draw_parameters;
+            entry.cube_arrays = emitted.cube_arrays;
             entry.robust_images = guard == ImageLoadGuard::Device;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
@@ -207,6 +209,7 @@ impl StageModule {
                 shared: entry.shared,
                 draw_parameters: entry.draw_parameters,
                 robust_images: entry.robust_images,
+                cube_arrays: entry.cube_arrays,
                 admitted: true,
             },
         }
@@ -232,7 +235,8 @@ impl StageModule {
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
+        // The rest of the subset is naga's core language.
+        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
     )
     .validate(module)
     .or_else(|err| {

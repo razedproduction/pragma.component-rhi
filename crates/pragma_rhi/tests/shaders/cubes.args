@@ -1,0 +1,10 @@
+cubes.slang -entry level -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/level.spv -depfile deps
+cubes.slang -entry gradient -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/gradient.spv -depfile deps
+cubes.slang -entry gather -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/gather.spv -depfile deps
+cubes.slang -entry compare -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/compare.spv -depfile deps
+cubes.slang -entry size -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/size.spv -depfile deps
+cubes.slang -entry count -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/count.spv -depfile deps
+cubes.slang -entry cover -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/cover.spv -depfile deps
+cubes.slang -entry level_pixel -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/level_pixel.spv -depfile deps
+cubes.slang -entry compare_pixel -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/compare_pixel.spv -depfile deps
+cubes.slang -entry implicit_pixel -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o cubes/implicit_pixel.spv -depfile deps

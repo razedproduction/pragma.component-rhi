@@ -30,6 +30,7 @@ mod op {
 mod capability {
     pub(super) const MATRIX: u32 = 0;
     pub(super) const SHADER: u32 = 1;
+    pub(super) const SAMPLED_CUBE_ARRAY: u32 = 45;
     pub(super) const IMAGE_QUERY: u32 = 50;
     pub(super) const DERIVATIVE_CONTROL: u32 = 51;
     pub(super) const DRAW_PARAMETERS: u32 = 4427;
@@ -53,6 +54,7 @@ const LAID_OUT: [u32; 3] = [2, 9, 12];
 pub(super) struct Emitted {
     pub(super) words: Vec<u32>,
     pub(super) draw_parameters: bool,
+    pub(super) cube_arrays: bool,
 }
 
 /// Opcode, operands and the whole instruction, as naga framed them.
@@ -85,6 +87,7 @@ pub(super) fn finish(words: &[u32]) -> Result<Emitted, Rejection> {
         return refuse("translation", "instructions do not fill the module");
     }
     let mut draw_parameters = false;
+    let mut cube_arrays = false;
     let mut types: Vec<&[u32]> = vec![&[]; bound];
     let mut workgroup = vec![false; bound];
     let mut laid_out = vec![false; bound];
@@ -104,6 +107,7 @@ pub(super) fn finish(words: &[u32]) -> Result<Emitted, Rejection> {
                 | capability::SHADER
                 | capability::IMAGE_QUERY
                 | capability::DERIVATIVE_CONTROL => {}
+                capability::SAMPLED_CUBE_ARRAY => cube_arrays = true,
                 other => return refuse("capability", format!("SPIR-V capability {other}")),
             },
             (op::EXTENSION, _) => return refuse("extension", "a SPIR-V extension"),
@@ -197,6 +201,7 @@ pub(super) fn finish(words: &[u32]) -> Result<Emitted, Rejection> {
     Ok(Emitted {
         words: out,
         draw_parameters,
+        cube_arrays,
     })
 }
 

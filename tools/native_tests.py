@@ -66,6 +66,8 @@ SUITES = {
     "coupling": (FACADE, "coupling", ALL + ONE, []),
     # A frame of general shaders against the committed one (DECISIONS.md #64, #83).
     "admission": (FACADE, "admission", ALL + ONE, ["expected frame on "]),
+    # Arrays of cube maps, by direction, layer and level (DECISIONS.md #87).
+    "cube-arrays": (FACADE, "cube_arrays", ALL + ONE, []),
     "limits": (FACADE, "limits", ALL + ONE, []),
     "empty-groups": (FACADE, "empty_groups", ALL + ONE, []),
     "object-cost": (FACADE, "object_cost", ALL + ONE, ["expected variant=change"]),

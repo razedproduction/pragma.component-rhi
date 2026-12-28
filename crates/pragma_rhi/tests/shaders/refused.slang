@@ -51,9 +51,9 @@ void multisampled() { output[0] = asuint(samples.Load(int2(0), 0).x); }
 [shader("compute")] [numthreads(1, 1, 1)]
 void one_dimensional() { output[0] = asuint(line.SampleLevel(linear, 0.5, 0).x); }
 
-[[vk::binding(8, 0)]] TextureCubeArray<float4> cubes;
+[[vk::binding(8, 0)]] [vk::image_format("rgba8")] _Texture<float4, __ShapeCube, 1, 0, 0, 1, 0, 0, 0> cubes;
 [shader("compute")] [numthreads(1, 1, 1)]
-void cube_array() { output[0] = asuint(cubes.SampleLevel(linear, float4(1, 0, 0, 1), 0).x); }
+void storage_cube_array() { uint w, h, n; cubes.GetDimensions(w, h, n); output[0] = w; }
 
 [[vk::binding(9, 0)]] [vk::image_format("r32ui")] RWTexture2D<uint> atomics;
 [shader("compute")] [numthreads(1, 1, 1)]

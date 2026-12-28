@@ -22,7 +22,8 @@ pub mod handles;
 pub mod transfers;
 
 use pragma_rhi::{
-    Device, DeviceDescriptor, Instance, InstanceDescriptor, NullConfig, UploadConfig,
+    Device, DeviceDescriptor, DeviceFeatures, Instance, InstanceDescriptor, NullConfig,
+    UploadConfig,
 };
 
 /// A null device with the given memory budget and submission latency.
@@ -43,9 +44,13 @@ pub fn null_device_with(memory_budget: u64, latency: u32, upload: UploadConfig) 
     Instance::new(&desc)
         .adapters()
         .remove(0)
-        .request_device(&DeviceDescriptor {
-            upload,
-            ..DeviceDescriptor::default()
-        })
+        .request_device_with_features(
+            &DeviceDescriptor {
+                upload,
+                ..DeviceDescriptor::default()
+            },
+            // For the views of `descriptors.rs`.
+            DeviceFeatures::CUBE_ARRAY_TEXTURES,
+        )
         .expect("a null device")
 }

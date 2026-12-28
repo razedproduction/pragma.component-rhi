@@ -506,10 +506,17 @@ module is read, checked and written anew, and Vulkan gets only what `pragma_rhi_
 
 **Subset.** Vertex, fragment and compute stages; 32-bit integers and floats, bool, vectors,
 matrices; structured control flow; uniform and storage buffers, workgroup, private and local
-memory; 32-bit atomics on buffers and workgroup memory; sampled 2D, 2D array, 3D and cube
-textures, depth textures, filtering and comparison samplers; write-only or read-write storage
+memory; 32-bit atomics on buffers and workgroup memory; sampled 2D, 2D array, 3D, cube and cube
+array textures, depth textures, filtering and comparison samplers; write-only or read-write storage
 textures in `rgba8unorm`, `rgba16float`, `r32float`, `rgba32float` or `r32uint`; capabilities
-Matrix, Shader, ImageQuery, DerivativeControl and DrawParameters.
+Matrix, Shader, SampledCubeArray, ImageQuery, DerivativeControl and DrawParameters.
+
+**Arrays of cube maps** (#87) need `DeviceFeatures::CUBE_ARRAY_TEXTURES`, which
+`Adapter::features` offers where Vulkan has `imageCubeArray`. On a device created without it
+`create_shader_module` refuses a module that has such a texture, whether or not an entry point uses
+it, and `create_texture_view` a view of dimension `CubeArray`, both with `UnsupportedFeatures` and
+the same on Null. The index chooses a cube of the view; one outside is clamped by Vulkan. It should
+be a whole number: SPIR-V rounds the layer, and naga cuts off its fraction, as for 2D arrays.
 
 **What becomes defined.** An index out of range is clamped to the last element; a texel outside
 an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
@@ -556,7 +563,7 @@ prints what each costs.
 | `linkage`, `push-constants`, `specialization-constant`, `unreachable`, `image-atomic` | the construct of that name in the source; the last is an atomic on a texel |
 | `scalar-width` | any width but 32 bits |
 | `subgroup` | subgroup operations and barriers |
-| `descriptor-array`, `formatless-storage-image`, `multisampled-texture`, `texture-dimension`, `storage-texture-format`, `binding` | resources outside the subset; `texture-dimension` covers 1D textures and arrays of cubes |
+| `descriptor-array`, `formatless-storage-image`, `multisampled-texture`, `texture-dimension`, `storage-texture-format`, `binding` | resources outside the subset; `texture-dimension` covers 1D textures, arrays of 3D textures and storage arrays of cubes. The capabilities of 1D textures and of storage arrays of cubes are met first, by the rule `capability` |
 | `pointer`, `pointer-argument` | variable and physical pointers; a pointer into a variable passed to a function |
 | `capability`, `extension`, `instruction`, `builtin`, `address-space`, `type`, `stage`, `stage-io` | anything not listed in the subset |
 | `loop-exit` | a loop left from inside a `switch` (below) |
@@ -581,7 +588,9 @@ case comes before it. The rewrite repairs that.
 
 **What naga cannot read, on native and on Null.** Comparing and reading the same depth texture in
 one entry point (`Invalid access into expression`); `Texture2DArray.Load` with a constant
-coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); a
+coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); the
+number of layers or cubes of an array from `GetDimensions` (`Index 2 is out of bounds`; its other
+results are fine, so leave that one unused and pass the number); a
 matrix whose stride does not fit its columns, which is what Slang's default layout gives a
 `float2x3` in a buffer (declare it `row_major`, or use rows).
 

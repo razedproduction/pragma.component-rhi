@@ -2602,6 +2602,60 @@ mod tests {
         )
     }
 
+    /// On a device without `imageCubeArray` neither a pipeline nor a view with an array of cubes
+    /// reaches the driver (DECISIONS.md #87).
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn arrays_of_cubes_need_the_feature() -> Result<(), Error> {
+        use crate::{AdmittedModule, BindingKind, LayoutBinding, SampleKind, Stages};
+        let source = "@group(0) @binding(0) var t: texture_cube_array<f32>;
+             @group(0) @binding(1) var<storage, read_write> o: vec2u;
+             @compute @workgroup_size(1) fn main() { o = textureDimensions(t); }";
+        let source = naga::front::wgsl::parse_str(source).map_err(|_| Error::Invalid)?;
+        let module = AdmittedModule::new(&source).map_err(|_| Error::Invalid)?;
+        let stage = module
+            .entry(ModuleStage::Compute, "main")
+            .ok_or(Error::Invalid)?;
+        let mut d = device()?;
+        let compute = Stages::new(true, false, false);
+        let set = d.create_set_layout(&[
+            LayoutBinding::resource(
+                0,
+                BindingKind::Texture {
+                    view: ViewKind::CubeArray,
+                    sample: SampleKind::Float,
+                },
+                compute,
+            ),
+            LayoutBinding::new(1, crate::BufferKind::Storage, false, compute),
+        ])?;
+        let layout = d.create_pipeline_layout(&[set])?;
+        let texture = d.create_texture(&TextureSpec::new(
+            ImageKind::D2,
+            TexelFormat::Rgba8Unorm,
+            [4, 4, 12],
+            1,
+            1,
+            ImageUse::new(true, false, false, false, true),
+        ))?;
+        let view = ViewSpec::new(ViewKind::CubeArray, ViewAspect::All, [0, 1], [0, 12]);
+        let has = d.adapter.cube_arrays();
+        for offered in [false, has] {
+            d.adapter.cube_array = offered;
+            assert_eq!(d.adapter.cube_arrays(), offered);
+            let pipeline = d.create_compute_pipeline(layout, stage.clone());
+            let view = d.create_texture_view(texture, &view);
+            if offered {
+                pipeline?;
+                view?;
+            } else {
+                assert!(matches!(pipeline, Err(Error::Unavailable)));
+                assert!(matches!(view, Err(Error::Unavailable)));
+            }
+        }
+        Ok(())
+    }
+
     /// The binding must hold one element of a runtime array, so that there is one to clamp to;
     /// workgroup memory starts at zero; and without robust access nothing is admitted.
     #[test]

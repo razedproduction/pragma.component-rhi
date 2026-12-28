@@ -577,7 +577,6 @@ pub(super) struct State {
     samplers: IdMap<Sampler>,
     enabled: Compression,
     anisotropy: bool,
-    cube_array: bool,
     /// The private zero source of compressed textures, created with the first of them.
     pub(super) zero: Option<u64>,
     /// Textures the current stream touched; capacity covers every live texture.
@@ -591,10 +590,9 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn enable(&mut self, enabled: Compression, anisotropy: bool, cube_array: bool) {
+    pub(super) fn enable(&mut self, enabled: Compression, anisotropy: bool) {
         self.enabled = enabled;
         self.anisotropy = anisotropy;
-        self.cube_array = cube_array;
     }
 
     pub(super) fn images(&self) -> usize {
@@ -1766,13 +1764,16 @@ impl Device {
             if !inside(mip, mips, image.spec.mips) || !inside(layer, layers, image.spec.layers()) {
                 return Err(BAD);
             }
+            if spec.kind == ViewKind::CubeArray && !d.adapter.cube_array {
+                return Err(Error::Unavailable);
+            }
             let kind = image.spec.kind;
             let fits = match spec.kind {
                 ViewKind::D1 => kind == ImageKind::D1 && layers == 1,
                 ViewKind::D2 => kind == ImageKind::D2 && layers == 1,
                 ViewKind::D2Array => kind == ImageKind::D2 && image.spec.samples == 1,
                 ViewKind::Cube => image.cube && layers == 6,
-                ViewKind::CubeArray => image.cube && state.cube_array && layers.is_multiple_of(6),
+                ViewKind::CubeArray => image.cube && layers.is_multiple_of(6),
                 ViewKind::D3 => kind == ImageKind::D3,
             };
             if !fits {
