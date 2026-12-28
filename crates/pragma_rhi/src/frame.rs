@@ -422,6 +422,8 @@ impl Device {
         Ok(())
     }
 
+    /// Inlined, because every destruction passes here and `retire` has several callers.
+    #[inline(always)]
     fn free(&mut self, garbage: Garbage) {
         match garbage {
             Garbage::Buffer(obj, info) => self.backend.destroy_buffer(obj, &info),

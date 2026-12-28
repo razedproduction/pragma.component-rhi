@@ -271,14 +271,14 @@ impl<H: Handle, T> Table<H, T> {
         self.slot(handle)?
             .value
             .as_ref()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })
+            .ok_or_else(|| RhiError::StaleHandle { resource: H::KIND })
     }
 
     pub(crate) fn get_mut(&mut self, handle: H) -> Result<&mut T, RhiError> {
         self.slot_mut(handle)?
             .value
             .as_mut()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })
+            .ok_or_else(|| RhiError::StaleHandle { resource: H::KIND })
     }
 
     /// Removes the value; the handle and every copy of it go stale. A slot whose generation
@@ -290,7 +290,7 @@ impl<H: Handle, T> Table<H, T> {
         let value = slot
             .value
             .take()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })?;
+            .ok_or_else(|| RhiError::StaleHandle { resource: H::KIND })?;
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.free.push(handle.raw().index);

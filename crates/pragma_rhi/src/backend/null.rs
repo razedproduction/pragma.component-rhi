@@ -112,7 +112,7 @@ impl NullDevice {
         match self.allocated.checked_add(bytes) {
             Some(total) if total <= self.limit => {
                 let id = self.next_id;
-                self.next_id = id.checked_add(1).ok_or(oom(bytes))?;
+                self.next_id = id.checked_add(1).ok_or_else(|| oom(bytes))?;
                 self.allocated = total;
                 Ok(id)
             }

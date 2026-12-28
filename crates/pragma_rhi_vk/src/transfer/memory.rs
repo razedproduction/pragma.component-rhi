@@ -393,11 +393,24 @@ mod tests {
             let before = device.memory_budget();
             assert_eq!(before.heap, memory.largest_heap);
             assert!(before.budget > 0 && (before.measured || !on));
-            let buffer = device.allocate(1 << 20).unwrap();
+            let usage = vk::BufferUsageFlags::TRANSFER_DST;
+            let place = Place::Unmapped { host_read: false };
+            let (buffer, _) = device.allocate_flags(1 << 20, usage, place).unwrap();
             let with = device.memory_budget();
             assert!(with.allocated >= before.allocated + (1 << 20));
             assert!(on || with.used == with.allocated);
+            // A mapped one is on the account of the host, which is another one on a card.
+            let mapped = device.allocate(1 << 20).unwrap();
+            let both = device.memory_budget();
+            assert!(both.host_allocated >= with.host_allocated + (1 << 20));
+            if host_heap(&device.adapter.memory).is_some() {
+                assert_eq!(both.allocated, with.allocated);
+                assert_eq!(with.host_allocated, before.host_allocated);
+            } else {
+                assert_eq!(both.allocated, both.host_allocated);
+            }
             device.release(buffer);
+            device.release(mapped);
         }
     }
 }

@@ -447,16 +447,30 @@ impl Device {
 
     /// Makes an object with memory. If there is none, frees what the GPU is done with, without
     /// waiting, and tries once more.
+    #[inline(always)]
     fn allocate<T>(
         &mut self,
         make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
     ) -> Result<T, RhiError> {
-        match make(&mut self.backend) {
-            Err(RhiError::OutOfMemory { .. }) => {
-                self.poll()?;
-                make(&mut self.backend)
+        // One place that calls `make`, so that it is inlined.
+        let mut again = false;
+        loop {
+            match make(&mut self.backend) {
+                Err(error) if !again => {
+                    self.make_room(error)?;
+                    again = true;
+                }
+                made => return made,
             }
-            made => made,
+        }
+    }
+
+    /// Frees what the GPU is done with, if `error` is that there is no memory.
+    #[cold]
+    fn make_room(&mut self, error: RhiError) -> Result<(), RhiError> {
+        match error {
+            RhiError::OutOfMemory { .. } => self.poll(),
+            error => Err(error),
         }
     }
 
