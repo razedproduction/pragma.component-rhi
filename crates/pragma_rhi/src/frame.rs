@@ -218,7 +218,7 @@ impl Timeline {
         }
         self.graveyard
             .try_reserve(1)
-            .map_err(|_| RhiError::OutOfMemory { bytes: 64 })?;
+            .map_err(|_| RhiError::out_of_memory(64))?;
         self.graveyard.push_back((self.submitted, garbage));
         Ok(None)
     }
@@ -388,7 +388,7 @@ impl Device {
         self.timeline
             .fences
             .try_reserve(1)
-            .map_err(|_| RhiError::OutOfMemory { bytes: 8 })?;
+            .map_err(|_| RhiError::out_of_memory(8))?;
         self.timeline.fences.push_back(self.timeline.submitted);
         self.timeline.open = false;
         Ok(())
@@ -422,6 +422,11 @@ impl Device {
         Ok(())
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "a fifth of the time of a buffer's life; the compiler does not take the hint"
+    )]
+    #[inline(always)]
     fn free(&mut self, garbage: Garbage) {
         match garbage {
             Garbage::Buffer(obj, info) => self.backend.destroy_buffer(obj, &info),

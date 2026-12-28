@@ -274,6 +274,7 @@ fn make_surface(
     display: RawDisplayHandle,
     window: RawWindowHandle,
 ) -> Result<vk::SurfaceKHR, Error> {
+    let _loader = crate::loader_lock();
     let (e, i, p) = (&rt._entry, &rt.instance, rt.platforms);
     let handle = || Error::Surface(SurfaceFault::Handle);
     // Each arm's unsafe call relies on this: the instance enabled the matching extension (`platforms`), the

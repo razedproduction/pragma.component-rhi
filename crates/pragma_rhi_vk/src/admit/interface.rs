@@ -161,7 +161,18 @@ fn access(space: AddressSpace, ty: &TypeInner) -> Result<Access, Rejection> {
                 class,
             },
         ) => {
+            let multisampled = matches!(
+                class,
+                ImageClass::Sampled { multi: true, .. } | ImageClass::Depth { multi: true }
+            );
             let view = match (dim, arrayed) {
+                (D::D2, false) if multisampled => ViewKind::D2Multisampled,
+                _ if multisampled => {
+                    return refuse(
+                        "multisampled-texture",
+                        "a multisampled texture that is not one 2D texture",
+                    );
+                }
                 (D::D2, false) => ViewKind::D2,
                 (D::D2, true) => ViewKind::D2Array,
                 (D::D3, false) => ViewKind::D3,
@@ -202,6 +213,7 @@ fn storage_format(format: naga::StorageFormat) -> Result<TexelFormat, Rejection>
         F::R32Float => TexelFormat::R32Float,
         F::Rgba32Float => TexelFormat::Rgba32Float,
         F::R32Uint => TexelFormat::R32Uint,
+        F::R32Sint => TexelFormat::R32Sint,
         _ => return refuse("storage-texture-format", format!("{format:?}")),
     })
 }

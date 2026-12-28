@@ -313,9 +313,7 @@ impl Timing {
         }
         let count = desc.slots as usize;
         let passes = desc.max_passes as usize;
-        let oom = |bytes: usize| RhiError::OutOfMemory {
-            bytes: bytes as u64,
-        };
+        let oom = |bytes: usize| RhiError::out_of_memory(bytes as u64);
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).map_err(|_| oom(count))?;
         for _ in 0..count {
@@ -514,6 +512,95 @@ pub(crate) fn pass_time(begin: u64, end: u64, period_ns: f32) -> PassTime {
     PassTime::Measured(Duration::from_nanos(ns as u64))
 }
 
+/// The memory of an adapter that belongs to the device; see
+/// [`Adapter::memory`](crate::Adapter::memory).
+///
+/// ```
+/// # use pragma_rhi::*;
+/// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// let memory = adapter.memory();
+/// println!("{} MiB for textures", memory.largest_heap >> 20);
+/// assert!(memory.largest_heap <= memory.device_local);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AdapterMemory {
+    /// The bytes of all heaps of the device together. A driver may list some memory twice, as
+    /// a heap and as the window of it that the CPU sees.
+    pub device_local: u64,
+    /// The bytes of the largest heap. Textures and most buffers go there, so this is the number
+    /// to choose a quality level by. On an integrated GPU it is a part of the machine's memory.
+    pub largest_heap: u64,
+}
+
+/// What this process may take of the device's memory, and has taken, at one moment; see
+/// [`Device::memory_budget`].
+///
+/// All numbers are bytes, and all but the last two are about the largest heap of the device,
+/// where textures go and buffers that the host does not map. It is a report and not a promise: another program may take the
+/// memory between the call and the allocation, so an allocation that fits can still fail with
+/// [`RhiError::OutOfMemory`].
+///
+/// # On Windows
+///
+/// All programs share the card, the desktop among them. The operating system gives each process
+/// a budget and lowers it when others need more, so `heap - budget` is roughly what others hold.
+/// Going over the budget need not fail: Windows may accept the allocation and move memory out
+/// to the machine's own, which shows as frames that stall. So compare with the budget instead of
+/// trying whether an allocation succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MemoryBudget {
+    /// The size of the heap.
+    pub heap: u64,
+    /// What this process may hold of the heap in all. It may be less than `used`.
+    pub budget: u64,
+    /// What this process holds of the heap: every device in it, the driver's own needs, and other
+    /// libraries that use the GPU.
+    pub used: u64,
+    /// Whether the driver measured `budget` and `used` (`VK_EXT_memory_budget`). If not, `budget`
+    /// is a guess of four fifths of the heap and `used` is `allocated`: nothing is known about
+    /// other programs, so leave more room. Null knows its numbers exactly.
+    pub measured: bool,
+    /// What this device may allocate of the heap in all. An allocation over it is
+    /// [`RhiError::OutOfMemory`] with this number, and the driver is not asked. It is the heap
+    /// less a reserve for the driver, for the images of surfaces and for the desktop: an eighth
+    /// of the heap, at most 512 MiB; a quarter where the GPU has no memory of its own. Or it is
+    /// what [`Adapter::with_memory_limit`](crate::Adapter::with_memory_limit) set. On Null it is
+    /// [`NullConfig::memory_budget`](crate::NullConfig::memory_budget).
+    pub limit: u64,
+    /// What this device has allocated of the heap for buffers and textures. What was destroyed
+    /// counts until the GPU is done with it.
+    pub allocated: u64,
+    /// The same limit for the memory of the machine, where buffers with
+    /// [`BufferUsages::MAP_READ`](crate::BufferUsages::MAP_READ) or
+    /// [`MAP_WRITE`](crate::BufferUsages::MAP_WRITE) live and the device's own ones for uploads
+    /// and readbacks: half of it. They take nothing from `limit`. A GPU without memory of its
+    /// own, and Null, has one memory for all: then this is `limit`.
+    pub host_limit: u64,
+    /// What this device has allocated of that; the same as `allocated` where there is one memory.
+    pub host_allocated: u64,
+}
+
+impl MemoryBudget {
+    /// What can still be allocated without going over `budget` or `limit`.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let now = device.memory_budget()?;
+    /// assert!(now.available() <= now.budget - now.used);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[must_use]
+    pub const fn available(&self) -> u64 {
+        let budget = self.budget.saturating_sub(self.used);
+        let limit = self.limit.saturating_sub(self.allocated);
+        if budget < limit { budget } else { limit }
+    }
+}
+
 /// A device memory allocator's report; see [`Device::memory_report`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -605,6 +692,30 @@ impl Device {
             timing.deliver(report);
         }
         Ok(true)
+    }
+
+    /// How much of the device's memory this process may still take, asked of the driver now. Ask
+    /// before a large allocation, and again in a while: on a desktop the answer moves with the
+    /// other programs. It costs one call of the driver, without a lock, an allocation or a
+    /// wait, so once in each frame is fine. [`MemoryBudget`] says what the numbers mean.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::DeviceLost`].
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// // The largest shadow map that leaves a quarter of what is there to everything else.
+    /// let room = device.memory_budget()?.available() / 4 * 3;
+    /// let side = [8192_u64, 4096, 2048].into_iter().find(|side| side * side * 4 <= room);
+    /// assert_eq!(side, Some(8192));
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn memory_budget(&self) -> Result<MemoryBudget, RhiError> {
+        self.alive()?;
+        Ok(self.backend.memory_budget())
     }
 
     /// The device memory allocator's report, where the backend keeps one: `None` on Null (see [`Self::allocated_bytes`]). On native every

@@ -25,18 +25,18 @@ macro_rules! shader {
         )
     };
 }
-const SHADERS: [(&str, &[u8]); 8] = [
+const SHADERS: [(&str, &[u8]); 9] = [
     shader!("level"),
     shader!("gradient"),
     shader!("gather"),
     shader!("compare"),
     shader!("size"),
+    shader!("count"),
     shader!("level_pixel"),
     shader!("compare_pixel"),
     shader!("implicit_pixel"),
 ];
 const COVER: (&str, &[u8]) = shader!("cover");
-const COUNT: (&str, &[u8]) = shader!("count");
 
 const CUBES: u32 = 3;
 const SIDE: u32 = 8;
@@ -623,6 +623,11 @@ fn reads_cube_arrays(provider: Provider) -> Result {
         assert_eq!(found[0], [side, side, half, half]);
         assert_eq!(found[1], [LEVELS as f32; 4]);
     }
+    // Of the view, in cubes (DECISIONS.md #98).
+    let found = scene_.compute(&mut d, "count")?;
+    if native {
+        assert_eq!(found[0], [CUBES as f32; 4]);
+    }
 
     let (rows, expected) = derived(|side, texels| Row::new(direction(side, 0.0, 0.0), 0.0, texels));
     let scene = scene(&mut d, view, bilinear, &rows)?;
@@ -703,18 +708,6 @@ fn refuses_without_the_feature(provider: Provider) -> Result {
     Ok(())
 }
 
-/// The number of cubes cannot be asked for: naga has no name for that component.
-fn refuses_the_count(provider: Provider) -> Result {
-    let mut d = device(provider, FEATURE)?;
-    match module(&mut d, COUNT.1) {
-        Err(RhiError::Shader { message, .. }) => {
-            assert!(message.contains("Index 2 is out of bounds"), "{message}");
-        }
-        other => return Err(format!("{other:?}").into()),
-    }
-    Ok(())
-}
-
 /// A program can ask before it creates a device.
 #[test]
 fn null_offers_the_feature() -> Result {
@@ -741,11 +734,6 @@ fn null_refuses_without_the_feature() -> Result {
 }
 
 #[test]
-fn null_refuses_the_count() -> Result {
-    refuses_the_count(Provider::Null)
-}
-
-#[test]
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_reads_cube_arrays() -> Result {
     reads_cube_arrays(Provider::Native)
@@ -761,10 +749,4 @@ fn native_compares_cube_arrays() -> Result {
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_refuses_without_the_feature() -> Result {
     refuses_without_the_feature(Provider::Native)
-}
-
-#[test]
-#[ignore = "requires Vulkan 1.2 with timelines"]
-fn native_refuses_the_count() -> Result {
-    refuses_the_count(Provider::Native)
 }

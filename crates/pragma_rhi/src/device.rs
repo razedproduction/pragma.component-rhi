@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use pragma_core::tasks::Executor;
 
 use crate::backend::{
-    BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob, ComputePipelineObj,
-    DeviceBackend, PipelineLayoutObj, PipelineObj, RenderJob, RenderPipelineObj, SamplerObj,
-    ShaderModuleObj, TextureObj, TextureViewObj,
+    AdmittedShader, BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob,
+    ComputePipelineObj, DeviceBackend, PipelineLayoutObj, PipelineObj, RenderJob,
+    RenderPipelineObj, SamplerObj, ShaderModuleObj, TextureObj, TextureViewObj,
 };
 use crate::binding::{
     check_buffer_binding, check_sampler_binding, check_texture_binding, validate_bind_group_layout,
@@ -22,19 +22,20 @@ use crate::pipeline::{
     ComputeKey, PipelineMeta, RenderKey, Stage, late_sizes, validate_compute, validate_render,
 };
 use crate::resource::{validate_buffer, validate_sampler, validate_texture, validate_texture_view};
-use crate::shader::{self, EntryReflection, ParsedShader};
+use crate::shader::{EntryReflection, ParsedShader};
 use crate::surface::SurfaceError;
 use crate::upload::{Belt, Readbacks, UploadConfig};
 use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutInfo, BindingResource,
     BindingType, Buffer, BufferDescriptor, BufferInfo, ComputePipeline, ComputePipelineDescriptor,
-    ComputePipelineInfo, DeviceFeatures, Limits, PendingComputePipeline, PendingRenderPipeline,
-    PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo,
-    RenderPipeline, RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind, RhiError, Sampler,
-    SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo,
-    ShaderStage, Texture, TextureDescriptor, TextureInfo, TextureView, TextureViewDescriptor,
-    TextureViewDimension, TextureViewInfo,
+    ComputePipelineInfo, DeviceFeatures, FormatCapabilities, Limits, PendingComputePipeline,
+    PendingRenderPipeline, PendingShaderModule, PipelineCacheStats, PipelineLayout,
+    PipelineLayoutDescriptor, PipelineLayoutInfo, RenderPipeline, RenderPipelineDescriptor,
+    RenderPipelineInfo, RenderPipelineOptions, ResourceKind, RhiError, Sampler, SamplerDescriptor,
+    SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
+    Texture, TextureDescriptor, TextureFormat, TextureInfo, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
 };
 
 /// Describes a [`Device`].
@@ -421,13 +422,7 @@ impl Device {
 
     /// An error with the features of `needed` this device was created without.
     fn require(&self, needed: DeviceFeatures) -> Result<(), RhiError> {
-        if self.features.contains(needed) {
-            Ok(())
-        } else {
-            Err(RhiError::UnsupportedFeatures(
-                needed.difference(self.features),
-            ))
-        }
+        self.features.require(needed)
     }
 
     pub(crate) fn alive(&self) -> Result<(), RhiError> {
@@ -450,6 +445,35 @@ impl Device {
         Ok(serial)
     }
 
+    /// Makes an object with memory. If there is none, frees what the GPU is done with, without
+    /// waiting, and tries once more.
+    #[inline]
+    fn allocate<T>(
+        &mut self,
+        make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
+    ) -> Result<T, RhiError> {
+        // One place that calls `make`, so that it is inlined.
+        let mut again = false;
+        loop {
+            match make(&mut self.backend) {
+                Err(error) if !again => {
+                    self.make_room(error)?;
+                    again = true;
+                }
+                made => return made,
+            }
+        }
+    }
+
+    /// Frees what the GPU is done with, if `error` is that there is no memory.
+    #[cold]
+    fn make_room(&mut self, error: RhiError) -> Result<(), RhiError> {
+        match error {
+            RhiError::OutOfMemory { .. } => self.poll(),
+            error => Err(error),
+        }
+    }
+
     // -- buffers --------------------------------------------------------------------------
 
     /// Creates a buffer.
@@ -459,11 +483,38 @@ impl Device {
     /// [`RhiError::InvalidDescriptor`] / [`RhiError::LimitExceeded`] for a descriptor the
     /// device cannot create, [`RhiError::OutOfMemory`], [`RhiError::DeviceLost`],
     /// [`RhiError::Backend`].
+    ///
+    /// Memory of a destroyed resource that the GPU is done with is free here, even if nobody
+    /// polled since; memory that a submission in flight still needs is not. To take a large
+    /// resource's place where both do not fit, wait for it:
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let instance = Instance::new(&InstanceDescriptor {
+    /// #     null: NullConfig { latency: 2, ..NullConfig::default() },
+    /// #     ..InstanceDescriptor::null()
+    /// # });
+    /// # let adapter = instance.adapters().remove(0).with_memory_limit(6 << 20);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let desc = BufferDescriptor { label: None, size: 4 << 20, usage: BufferUsages::STORAGE };
+    /// let old = device.create_buffer(&desc)?;
+    /// let used_in = device.submit([])?;
+    /// device.destroy_buffer(old)?;
+    /// let new = match device.create_buffer(&desc) {
+    ///     Err(RhiError::OutOfMemory { .. }) => {
+    ///         device.wait(used_in)?;
+    ///         device.create_buffer(&desc)?
+    ///     }
+    ///     made => made?,
+    /// };
+    /// # device.buffer_info(new)?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
     pub fn create_buffer(&mut self, desc: &BufferDescriptor<'_>) -> Result<Buffer, RhiError> {
         self.alive()?;
         let info = validate_buffer(desc, &self.limits)?;
         self.buffers.reserve()?;
-        let obj = self.backend.create_buffer(&info)?;
+        let obj = self.allocate(|backend| backend.create_buffer(&info))?;
         self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -530,7 +581,7 @@ impl Device {
         self.require(desc.format.required_features())?;
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
-        let obj = self.backend.create_texture(&info, bytes)?;
+        let obj = self.allocate(|backend| backend.create_texture(&info, bytes))?;
         self.textures.insert(TextureEntry {
             info,
             bytes,
@@ -538,6 +589,46 @@ impl Device {
             surface: false,
             obj,
         })
+    }
+
+    /// What textures of a format can do here: what this crate allows of the format and the
+    /// driver supports. Creating a 2D texture with these usages, or one of them, succeeds unless
+    /// it is too large; for a 1D or 3D texture the driver may support less. On the Null backend
+    /// it is what the rules allow, so a program that asks for more fails there, too.
+    ///
+    /// It asks the driver each time: ask when a device is made, not in a frame.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let velocity = device.format_capabilities(TextureFormat::Rg16Float)?;
+    /// assert!(velocity.usages.contains(TextureUsages::RENDER_ATTACHMENT));
+    /// assert!(velocity.filterable && velocity.blendable);
+    /// assert_eq!(velocity.sample_counts, [1, 4]);
+    /// // This device was made without the feature for BC formats.
+    /// let bc = device.format_capabilities(TextureFormat::Bc7RgbaUnorm)?;
+    /// assert!(bc.usages.is_empty() && bc.sample_counts.is_empty());
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::DeviceLost`], and what the driver reports.
+    pub fn format_capabilities(
+        &self,
+        format: TextureFormat,
+    ) -> Result<FormatCapabilities, RhiError> {
+        self.alive()?;
+        if !self.features.contains(format.required_features()) {
+            return Ok(FormatCapabilities {
+                usages: TextureUsages::empty(),
+                filterable: false,
+                blendable: false,
+                sample_counts: &[],
+            });
+        }
+        self.backend.format_capabilities(format, format.allowed())
     }
 
     /// A texture's properties.
@@ -711,16 +802,76 @@ impl Device {
         desc: &ShaderModuleDescriptor<'_>,
     ) -> Result<ShaderModule, RhiError> {
         self.alive()?;
-        let parsed = shader::parse(desc.source, self.backend.native())?;
-        self.require(parsed.required_features())?;
+        let admitted = self.backend.admission().admit(desc.source, self.features)?;
+        self.install_module(admitted)
+    }
+
+    fn install_module(&mut self, module: AdmittedShader) -> Result<ShaderModule, RhiError> {
+        self.alive()?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
-        let obj = self.backend.create_shader_module(desc.source, &parsed)?;
         self.shader_modules.insert(ModuleEntry {
-            parsed,
+            parsed: module.parsed,
             serial,
-            obj,
+            obj: module.obj,
         })
+    }
+
+    /// Checks a shader module on `executor`'s blocking pool, off the frame thread; the words are
+    /// copied here. Install the result with [`Self::poll_shader_module`] or
+    /// [`Self::wait_shader_module`]. The checks are those of [`Self::create_shader_module`] and
+    /// take milliseconds for a large module; installing it takes none of that time.
+    ///
+    /// Unlike a pipeline, a module has no check that is made here: whatever is wrong with it
+    /// is told when polling.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::OutOfMemory`] when there is no room for the copy; [`RhiError::DeviceLost`].
+    pub fn compile_shader_module(
+        &self,
+        desc: &ShaderModuleDescriptor<'_>,
+        executor: &Executor,
+    ) -> Result<PendingShaderModule, RhiError> {
+        self.alive()?;
+        let ShaderSource::SpirV(source) = desc.source;
+        let mut words = Vec::new();
+        words.try_reserve_exact(source.len()).map_err(|_| {
+            RhiError::out_of_memory(u64::try_from(size_of_val(source)).unwrap_or(u64::MAX))
+        })?;
+        words.extend_from_slice(source);
+        let (admission, features) = (self.backend.admission(), self.features);
+        let task = executor.unblock(move || admission.admit(ShaderSource::SpirV(&words), features));
+        Ok(PendingShaderModule::new(self.id, task))
+    }
+
+    /// Installs a checked shader module: `None` while it is checked, then its result once.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create_shader_module`]; [`RhiError::Task`] if the task failed or the
+    /// result was already taken; [`RhiError::ForeignHandle`] if another device began it, which
+    /// leaves the result for that device; [`RhiError::DeviceLost`].
+    pub fn poll_shader_module(
+        &mut self,
+        pending: &mut PendingShaderModule,
+    ) -> Option<Result<ShaderModule, RhiError>> {
+        let module = pending.poll(self.id)?;
+        Some(module.and_then(|module| self.install_module(module)))
+    }
+
+    /// Blocks until a shader module is checked and installs it. Only outside pool work, as
+    /// [`Self::wait_render_pipeline`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::poll_shader_module`].
+    pub fn wait_shader_module(
+        &mut self,
+        pending: PendingShaderModule,
+    ) -> Result<ShaderModule, RhiError> {
+        let module = pending.wait(self.id)?;
+        self.install_module(module)
     }
 
     /// A shader module's entry points.
@@ -1060,8 +1211,10 @@ impl Device {
     fn prepare_render(
         &mut self,
         desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
     ) -> Result<PreparedRender, RhiError> {
         self.alive()?;
+        self.require(options.required_features())?;
         let layout = self.pipeline_layouts.get(desc.layout)?;
         let groups = layout
             .info
@@ -1093,8 +1246,15 @@ impl Device {
             }),
             _ => None,
         };
-        let (key, info) =
-            validate_render(desc, layout.serial, &groups, vertex, fragment, &self.limits)?;
+        let (key, info) = validate_render(
+            desc,
+            options,
+            layout.serial,
+            &groups,
+            vertex,
+            fragment,
+            &self.limits,
+        )?;
         // Vulkan counts an output without a color target too (DECISIONS.md #66). Outputs are
         // sorted by location.
         if self.backend.native()
@@ -1196,7 +1356,51 @@ impl Device {
         &mut self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipeline, RhiError> {
-        let (key, info, prepared) = self.prepare_render(desc)?;
+        self.create_render_pipeline_with(desc, &RenderPipelineOptions::default())
+    }
+
+    /// [`Self::create_render_pipeline`] with state that needs an optional feature.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::UnsupportedFeatures`] for an option whose feature the device was created
+    /// without, then as [`Self::create_render_pipeline`].
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+    /// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    /// # let source = ShaderSource::SpirV(&spirv);
+    /// let clamp = adapter.features() & DeviceFeatures::DEPTH_CLAMP;
+    /// let mut device = adapter.request_device_with_features(&DeviceDescriptor::default(), clamp)?;
+    /// # let module = device.create_shader_module(&ShaderModuleDescriptor { label: None, source })?;
+    /// # let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
+    /// let casters = RenderPipelineDescriptor {
+    ///     label: Some("shadow casters"),
+    ///     layout,
+    ///     vertex: VertexState { module, entry_point: Some("vs"), buffers: &[] },
+    ///     primitive: PrimitiveState::default(),
+    ///     depth_stencil: Some(DepthStencilState {
+    ///         format: TextureFormat::Depth32Float,
+    ///         depth_write_enabled: true,
+    ///         depth_compare: CompareFunction::Less,
+    ///         stencil: StencilState::default(),
+    ///         bias: DepthBiasState::default(),
+    ///     }),
+    ///     multisample: MultisampleState::default(),
+    ///     fragment: None,
+    /// };
+    /// let options = RenderPipelineOptions::default().with_depth_clamp(!clamp.is_empty());
+    /// device.create_render_pipeline_with(&casters, &options)?;
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn create_render_pipeline_with(
+        &mut self,
+        desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
+    ) -> Result<RenderPipeline, RhiError> {
+        let (key, info, prepared) = self.prepare_render(desc, options)?;
         let sources = Sources {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
@@ -1228,7 +1432,22 @@ impl Device {
         desc: &RenderPipelineDescriptor<'_>,
         executor: &Executor,
     ) -> Result<PendingRenderPipeline, RhiError> {
-        let (key, info, prepared) = self.prepare_render(desc)?;
+        self.compile_render_pipeline_with(desc, &RenderPipelineOptions::default(), executor)
+    }
+
+    /// [`Self::compile_render_pipeline`] with state that needs an optional feature.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::UnsupportedFeatures`] for an option whose feature the device was created
+    /// without, then as [`Self::compile_render_pipeline`].
+    pub fn compile_render_pipeline_with(
+        &mut self,
+        desc: &RenderPipelineDescriptor<'_>,
+        options: &RenderPipelineOptions,
+        executor: &Executor,
+    ) -> Result<PendingRenderPipeline, RhiError> {
+        let (key, info, prepared) = self.prepare_render(desc, options)?;
         let sources = Sources {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],

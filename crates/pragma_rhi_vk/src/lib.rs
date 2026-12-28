@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 mod admit;
 mod registry;
 mod slang;
@@ -26,6 +26,7 @@ pub use transfer::dispatch::{
 };
 pub use transfer::jobs::PipelineJob;
 pub use transfer::limits::DeviceLimits;
+pub use transfer::memory::{AdapterMemory, MemoryBudget};
 pub use transfer::present::{
     AlphaKind, Frame, Instance, PresentModeKind, Surface, SurfaceConfig, SurfaceFault,
     SurfaceSupport,
@@ -38,9 +39,9 @@ pub use transfer::render::{
 };
 pub use transfer::staging::BufferMemory;
 pub use transfer::texture::{
-    Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
-    SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
-    ViewSpec,
+    Address, BufferLayout, Compare, Compression, FormatSupport, ImageKind, ImageUse, MAX_SAMPLERS,
+    MAX_VIEWS, SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect,
+    ViewKind, ViewSpec,
 };
 pub use transfer::timestamps::{MAX_TIMESTAMP_QUERIES, MAX_TIMESTAMP_SLOTS};
 pub use transfer::{Adapter, Device, Transfer};
@@ -57,7 +58,7 @@ pub use transfer::{graphics, scan};
 #[non_exhaustive]
 pub enum Error {
     /// Missing library or entry point.
-    #[error("Vulkan loader unavailable: {0}")]
+    #[error("the Vulkan library is missing, so no Vulkan driver is installed: {0}")]
     Loader(String),
     /// The loader failed its version query.
     #[error("Vulkan version query failed: {0}")]
@@ -77,9 +78,18 @@ pub enum Error {
     /// Lost device epoch.
     #[error("Vulkan device lost")]
     Lost,
-    /// Host or device budget exhausted.
+    /// The driver or the system refused memory.
     #[error("Vulkan allocation failed for {0} bytes")]
     Memory(u64),
+    /// An allocation would go over what the device may take of a heap; the driver was not asked.
+    /// See [`MemoryBudget::limit`].
+    #[error("an allocation of {bytes} bytes goes over the device's limit of {limit} bytes")]
+    MemoryLimit {
+        /// The size of the allocation.
+        bytes: u64,
+        /// What the device may allocate of that heap in all.
+        limit: u64,
+    },
     /// No eligible host-visible type for the buffer's memoryTypeBits.
     #[error(
         "no compatible host-visible type (bits {bits:#010x}, require non-coherent: {non_coherent})"
@@ -129,7 +139,10 @@ pub enum Error {
     #[error("native texture: {0}")]
     Texture(&'static str),
     /// No suitable native adapter.
-    #[error("native Vulkan adapter enumeration unavailable")]
+    #[error(
+        "unavailable: no Vulkan driver, no device with Vulkan 1.2, timeline semaphores and a \
+         queue for graphics and compute, or a feature this device lacks"
+    )]
     Unavailable,
 }
 
@@ -156,6 +169,21 @@ impl core::fmt::Debug for Loader {
     }
 }
 
+/// Held while the Vulkan loader lists or changes its drivers, layers, instances and devices
+/// (DECISIONS.md #89): it is one library with global tables for the whole process, and version
+/// 1.4.341 crashed while one thread listed the devices of an instance and another loaded the
+/// functions of a device of another instance. Vulkan allows both at once, so this is a
+/// precaution against a loader's fault and nothing here rests on it. Calls through the tables
+/// of a device do not enter the loader, so no path of a frame takes it.
+///
+/// Never held while anything is dropped that takes it: the last owner of an instance or of a
+/// device.
+fn loader_lock() -> MutexGuard<'static, ()> {
+    static LOADER: Mutex<()> = Mutex::new(());
+    // It guards no data, so a panic leaves nothing half done.
+    LOADER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn checked<T>(
     entry: Result<T, Error>,
     query: impl FnOnce(&T) -> Result<Option<u32>, Error>,
@@ -172,6 +200,7 @@ impl Loader {
     /// Load the platform runtime or return a loader, query or version error.
     #[allow(unsafe_code)]
     pub fn load() -> Result<Self, Error> {
+        let _loader = loader_lock();
         // SAFETY: ash uses the fixed platform Vulkan library name and ABI.
         // We trust the system search path and library init/fini. Entry owns
         // the library and no symbol escapes it, including on early return.
@@ -221,16 +250,103 @@ mod tests {
         assert_eq!(Arc::strong_count(&entry), 1);
     }
 
+    /// Each step that enters the loader waits while another thread is in it.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn steps_that_enter_the_loader_wait_for_each_other() {
+        fn waits<T: Send + 'static>(name: &str, step: impl FnOnce() -> T + Send + 'static) -> T {
+            let (done, finished) = std::sync::mpsc::channel();
+            let held = loader_lock();
+            let thread = std::thread::spawn(move || {
+                let result = step();
+                done.send(()).unwrap();
+                result
+            });
+            let early = finished.recv_timeout(std::time::Duration::from_millis(50));
+            drop(held);
+            let result = thread.join().unwrap();
+            assert!(early.is_err(), "{name} did not wait");
+            result
+        }
+        let loader = waits("load", Loader::load).unwrap();
+        let instance = waits("instance", move || loader.instance()).unwrap();
+        let (instance, adapters) = waits("adapters", move || {
+            let adapters = instance.adapters();
+            (instance, adapters)
+        });
+        let adapter = adapters.unwrap().remove(0);
+        let (adapter, device) = waits("open", move || {
+            let device = adapter.open();
+            (adapter, device)
+        });
+        let mut device = device.unwrap();
+        // The paths of a frame do not enter it.
+        let held = loader_lock();
+        let id = device.allocate(16).unwrap();
+        device.submit(&[Transfer::Clear(id, 0, 16)], 1).unwrap();
+        device.poll(Some(1)).unwrap();
+        device.memory_budget();
+        drop(held);
+        waits("drop of a device", move || drop(device));
+        drop(instance);
+        waits("drop of an instance", move || drop(adapter));
+    }
+
+    /// Instances, adapters and devices made and dropped on four threads, while a fifth goes on
+    /// using a device. It has never failed without the lock either: it shows that the lock
+    /// is not in the way of anything, not what the loader would do without it.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn instances_of_several_threads() {
+        const ROUNDS: usize = 12;
+        let open = || Loader::load()?.try_adapters()?.remove(0).open();
+        let work = |device: &mut Device, index| -> Result<(), Error> {
+            let id = device.allocate(256)?;
+            device.submit(&[Transfer::Clear(id, 0, 256)], index)?;
+            device.poll(Some(index))?;
+            device.release(id);
+            Ok(())
+        };
+        let running = std::sync::atomic::AtomicUsize::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for Done<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let _done = Done(&running);
+                    for _ in 0..ROUNDS {
+                        work(&mut open().unwrap(), 1).unwrap();
+                    }
+                });
+            }
+            let mut device = open().unwrap();
+            let mut index = 0;
+            while running.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                index += 1;
+                work(&mut device, index).unwrap();
+            }
+        });
+    }
+
     #[test]
     fn a_loader_without_drivers_has_no_adapters() {
         assert!(matches!(
             transfer::instance_error(vk::Result::ERROR_INCOMPATIBLE_DRIVER),
             Error::Unavailable
         ));
-        // Other creation failures keep their code or type.
+        // An older loader has another code for it: 1.2.176 on the GTX 650, with no driver file.
         assert!(matches!(
             transfer::instance_error(vk::Result::ERROR_INITIALIZATION_FAILED),
-            Error::Driver(-3)
+            Error::Unavailable
+        ));
+        // Other failures keep their code or type.
+        assert!(matches!(
+            transfer::instance_error(vk::Result::ERROR_LAYER_NOT_PRESENT),
+            Error::Driver(-6)
         ));
         assert!(matches!(
             transfer::instance_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),

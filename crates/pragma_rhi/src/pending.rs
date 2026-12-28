@@ -1,4 +1,4 @@
-//! Pipelines compiled off the frame thread, as pragma.core async tasks (DECISIONS.md #2).
+//! Pipelines and shader modules compiled off the frame thread, as pragma.core async tasks (DECISIONS.md #2).
 //!
 //! [`Device::compile_render_pipeline`](crate::Device::compile_render_pipeline) validates the
 //! descriptor on the calling thread — every descriptor error is reported there, synchronously —
@@ -10,11 +10,11 @@ use core::fmt;
 
 use pragma_core::tasks::{AsyncError, AsyncHandle};
 
-use crate::backend::{ComputePipelineObj, RenderPipelineObj};
+use crate::backend::{AdmittedShader, ComputePipelineObj, RenderPipelineObj};
 use crate::pipeline::{
     ComputeKey, ComputePipelineInfo, PipelineMeta, RenderKey, RenderPipelineInfo,
 };
-use crate::{PipelineLayout, RhiError, ShaderModule};
+use crate::{PipelineLayout, ResourceKind, RhiError, ShaderModule};
 
 enum State<O> {
     /// Served from the pipeline cache: nothing to compile.
@@ -226,5 +226,96 @@ impl PendingComputePipeline {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.0.is_ready()
+    }
+}
+
+/// A shader module being checked on a pragma.core executor's blocking pool; returned by
+/// [`Device::compile_shader_module`](crate::Device::compile_shader_module) and turned into a
+/// [`ShaderModule`] by [`Device::poll_shader_module`](crate::Device::poll_shader_module) or
+/// [`Device::wait_shader_module`](crate::Device::wait_shader_module) of the same device. Dropping
+/// it discards the result.
+///
+/// ```
+/// # use pragma_rhi::*;
+/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// # let spirv = include_bytes!("../tests/shaders/docs.spv").as_chunks().0;
+/// # let spirv: Vec<u32> = spirv.iter().map(|word| u32::from_le_bytes(*word)).collect();
+/// # use pragma_core::jobs::{PoolConfig, ThreadPool};
+/// # use pragma_core::tasks::{AsyncConfig, Executor};
+/// # let pool = ThreadPool::new(PoolConfig::default().with_workers(2))?;
+/// # let executor = Executor::new(&pool, AsyncConfig::default())?;
+/// let desc = ShaderModuleDescriptor { label: Some("forward"), source: ShaderSource::SpirV(&spirv) };
+/// let mut pending = device.compile_shader_module(&desc, &executor)?;
+/// // In a frame loop: poll once per frame, and compile the pipelines once it is there.
+/// let module = loop {
+///     if let Some(result) = device.poll_shader_module(&mut pending) {
+///         break result?;
+///     }
+///     std::thread::yield_now();
+/// };
+/// assert_eq!(device.shader_module_info(module)?.entry_points.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[must_use = "a checked module is installed only by polling or waiting on it"]
+pub struct PendingShaderModule {
+    device: u32,
+    task: Option<AsyncHandle<Result<AdmittedShader, RhiError>>>,
+}
+
+impl PendingShaderModule {
+    pub(crate) const fn new(
+        device: u32,
+        task: AsyncHandle<Result<AdmittedShader, RhiError>>,
+    ) -> Self {
+        Self {
+            device,
+            task: Some(task),
+        }
+    }
+
+    /// Whether polling would return a result now.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.task.as_ref().is_none_or(AsyncHandle::is_finished)
+    }
+
+    /// What was checked may have been checked for less than another device needs.
+    const fn owned_by(&self, device: u32) -> Result<(), RhiError> {
+        if self.device == device {
+            return Ok(());
+        }
+        Err(RhiError::ForeignHandle {
+            resource: ResourceKind::ShaderModule,
+        })
+    }
+
+    pub(crate) fn poll(&mut self, device: u32) -> Option<Result<AdmittedShader, RhiError>> {
+        if let Err(foreign) = self.owned_by(device) {
+            return Some(Err(foreign));
+        }
+        let Some(task) = &mut self.task else {
+            return Some(Err(RhiError::Task(AsyncError::Consumed)));
+        };
+        if !task.is_finished() {
+            return None;
+        }
+        let result = task.poll_ready()?;
+        self.task = None;
+        Some(result.map_err(RhiError::Task).and_then(|checked| checked))
+    }
+
+    pub(crate) fn wait(self, device: u32) -> Result<AdmittedShader, RhiError> {
+        self.owned_by(device)?;
+        let task = self.task.ok_or(RhiError::Task(AsyncError::Consumed))?;
+        task.wait().map_err(RhiError::Task)?
+    }
+}
+
+impl fmt::Debug for PendingShaderModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingShaderModule")
+            .field("ready", &self.is_ready())
+            .finish_non_exhaustive()
     }
 }

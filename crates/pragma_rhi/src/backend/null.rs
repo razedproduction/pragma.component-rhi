@@ -21,6 +21,8 @@ use crate::{Extent3d, LoadOp, RhiError, StoreOp};
 #[derive(Debug)]
 pub(crate) struct NullDevice {
     budget: u64,
+    /// What the device may take of the budget.
+    limit: u64,
     allocated: u64,
     lost: bool,
     next_id: NullId,
@@ -34,7 +36,7 @@ pub(crate) struct NullDevice {
 }
 
 const fn oom(bytes: u64) -> RhiError {
-    RhiError::OutOfMemory { bytes }
+    RhiError::out_of_memory(bytes)
 }
 
 fn byte_range(offset: u64, len: u64) -> Result<core::ops::Range<usize>, RhiError> {
@@ -45,9 +47,10 @@ fn byte_range(offset: u64, len: u64) -> Result<core::ops::Range<usize>, RhiError
 }
 
 impl NullDevice {
-    pub(crate) fn new(budget: u64, latency: u32) -> Self {
+    pub(crate) fn new(budget: u64, limit: Option<u64>, latency: u32) -> Self {
         Self {
             budget,
+            limit: limit.map_or(budget, |limit| limit.min(budget)),
             allocated: 0,
             lost: false,
             next_id: 0,
@@ -90,16 +93,33 @@ impl NullDevice {
         self.allocated
     }
 
-    /// Accounts `bytes` against the budget and names the new resource's memory.
+    /// The configured budget is the only memory there is, and this device its only user.
+    pub(crate) const fn memory_budget(&self) -> crate::MemoryBudget {
+        crate::MemoryBudget {
+            heap: self.budget,
+            budget: self.budget,
+            used: self.allocated,
+            measured: true,
+            limit: self.limit,
+            allocated: self.allocated,
+            host_limit: self.limit,
+            host_allocated: self.allocated,
+        }
+    }
+
+    /// Accounts `bytes` against the limit and names the new resource's memory.
     pub(crate) fn allocate(&mut self, bytes: u64) -> Result<NullId, RhiError> {
         match self.allocated.checked_add(bytes) {
-            Some(total) if total <= self.budget => {
+            Some(total) if total <= self.limit => {
                 let id = self.next_id;
-                self.next_id = id.checked_add(1).ok_or(oom(bytes))?;
+                self.next_id = id.checked_add(1).ok_or_else(|| oom(bytes))?;
                 self.allocated = total;
                 Ok(id)
             }
-            _ => Err(oom(bytes)),
+            _ => Err(RhiError::OutOfMemory {
+                bytes,
+                limit: Some(self.limit),
+            }),
         }
     }
 
@@ -382,24 +402,30 @@ mod tests {
 
     #[test]
     fn budget_is_enforced() {
-        let mut device = NullDevice::new(100, 0);
+        let mut device = NullDevice::new(100, None, 0);
         assert_eq!(device.allocate(60), Ok(0));
-        assert_eq!(
-            device.allocate(41),
-            Err(RhiError::OutOfMemory { bytes: 41 })
-        );
-        assert_eq!(
-            device.allocate(u64::MAX),
-            Err(RhiError::OutOfMemory { bytes: u64::MAX })
-        );
+        let over = |bytes, limit| {
+            Err(RhiError::OutOfMemory {
+                bytes,
+                limit: Some(limit),
+            })
+        };
+        assert_eq!(device.allocate(41), over(41, 100));
+        assert_eq!(device.allocate(u64::MAX), over(u64::MAX, 100));
         device.release(0, 60);
         assert_eq!(device.allocate(100), Ok(1));
         assert_eq!(device.allocated(), 100);
+        // A program can lower the budget and not raise it.
+        assert_eq!(NullDevice::new(100, Some(40), 0).allocate(41), over(41, 40));
+        assert_eq!(
+            NullDevice::new(100, Some(400), 0).allocate(101),
+            over(101, 100)
+        );
     }
 
     #[test]
     fn memory_reads_zero_until_written() {
-        let mut device = NullDevice::new(1 << 20, 0);
+        let mut device = NullDevice::new(1 << 20, None, 0);
         let id = device.allocate(16).unwrap_or_default();
         assert_eq!(device.read(id, 0, 8), Ok(vec![0; 8]));
         assert_eq!(device.write(id, 4, &[1, 2, 3, 4]), Ok(()));

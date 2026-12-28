@@ -544,7 +544,14 @@ fn native_renders_to_the_largest_attachment() -> Result {
 #[test]
 #[ignore = "Vulkan hardware"]
 fn native_buffer_sizes_and_ranges() -> Result {
-    let mut d = device(|_| {})?;
+    // The driver may allow gigabytes; `capabilities` makes a buffer above this.
+    let clip = |l: &mut Limits| {
+        l.max_buffer_size = l.max_buffer_size.min(256 << 20);
+        let most = l.max_buffer_size;
+        l.max_uniform_buffer_binding_size = l.max_uniform_buffer_binding_size.min(most);
+        l.max_storage_buffer_binding_size = l.max_storage_buffer_binding_size.min(most);
+    };
+    let mut d = device(clip)?;
     let l = *d.limits();
     let big = buffer(&mut d, l.max_buffer_size, BufferUsages::STORAGE)?;
     d.write_buffer(big, l.max_buffer_size - 4, &[7; 4])?;
@@ -571,6 +578,7 @@ fn native_buffer_sizes_and_ranges() -> Result {
         // less refuses the same range.
         let whole = max == l.max_buffer_size;
         let mut d = device(|l| {
+            clip(l);
             if whole {
                 l.max_uniform_buffer_binding_size = l.max_uniform_buffer_binding_size.min(max - 4);
                 l.max_storage_buffer_binding_size = l.max_storage_buffer_binding_size.min(max - 4);
@@ -581,7 +589,7 @@ fn native_buffer_sizes_and_ranges() -> Result {
         let set = group_layout(&mut d, &entries(0, 1, ty, ShaderStages::COMPUTE))?;
         exceeds(group(&mut d, set, &[range(id, 0, refused)]), name);
         drop(d);
-        let mut d = device(|_| {})?;
+        let mut d = device(clip)?;
         let id = buffer(&mut d, max, usage)?;
         let set = group_layout(&mut d, &entries(0, 1, ty, ShaderStages::COMPUTE))?;
         group(&mut d, set, &[range(id, 0, max)])?;

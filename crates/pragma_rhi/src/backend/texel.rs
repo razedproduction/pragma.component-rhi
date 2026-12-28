@@ -116,6 +116,14 @@ impl Texel {
         texel
     }
 
+    fn channels<const N: usize>(channels: &[f64], encode: impl Fn(f64) -> [u8; N]) -> Self {
+        let mut texel = Self::of(&[]);
+        for channel in channels {
+            texel.push(&encode(*channel));
+        }
+        texel
+    }
+
     fn f32s(channels: &[f64]) -> Self {
         let mut texel = Self::of(&[]);
         for channel in channels {
@@ -136,6 +144,11 @@ impl Texel {
 /// Clamped to `0..=255` before the cast.
 fn unorm8(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Clamped to `-127..=127` before the cast.
+fn snorm8(value: f64) -> u8 {
+    ((value.clamp(-1.0, 1.0) * 127.0).round() as i8).to_le_bytes()[0]
 }
 
 fn srgb8(linear: f64) -> u8 {
@@ -204,6 +217,20 @@ pub(crate) fn encode_color(format: TextureFormat, color: Color) -> Option<Texel>
         TextureFormat::Rgba32Float => Texel::f32s(&[r, g, b, a]),
         // An integer clear value converts by truncation, saturating at the range (as `as`).
         TextureFormat::R32Uint => Texel::of(&[&(r as u32).to_le_bytes()]),
+        TextureFormat::R8Snorm => Texel::channels(&[r], |v| [snorm8(v)]),
+        TextureFormat::R8Uint => Texel::channels(&[r], |v| (v as u8).to_le_bytes()),
+        TextureFormat::R8Sint => Texel::channels(&[r], |v| (v as i8).to_le_bytes()),
+        TextureFormat::Rg8Snorm => Texel::channels(&[r, g], |v| [snorm8(v)]),
+        TextureFormat::Rg8Uint => Texel::channels(&[r, g], |v| (v as u8).to_le_bytes()),
+        TextureFormat::Rg8Sint => Texel::channels(&[r, g], |v| (v as i8).to_le_bytes()),
+        TextureFormat::R16Uint => Texel::channels(&[r], |v| (v as u16).to_le_bytes()),
+        TextureFormat::R16Sint => Texel::channels(&[r], |v| (v as i16).to_le_bytes()),
+        TextureFormat::Rg16Uint => Texel::channels(&[r, g], |v| (v as u16).to_le_bytes()),
+        TextureFormat::Rg16Sint => Texel::channels(&[r, g], |v| (v as i16).to_le_bytes()),
+        TextureFormat::Rg16Float => Texel::f16s(&[r, g]),
+        TextureFormat::R32Sint => Texel::channels(&[r], |v| (v as i32).to_le_bytes()),
+        TextureFormat::Rg32Uint => Texel::channels(&[r, g], |v| (v as u32).to_le_bytes()),
+        TextureFormat::Rg32Sint => Texel::channels(&[r, g], |v| (v as i32).to_le_bytes()),
         TextureFormat::Bc1RgbaUnorm
         | TextureFormat::Bc1RgbaUnormSrgb
         | TextureFormat::Bc2RgbaUnorm

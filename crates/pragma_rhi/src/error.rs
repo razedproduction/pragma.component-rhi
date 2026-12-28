@@ -36,11 +36,34 @@ pub enum RhiError {
     #[error("unsupported device features: {0:?}")]
     UnsupportedFeatures(crate::DeviceFeatures),
     /// An allocation failed, in host memory (`try_reserve`) or in device memory.
-    #[error("out of memory while allocating {bytes} bytes")]
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// // A device that may hold 1 MiB, asked for 2.
+    /// let mut device = adapter.with_memory_limit(1 << 20).request_device(&DeviceDescriptor::default())?;
+    /// let desc = BufferDescriptor { label: None, size: 2 << 20, usage: BufferUsages::VERTEX };
+    /// match device.create_buffer(&desc) {
+    ///     // This crate's limit: wait for what was destroyed, destroy more, or raise it.
+    ///     Err(RhiError::OutOfMemory { limit: Some(limit), .. }) => assert_eq!(limit, 1 << 20),
+    ///     // The driver had no more: take a lower quality level.
+    ///     Err(RhiError::OutOfMemory { .. }) => unreachable!(),
+    ///     other => { other?; }
+    /// }
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[error("out of memory while allocating {bytes} bytes{}", over(*.limit))]
     #[non_exhaustive]
     OutOfMemory {
         /// The size of the allocation that failed (`u64::MAX` when the size itself overflowed).
         bytes: u64,
+        /// What the device may allocate of the memory in question, if that limit refused the
+        /// allocation and the driver was not asked ([`MemoryBudget::limit`] or
+        /// [`MemoryBudget::host_limit`]); `None` if the driver or the system had no memory.
+        ///
+        /// [`MemoryBudget::limit`]: crate::MemoryBudget::limit
+        /// [`MemoryBudget::host_limit`]: crate::MemoryBudget::host_limit
+        limit: Option<u64>,
     },
     /// The device was lost (driver reset, removal); every handle of it is now unusable and the
     /// engine has to create a new device.
@@ -184,7 +207,19 @@ impl From<SurfaceError> for RhiError {
     }
 }
 
+/// The end of the message of [`RhiError::OutOfMemory`].
+fn over(limit: Option<u64>) -> String {
+    limit.map_or_else(String::new, |limit| {
+        format!(": over the device's limit of {limit} bytes")
+    })
+}
+
 impl RhiError {
+    /// The driver or the system refused memory.
+    pub(crate) const fn out_of_memory(bytes: u64) -> Self {
+        Self::OutOfMemory { bytes, limit: None }
+    }
+
     pub(crate) const fn frame(reason: &'static str) -> Self {
         Self::Frame { reason }
     }
@@ -227,7 +262,7 @@ mod tests {
     #[test]
     fn messages_name_the_failure() {
         assert_eq!(
-            RhiError::OutOfMemory { bytes: 64 }.to_string(),
+            RhiError::out_of_memory(64).to_string(),
             "out of memory while allocating 64 bytes"
         );
         assert_eq!(RhiError::DeviceLost.to_string(), "the device was lost");

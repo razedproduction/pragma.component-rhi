@@ -274,6 +274,21 @@ fn loss_reaches_every_entry_point() {
             &executor,
         )
         .expect("started");
+    let words = include_bytes!("shaders/docs.spv").as_chunks().0;
+    let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    let module_desc = ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(&words),
+    };
+    let checking = device
+        .compile_shader_module(&module_desc, &executor)
+        .expect("started");
+    let mut checked = device
+        .compile_shader_module(&module_desc, &executor)
+        .expect("started");
+    while !checked.is_ready() {
+        std::thread::yield_now();
+    }
     let (release, gate) = mpsc::channel::<()>();
     let producing = device
         .upload_async(
@@ -333,6 +348,23 @@ fn loss_reaches_every_entry_point() {
             "wait_compute_pipeline",
             device.wait_compute_pipeline(compiling).map(drop),
         ),
+        (
+            "compile_shader_module",
+            device
+                .compile_shader_module(&module_desc, &executor)
+                .map(drop),
+        ),
+        (
+            "wait_shader_module",
+            device.wait_shader_module(checking).map(drop),
+        ),
+        (
+            "poll_shader_module",
+            device
+                .poll_shader_module(&mut checked)
+                .map_or(Ok(()), |r| r.map(drop)),
+        ),
+        ("memory_budget", device.memory_budget().map(drop)),
         ("wait_upload", device.wait_upload(producing)),
         (
             "poll_readback",

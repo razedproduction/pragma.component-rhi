@@ -101,6 +101,15 @@ impl Model {
         }
     }
 
+    /// Whether `bytes` more fit. A creation that finds no room polls and looks again.
+    fn fits(&mut self, bytes: u64) -> bool {
+        if self.allocated() + bytes > BUDGET {
+            self.poll(None);
+            self.retire();
+        }
+        self.allocated() + bytes <= BUDGET
+    }
+
     /// What the null backend reports when polled, waiting for `wait` if given.
     fn poll(&mut self, wait: Option<u64>) {
         let settled = self.submitted.saturating_sub(u64::from(LATENCY));
@@ -154,7 +163,7 @@ impl Harness {
                     size,
                     usage: BufferUsages::STORAGE,
                 });
-                if m.allocated() + size > BUDGET {
+                if !m.fits(size) {
                     assert!(
                         matches!(result, Err(RhiError::OutOfMemory { bytes, .. }) if bytes == size),
                         "over budget is OutOfMemory, got {result:?}"
@@ -191,7 +200,7 @@ impl Harness {
                         matches!(result, Err(RhiError::InvalidDescriptor { .. })),
                         "a mip chain longer than the size allows is invalid, got {result:?}"
                     );
-                } else if m.allocated() + bytes > BUDGET {
+                } else if !m.fits(bytes) {
                     assert!(
                         matches!(result, Err(RhiError::OutOfMemory { bytes: b, .. }) if b == bytes),
                         "over budget is OutOfMemory, got {result:?}"

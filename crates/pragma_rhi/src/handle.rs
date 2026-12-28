@@ -268,17 +268,11 @@ impl<H: Handle, T> Table<H, T> {
     }
 
     pub(crate) fn get(&self, handle: H) -> Result<&T, RhiError> {
-        self.slot(handle)?
-            .value
-            .as_ref()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })
+        self.slot(handle)?.value.as_ref().ok_or_else(stale::<H>)
     }
 
     pub(crate) fn get_mut(&mut self, handle: H) -> Result<&mut T, RhiError> {
-        self.slot_mut(handle)?
-            .value
-            .as_mut()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })
+        self.slot_mut(handle)?.value.as_mut().ok_or_else(stale::<H>)
     }
 
     /// Removes the value; the handle and every copy of it go stale. A slot whose generation
@@ -287,10 +281,7 @@ impl<H: Handle, T> Table<H, T> {
         self.slot(handle)?;
         self.free.try_reserve(1).map_err(|_| oom::<u32>())?;
         let slot = self.slot_mut(handle)?;
-        let value = slot
-            .value
-            .take()
-            .ok_or(RhiError::StaleHandle { resource: H::KIND })?;
+        let value = slot.value.take().ok_or_else(stale::<H>)?;
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.free.push(handle.raw().index);
@@ -307,10 +298,13 @@ impl<H: Handle, T> Table<H, T> {
     }
 }
 
+/// Made only where it is returned: every use of a handle passes there.
+fn stale<H: Handle>() -> RhiError {
+    RhiError::StaleHandle { resource: H::KIND }
+}
+
 fn oom<T>() -> RhiError {
-    RhiError::OutOfMemory {
-        bytes: core::mem::size_of::<T>() as u64,
-    }
+    RhiError::out_of_memory(core::mem::size_of::<T>() as u64)
 }
 
 #[cfg(test)]

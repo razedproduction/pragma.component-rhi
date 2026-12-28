@@ -83,7 +83,8 @@ fn reversed(range: &Range<u32>) -> bool {
 /// How a resource is used inside a usage scope (a render pass, or one dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
-    /// Any read-only use: vertex, index, uniform, read-only storage, sampled.
+    /// Any read-only use: vertex, index, uniform, read-only storage, sampled, or a depth
+    /// attachment that is only read.
     Read,
     /// A writable storage binding.
     Storage,
@@ -211,14 +212,12 @@ impl<'d> Ctx<'d> {
 
     fn batch(&self, buffer: &'d CommandBuffer) -> Result<Batch<'d>, RhiError> {
         if buffer.out_of_memory {
-            return Err(RhiError::OutOfMemory { bytes: 0 });
+            return Err(RhiError::out_of_memory(0));
         }
         let label = buffer.label.as_deref();
         let mut ops = smallvec::SmallVec::<[Op; 1]>::new();
         ops.try_reserve_exact(buffer.commands.len())
-            .map_err(|_| RhiError::OutOfMemory {
-                bytes: buffer.commands.len() as u64,
-            })?;
+            .map_err(|_| RhiError::out_of_memory(buffer.commands.len() as u64))?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
         let mut indirect = 0usize;
         for command in &buffer.commands {
@@ -368,12 +367,11 @@ impl<'d> Ctx<'d> {
             }
             Command::RenderPass(pass) => {
                 let pass = self.render_pass(site, pass)?;
-                let index = u32::try_from(passes.len()).map_err(|_| RhiError::OutOfMemory {
-                    bytes: passes.len() as u64,
-                })?;
+                let index = u32::try_from(passes.len())
+                    .map_err(|_| RhiError::out_of_memory(passes.len() as u64))?;
                 passes
                     .try_reserve(1)
-                    .map_err(|_| RhiError::OutOfMemory { bytes: 1 })?;
+                    .map_err(|_| RhiError::out_of_memory(1))?;
                 passes.push(pass);
                 Ok(Op::RenderPass(index))
             }
@@ -397,9 +395,6 @@ impl<'d> Ctx<'d> {
         })?;
         site.check(info.sample_count == 1, || {
             "multisampled textures cannot be copied".to_owned()
-        })?;
-        site.check(!info.format.has_depth(), || {
-            "copies of depth/stencil textures are not supported".to_owned()
         })?;
         site.check(copy.mip_level < info.mip_level_count, || {
             format!(
@@ -446,6 +441,9 @@ impl<'d> Ctx<'d> {
         size: Extent3d,
         usage: BufferUsages,
     ) -> Result<BufRegion<'d>, RhiError> {
+        site.check(!format.has_depth(), || {
+            "a depth/stencil texture is copied only to a texture of its format".to_owned()
+        })?;
         let entry = self.buffer(copy.buffer)?;
         let layout = copy.layout;
         site.check(entry.info.usage.contains(usage), || {
@@ -738,6 +736,7 @@ impl<'d> Ctx<'d> {
         site: Site<'_>,
         scope: &mut Scope,
         view: TextureView,
+        usage: Use,
     ) -> Result<(), RhiError> {
         let info = &self.views.get(view)?.info;
         scope.texture(
@@ -745,7 +744,7 @@ impl<'d> Ctx<'d> {
             info.texture,
             info.base_mip_level..info.base_mip_level.saturating_add(1),
             info.base_array_layer..info.base_array_layer.saturating_add(1),
-            Use::Attachment,
+            usage,
         )
     }
 
@@ -758,7 +757,7 @@ impl<'d> Ctx<'d> {
     ) -> Result<ColorOp<'d>, RhiError> {
         let (target, width, height) = self.attachment(site, attachment.view, false)?;
         Self::same_shape(site, shape, (width, height, target.info.sample_count))?;
-        self.scope_attachment(site, scope, attachment.view)?;
+        self.scope_attachment(site, scope, attachment.view, Use::Attachment)?;
         let resolve = match attachment.resolve_target {
             Some(view) => {
                 site.check(target.info.sample_count > 1, || {
@@ -775,7 +774,7 @@ impl<'d> Ctx<'d> {
                 site.check((resolve_width, resolve_height) == (width, height), || {
                     "a resolve target must have its attachment's size".to_owned()
                 })?;
-                self.scope_attachment(site, scope, view)?;
+                self.scope_attachment(site, scope, view, Use::Attachment)?;
                 Some(resolve)
             }
             None => None,
@@ -851,21 +850,28 @@ impl<'d> Ctx<'d> {
             Some(attachment) => {
                 let (target, width, height) = self.attachment(site, attachment.view, true)?;
                 Self::same_shape(site, &mut shape, (width, height, target.info.sample_count))?;
-                self.scope_attachment(site, &mut scope, attachment.view)?;
                 let format = target.info.format;
-                let depth_ops = attachment
-                    .depth_ops
-                    .ok_or_else(|| site.fail("a depth format needs depth_ops"))?;
-                if let LoadOp::Clear(value) = depth_ops.load {
+                let read_only = attachment.depth_ops.is_none() && attachment.stencil_ops.is_none();
+                let usage = if read_only {
+                    Use::Read
+                } else {
+                    Use::Attachment
+                };
+                self.scope_attachment(site, &mut scope, attachment.view, usage)?;
+                if !read_only && attachment.depth_ops.is_none() {
+                    return Err(site.fail("a pass that writes stencil needs depth_ops"));
+                }
+                if let Some(LoadOp::Clear(value)) = attachment.depth_ops.map(|ops| ops.load) {
                     site.check((0.0..=1.0).contains(&value), || {
                         format!("the depth clear value {value} is not in 0..=1")
                     })?;
                 }
                 site.check(
-                    attachment.stencil_ops.is_some() == format.has_stencil(),
+                    read_only || attachment.stencil_ops.is_some() == format.has_stencil(),
                     || {
                         if format.has_stencil() {
-                            "a stencil format needs stencil_ops".to_owned()
+                            "a pass that writes the depth of a stencil format needs stencil_ops"
+                                .to_owned()
                         } else {
                             "stencil_ops are given for a format without stencil".to_owned()
                         }
@@ -873,13 +879,16 @@ impl<'d> Ctx<'d> {
                 )?;
                 Some(DepthOp {
                     target,
-                    depth: Some(depth_ops),
+                    depth: attachment.depth_ops,
                     stencil: attachment.stencil_ops,
                 })
             }
             None => None,
         };
         let depth_format = depth.as_ref().map(|depth| depth.target.info.format);
+        let read_only = depth
+            .as_ref()
+            .is_some_and(|depth| depth.depth.is_none() && depth.stencil.is_none());
         let (width, height, samples) = shape.unwrap_or((0, 0, 1));
 
         let mut pipeline: Option<&'d RenderEntry> = None;
@@ -913,6 +922,9 @@ impl<'d> Ctx<'d> {
                     })?;
                     site.check(entry.info.sample_count == samples, || {
                         "the pipeline's sample count differs from the pass's".to_owned()
+                    })?;
+                    site.check(!(read_only && entry.meta.writes_depth_stencil), || {
+                        "the pipeline writes depth or stencil, which the pass only reads".to_owned()
                     })?;
                     pipeline = Some(entry);
                     RenderOp::SetPipeline(&entry.obj)
@@ -1422,7 +1434,7 @@ impl Device {
             .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
-                (RhiError::OutOfMemory { bytes }, true)
+                (RhiError::out_of_memory(bytes), true)
             })?;
         // No belt state changes until the queue has accepted the entire batch.
         let native = self.backend.native();

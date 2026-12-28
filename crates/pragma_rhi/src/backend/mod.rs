@@ -122,6 +122,42 @@ pub(crate) enum NativeShader {
     Admitted(pragma_rhi_vk::AdmittedModule),
 }
 
+/// The way of a shader module into a device. It is everything the check of a module needs to
+/// know of the device, so that the check can run on any thread.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Admission {
+    #[cfg(feature = "native")]
+    Native(pragma_rhi_vk::ImageLoadGuard),
+    Null,
+}
+
+impl Admission {
+    /// Parses a module, checks it against the features of the device and prepares what the
+    /// backend keeps of it.
+    pub(crate) fn admit(
+        self,
+        source: ShaderSource<'_>,
+        features: crate::DeviceFeatures,
+    ) -> Result<AdmittedShader, RhiError> {
+        let native = !matches!(self, Self::Null);
+        let parsed = crate::shader::parse(source, native)?;
+        features.require(parsed.required_features())?;
+        let obj = match self {
+            #[cfg(feature = "native")]
+            Self::Native(guard) => native_shader(source, parsed.module.as_deref().ok(), guard)
+                .map(ShaderModuleObj::Native)?,
+            Self::Null => ShaderModuleObj::Null,
+        };
+        Ok(AdmittedShader { parsed, obj })
+    }
+}
+
+/// A module that passed every check and waits for its place in a device.
+pub(crate) struct AdmittedShader {
+    pub(crate) parsed: crate::shader::ParsedShader,
+    pub(crate) obj: ShaderModuleObj,
+}
+
 #[cfg(feature = "native")]
 fn native_shader(
     source: ShaderSource<'_>,
@@ -509,19 +545,12 @@ impl DeviceBackend {
         }
     }
 
-    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
-    pub(crate) fn create_shader_module(
-        &mut self,
-        source: ShaderSource<'_>,
-        parsed: &crate::shader::ParsedShader,
-    ) -> Result<ShaderModuleObj, RhiError> {
+    /// What a module is admitted by here.
+    pub(crate) fn admission(&self) -> Admission {
         match self {
             #[cfg(feature = "native")]
-            Self::Native(d) => {
-                native_shader(source, parsed.module.as_deref().ok(), d.image_load_guard())
-                    .map(ShaderModuleObj::Native)
-            }
-            Self::Null(_) => Ok(ShaderModuleObj::Null),
+            Self::Native(d) => Admission::Native(d.image_load_guard()),
+            Self::Null(_) => Admission::Null,
         }
     }
 
@@ -540,9 +569,11 @@ impl DeviceBackend {
                         entry.visibility.contains(ShaderStages::VERTEX),
                         entry.visibility.contains(ShaderStages::FRAGMENT),
                     );
-                    bindings.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
-                            .unwrap_or(u64::MAX),
+                    bindings.try_reserve(1).map_err(|_| {
+                        RhiError::out_of_memory(
+                            u64::try_from(core::mem::size_of::<pragma_rhi_vk::LayoutBinding>())
+                                .unwrap_or(u64::MAX),
+                        )
                     })?;
                     bindings.push(match kind {
                         pragma_rhi_vk::BindingKind::Buffer(buffer) => {
@@ -576,9 +607,11 @@ impl DeviceBackend {
             Self::Native(d) => {
                 let mut list = smallvec::SmallVec::<[pragma_rhi_vk::GroupEntry; 8]>::new();
                 for (binding, bound) in entries {
-                    list.try_reserve(1).map_err(|_| RhiError::OutOfMemory {
-                        bytes: u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
-                            .unwrap_or(u64::MAX),
+                    list.try_reserve(1).map_err(|_| {
+                        RhiError::out_of_memory(
+                            u64::try_from(core::mem::size_of::<pragma_rhi_vk::GroupEntry>())
+                                .unwrap_or(u64::MAX),
+                        )
                     })?;
                     list.push(match *bound {
                         BoundObj::Buffer { obj, offset, size } => pragma_rhi_vk::GroupEntry::new(
@@ -872,6 +905,49 @@ impl DeviceBackend {
         }
     }
 
+    /// What the backend does with textures of a format that the rules allow `allowed`.
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(unused_variables, clippy::unnecessary_wraps)
+    )]
+    pub(crate) fn format_capabilities(
+        &self,
+        format: crate::TextureFormat,
+        allowed: crate::FormatCapabilities,
+    ) -> Result<crate::FormatCapabilities, RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let has = d
+                    .format_support(native::format(format))
+                    .map_err(native_error)?;
+                Ok(native::format_capabilities(has, allowed))
+            }
+            Self::Null(_) => Ok(allowed),
+        }
+    }
+
+    /// What is left of the device's memory.
+    pub(crate) fn memory_budget(&self) -> crate::MemoryBudget {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let now = d.memory_budget();
+                crate::MemoryBudget {
+                    heap: now.heap,
+                    budget: now.budget,
+                    used: now.used,
+                    measured: now.measured,
+                    limit: now.limit,
+                    allocated: now.allocated,
+                    host_limit: now.host_limit,
+                    host_allocated: now.host_allocated,
+                }
+            }
+            Self::Null(d) => d.memory_budget(),
+        }
+    }
+
     /// The device memory allocator's report, where the backend keeps one.
     pub(crate) fn memory_report(&self) -> Option<crate::MemoryReport> {
         match self {
@@ -903,7 +979,11 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     match e {
         Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
-        Error::Memory(bytes) => RhiError::OutOfMemory { bytes },
+        Error::Memory(bytes) => RhiError::out_of_memory(bytes),
+        Error::MemoryLimit { bytes, limit } => RhiError::OutOfMemory {
+            bytes,
+            limit: Some(limit),
+        },
         Error::Limit {
             limit,
             requested,

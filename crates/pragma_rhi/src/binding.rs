@@ -6,6 +6,7 @@
 
 use core::num::NonZeroU64;
 
+use crate::shader::IoKind;
 use crate::{
     BindGroupLayout, Buffer, BufferInfo, BufferUsages, FilterMode, Limits, ResourceKind, RhiError,
     Sampler, SamplerInfo, ShaderStages, TextureAspect, TextureFormat, TextureInfo, TextureUsages,
@@ -142,7 +143,7 @@ impl Default for TextureSampleType {
 /// };
 /// device.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &[entry] })?;
 ///
-/// // Read-write access exists only for R32Float and R32Uint.
+/// // Read-write access exists only for R32Float, R32Uint and R32Sint.
 /// let mut wrong = entry;
 /// wrong.ty = BindingType::StorageTexture {
 ///     access: StorageTextureAccess::ReadWrite,
@@ -164,7 +165,8 @@ pub enum StorageTextureAccess {
     WriteOnly,
     /// `read` access.
     ReadOnly,
-    /// `read_write` access; only [`TextureFormat::R32Float`] and [`TextureFormat::R32Uint`].
+    /// `read_write` access; only [`TextureFormat::R32Float`], [`TextureFormat::R32Uint`] and
+    /// [`TextureFormat::R32Sint`].
     ReadWrite,
 }
 
@@ -524,11 +526,9 @@ pub(crate) fn validate_bind_group_layout(
 ) -> Result<Vec<BindGroupLayoutEntry>, RhiError> {
     const KIND: ResourceKind = ResourceKind::BindGroupLayout;
     let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(desc.entries.len())
-        .map_err(|_| RhiError::OutOfMemory {
-            bytes: u64::try_from(desc.entries.len()).unwrap_or(u64::MAX),
-        })?;
+    entries.try_reserve_exact(desc.entries.len()).map_err(|_| {
+        RhiError::out_of_memory(u64::try_from(desc.entries.len()).unwrap_or(u64::MAX))
+    })?;
     for entry in desc.entries {
         if entry.binding >= limits.max_bindings_per_bind_group {
             return Err(RhiError::limit(
@@ -587,11 +587,14 @@ pub(crate) fn validate_bind_group_layout(
                     ));
                 }
                 if access == StorageTextureAccess::ReadWrite
-                    && !matches!(format, TextureFormat::R32Float | TextureFormat::R32Uint)
+                    && !matches!(
+                        format,
+                        TextureFormat::R32Float | TextureFormat::R32Uint | TextureFormat::R32Sint
+                    )
                 {
                     return Err(RhiError::invalid(
                         KIND,
-                        "read-write storage textures need R32Float or R32Uint",
+                        "read-write storage textures need R32Float, R32Uint or R32Sint",
                     ));
                 }
                 if vertex && access != StorageTextureAccess::ReadOnly {
@@ -781,10 +784,11 @@ pub(crate) fn check_buffer_binding(
     if size > max_size {
         return Err(RhiError::limit(max_name, size, max_size));
     }
-    if matches!(ty, BufferBindingType::Storage { .. }) && !size.is_multiple_of(4) {
+    // A shader reads whole words; the leaf refuses anything else too.
+    if !size.is_multiple_of(4) {
         return Err(RhiError::invalid(
             GROUP,
-            "a storage buffer range is a multiple of 4 bytes",
+            "the size of a buffer range is not a multiple of 4 bytes",
         ));
     }
     if min_binding_size.is_some_and(|min| size < min.get()) {
@@ -909,12 +913,13 @@ const fn sample_type_fits(
             TextureSampleType::Float { filterable: true } | TextureSampleType::Sint => false,
         };
     }
-    match format {
-        TextureFormat::R32Uint => matches!(sample_type, TextureSampleType::Uint),
-        TextureFormat::R32Float | TextureFormat::Rg32Float | TextureFormat::Rgba32Float => {
-            matches!(sample_type, TextureSampleType::Float { filterable: false })
-        }
-        _ => matches!(sample_type, TextureSampleType::Float { .. }),
+    match format.io_kind() {
+        IoKind::Uint => matches!(sample_type, TextureSampleType::Uint),
+        IoKind::Sint => matches!(sample_type, TextureSampleType::Sint),
+        IoKind::Float => match sample_type {
+            TextureSampleType::Float { filterable } => !filterable || !format.is_float32(),
+            _ => false,
+        },
     }
 }
 
@@ -1108,7 +1113,16 @@ mod tests {
         let min = NonZeroU64::new(128);
         assert!(check_buffer_binding(uniform, min, &info, &range(0, Some(64)), &limits).is_err());
         let storage = BufferBindingType::Storage { read_only: true };
-        assert!(check_buffer_binding(storage, None, &info, &range(0, Some(6)), &limits).is_err());
+        for ty in [storage, uniform] {
+            assert!(check_buffer_binding(ty, None, &info, &range(0, Some(6)), &limits).is_err());
+            // The rest of a buffer of an odd size.
+            let odd = BufferInfo { size: 1021, ..info };
+            assert!(check_buffer_binding(ty, None, &odd, &range(0, None), &limits).is_err());
+            assert_eq!(
+                check_buffer_binding(ty, None, &odd, &range(0, Some(1020)), &limits),
+                Ok(1020)
+            );
+        }
         let vertex_only = BufferInfo {
             usage: BufferUsages::VERTEX,
             ..info

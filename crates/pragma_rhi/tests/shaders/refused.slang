@@ -43,9 +43,9 @@ void physical_pointer() { output[0] = *address.pointer; }
 [shader("compute")] [numthreads(1, 1, 1)]
 void formatless_image() { formatless[uint2(0)] = float4(output[1]); }
 
-[[vk::binding(6, 0)]] Texture2DMS<float4> samples;
+[[vk::binding(6, 0)]] Texture2DMSArray<float4> samples;
 [shader("compute")] [numthreads(1, 1, 1)]
-void multisampled() { output[0] = asuint(samples.Load(int2(0), 0).x); }
+void multisampled() { uint w, h, n, s; samples.GetDimensions(w, h, n, s); output[0] = s; }
 
 [[vk::binding(7, 0)]] Texture1D<float4> line;
 [shader("compute")] [numthreads(1, 1, 1)]
@@ -75,3 +75,6 @@ void loop_exit()
         output[0] += output[i];
     }
 }
+
+[shader("fragment")] [earlydepthstencil]
+float4 early_tests() : SV_Target { return float4(0); }

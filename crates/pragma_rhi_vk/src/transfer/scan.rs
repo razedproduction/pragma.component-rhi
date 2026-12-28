@@ -405,7 +405,7 @@ impl Device {
     /// Bytes of device memory allocated and the number of allocations, destroyed resources that
     /// the GPU may still use and blocks for staged copies included.
     pub fn memory_use(&self) -> (u64, u64) {
-        let bytes = self.allocated.saturating_add(self.staging.bytes());
+        let bytes = self.accounts.total().saturating_add(self.staging.bytes());
         (bytes, self.allocation_count() as u64)
     }
     /// Query this queue's optional operations before choosing a variant.
@@ -645,7 +645,7 @@ mod tests {
         assert!(d.submit_scan(req, &[1]).is_err());
         let first = d.submit_scan(req, &[1])?.ok_or(Error::Invalid)?;
         let second = d.submit_scan(req, &[3])?.ok_or(Error::Invalid)?;
-        let bytes = d.allocated;
+        let bytes = d.accounts.total();
         FAILURE.set(Some(Fault::ScanPoll));
         assert!(d.poll_scan(first).is_err());
         FAILURE.set(Some(Fault::ScanDelay));
@@ -668,7 +668,7 @@ mod tests {
         }
         let replacement = d.submit_scan(req, &[7])?.ok_or(Error::Invalid)?;
         assert_ne!(first, replacement);
-        assert_eq!(bytes, d.allocated);
+        assert_eq!(bytes, d.accounts.total());
         assert!(d.poll_scan(first).is_err());
         d.lose();
         assert!(matches!(d.poll_scan(replacement), Err(Error::Lost)));

@@ -6,11 +6,60 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and lists every break.
 
+### Added (gaps found by the renderer)
+
+- `Adapter::memory` and `Device::memory_budget`: the size of the device's memory, and what this
+  process may still take of it, from `VK_EXT_memory_budget` or an estimate that says it is one
+  (DECISIONS #88).
+- `Device::compile_shader_module`, `poll_shader_module`, `wait_shader_module` and
+  `PendingShaderModule`: a module is checked on the executor's blocking pool (DECISIONS #90).
+- `TextureFormat`: `R8Snorm`, `R8Uint`, `R8Sint`, `Rg8Snorm`, `Rg8Uint`, `Rg8Sint`, `R16Uint`,
+  `R16Sint`, `Rg16Uint`, `Rg16Sint`, `Rg16Float`, `R32Sint`, `Rg32Uint`, `Rg32Sint` (DECISIONS #91).
+- `Device::format_capabilities`: usages, filtering, blending and sample counts of a format on this
+  device (DECISIONS #91).
+- `DeviceFeatures::DEPTH_CLAMP` with `RenderPipelineOptions`, `create_render_pipeline_with` and
+  `compile_render_pipeline_with` (DECISIONS #93).
+- `RenderPassDepthStencilAttachment::read_only`: a pass tests against a depth texture that its
+  shaders read (DECISIONS #94).
+- `Adapter::without_features` hides features, to test what a program does without them.
+- `Adapter::with_memory_limit`; `MemoryBudget::host_limit` and `host_allocated`; the field `limit` of
+  `RhiError::OutOfMemory`, which tells this crate's limit from a refusal of the driver (DECISIONS #100).
+- `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL`: whether a shader may read every texel of a read-only
+  depth attachment (DECISIONS #102).
+- Shaders: single samples of 2D multisampled textures, color and depth; `SV_DepthLessEqual` and
+  `SV_DepthGreaterEqual`; `UnpackHalf2x16` and `PackHalf2x16`; the number of layers or cubes from
+  `GetDimensions` (DECISIONS #95 to #98).
+- Leaf: the parts behind these, among them `AdapterMemory`, `MemoryBudget`, `FormatSupport`,
+  `Adapter::depth_clamp`, `with_memory_limit`, `read_only_depth_is_unwritten`, `without_store_none`,
+  `Error::MemoryLimit`, `DepthAttachmentSpec::read_only` and `ViewKind::D2Multisampled`.
+
+### Changed (gaps found by the renderer)
+
+- The memory a device may take follows the card, with an account for each heap; it was 512 MiB for
+  everything. `max_buffer_size` on native is what the driver allows; it was at most 256 MiB. A
+  creation that finds no memory frees what the GPU is done with and tries again (DECISIONS #100,
+  ledger L-43).
+- Null refuses a shader with the rule `loop-exit`, and every provider a uniform buffer range that is
+  no multiple of 4 bytes with `InvalidDescriptor` (DECISIONS #101, ledger L-43).
+- `copy_texture_to_texture` copies a part of a depth texture to one of its format; it was
+  `InvalidCommand` (DECISIONS #92, ledger L-42).
+- A depth attachment without depth and stencil operations is read only; it was `InvalidCommand`
+  (DECISIONS #94, ledger L-42).
+- Native: a layout with a multisampled texture works; it was `NativeUnsupported` (DECISIONS #95,
+  ledger L-42).
+
+### Fixed (gaps found by the renderer)
+
+- Native: a machine without a Vulkan driver gets an error that says so, no longer `Vulkan error -3`
+  (DECISIONS #103).
+- Native: threads that make or drop instances, devices and surfaces take turns in the Vulkan loader,
+  of which one version crashed when they did not. That this was the cause is likely, not proven
+  (DECISIONS #89).
+
 ### Added (arrays of cube maps)
 
 - Shaders may sample an array of cube maps, `TextureCubeArray` in Slang, on every provider: with any
-  kind of level, gathered or compared, and with the query of its size but for the number of cubes
-  (DECISIONS #87).
+  kind of level, gathered or compared, and with the query of its size (DECISIONS #87).
 - `DeviceFeatures::CUBE_ARRAY_TEXTURES`, the Vulkan feature behind it.
 - Leaf: `Adapter::cube_arrays`.
 

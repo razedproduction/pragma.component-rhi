@@ -114,8 +114,10 @@ jobs:
           ls -l
           cygpath -w "$PWD" >> "$GITHUB_PATH"
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
-          # On Windows this driver aligns memory to 16 bytes, but its AVX code needs 32 and crashes.
-          echo "GALLIUM_OVERRIDE_CPU_CAPS=sse4.1" >> "$GITHUB_ENV"
+          # On Windows this driver aligns memory to 16 bytes, but its code with vectors of 256 bits
+          # needs 32 and crashes. Hiding AVX would help too, but hides F16C with it, and without that
+          # the driver crashes on UnpackHalf2x16, on every system (DECISIONS #99).
+          echo "LP_NATIVE_VECTOR_WIDTH=128" >> "$GITHUB_ENV"
       - name: Verify the packaged Slang distribution and compiler import closure
         run: python tools/package_slang.py
       - name: Native tests with synchronization validation

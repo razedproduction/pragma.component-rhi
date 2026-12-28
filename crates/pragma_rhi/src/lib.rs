@@ -328,20 +328,20 @@ pub use instance::{
     InstanceDescriptor, NullConfig, Provider, ProviderError,
 };
 pub use limits::Limits;
-pub use pending::{PendingComputePipeline, PendingRenderPipeline};
+pub use pending::{PendingComputePipeline, PendingRenderPipeline, PendingShaderModule};
 pub use pipeline::{
     BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState, ColorWrites,
     ComputePipelineDescriptor, ComputePipelineInfo, DepthBiasState, DepthStencilState, Face,
     FragmentState, FrontFace, IndexFormat, MultisampleState, PipelineCacheStats, PrimitiveState,
-    PrimitiveTopology, RenderPipelineDescriptor, RenderPipelineInfo, StencilFaceState,
-    StencilOperation, StencilState, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
-    VertexStepMode,
+    PrimitiveTopology, RenderPipelineDescriptor, RenderPipelineInfo, RenderPipelineOptions,
+    StencilFaceState, StencilOperation, StencilState, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexState, VertexStepMode,
 };
 pub use resource::{
     AddressMode, BufferDescriptor, BufferInfo, BufferUsages, CompareFunction, Extent3d, FilterMode,
-    SamplerDescriptor, SamplerInfo, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureInfo, TextureUsages, TextureViewDescriptor, TextureViewDimension,
-    TextureViewInfo,
+    FormatCapabilities, SamplerDescriptor, SamplerInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureInfo, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension, TextureViewInfo,
 };
 pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
@@ -352,8 +352,8 @@ pub use surface::{
     SurfaceError, SurfaceFrame,
 };
 pub use timing::{
-    MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryReport, PassKind, PassTime, PassTimes, PassTiming,
-    PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
+    AdapterMemory, MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryBudget, MemoryReport, PassKind,
+    PassTime, PassTimes, PassTiming, PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
 };
 pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, UploadTarget};
 

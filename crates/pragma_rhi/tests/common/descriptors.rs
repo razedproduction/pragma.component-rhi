@@ -21,7 +21,7 @@ use super::bytes::Bytes;
 const BUDGET: u64 = 64 << 20;
 const MAX_OPS: usize = 120;
 
-pub const FORMATS: [TextureFormat; 15] = [
+pub const FORMATS: [TextureFormat; 29] = [
     TextureFormat::R8Unorm,
     TextureFormat::Rg8Unorm,
     TextureFormat::Rgba8Unorm,
@@ -37,6 +37,20 @@ pub const FORMATS: [TextureFormat; 15] = [
     TextureFormat::Depth32Float,
     TextureFormat::Depth24Plus,
     TextureFormat::Depth24PlusStencil8,
+    TextureFormat::R8Snorm,
+    TextureFormat::R8Uint,
+    TextureFormat::R8Sint,
+    TextureFormat::Rg8Snorm,
+    TextureFormat::Rg8Uint,
+    TextureFormat::Rg8Sint,
+    TextureFormat::R16Uint,
+    TextureFormat::R16Sint,
+    TextureFormat::Rg16Uint,
+    TextureFormat::Rg16Sint,
+    TextureFormat::Rg16Float,
+    TextureFormat::R32Sint,
+    TextureFormat::Rg32Uint,
+    TextureFormat::Rg32Sint,
 ];
 pub const DIMENSIONS: [TextureDimension; 3] = [
     TextureDimension::D1,

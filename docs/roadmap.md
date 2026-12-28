@@ -5,7 +5,8 @@
 [architecture](architecture.md) and the [guide from 1.2](migration-2.0.md). [Earlier milestones and reviews](#release-history)
 remain below. Each gate records its reviews and open coverage under its
 heading. Still open across gates: a non-coherent host memory type (V1),
-positive ASTC execution (V2) and Linux GPU and hosted CI runs.
+positive ASTC execution (V2) and runs on a Linux GPU. What is open in all is in one table:
+[Open in the RHI](#open-in-the-rhi--2026-12-28).
 
 ## Native Vulkan roadmap
 
@@ -231,9 +232,13 @@ their own decision and evidence before a consumer depends on them.
 
 ## V2 — Slang, shader caching and compute
 
-- [ ] Use a standalone harness to compile packaged Slang on demand. Pin
+- [x] Use a standalone harness to compile packaged Slang on demand. Pin
       compiler distributions, check redistribution and runtime dependencies,
       and verify per-variant import closures. Run `spirv-val` in CI.
+      *Done, closed in the audit of 2026-12-28: what was missing was a hosted
+      result. `tools/package_slang.py` and the suites `slang` and `scan` run on
+      hosted Ubuntu and Windows, `spirv-val` in a job of its own (run
+      52369858072).*
 - [x] Close the [shader acceptance review](architecture.md#shader-acceptance)
       before exposing native modules. Test malformed modules, mismatched
       reflection, unsupported capabilities and binding errors on Null and
@@ -2357,13 +2362,17 @@ the renderer does that, so it stays.
 
 ## V6 — Vulkan-only release
 
-- [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
+- [x] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
       guide for Windows and Linux. Remove DX12 API names, preserve remaining
       flag values and reserve the former bit. Reject DX12-only settings with
       guidance and migrate mixed Vulkan/DX12 settings to Vulkan.
-- [ ] Establish Windows native Vulkan golden and presentation CI before
+      *DECISIONS #83 to #85, [the guide](migration-2.0.md#from-12-to-20), ledger
+      L-37 to L-39.*
+- [x] Establish Windows native Vulkan golden and presentation CI before
       removing WARP. Keep Linux lavapipe. Archive comparison evidence and
       retire wgpu, migration-only fixtures and unused dependencies.
+      *DECISIONS #86; the job `lavapipe (windows-latest)` runs the suite `window`
+      and the golden images, green in run 52369858072.*
 - [ ] Check consumer graphs, documentation, examples and CI for residual
       wgpu and DX12 assumptions. Review intentional semver breaks. Verify
       package order, clean consumer builds and release artifacts. Record
@@ -2700,6 +2709,384 @@ Every suite, with windows that open and close:
 python tools/native_tests.py --no-validation --driver "" --jobs 1
 ```
 
+### Gaps found by the renderer: plan — 2026-12-28
+
+Branch `codex/rhi-renderer-gaps` from `4a9f477`. Each gap was looked up in the code first; all twelve
+are there. The plan is additive throughout: every public name below is new, and what changes in
+behaviour turns an error into a success. Where a new field in a plain descriptor would have been the
+obvious form (item 7), it is a separate argument instead, because a program that writes all fields of
+the struct would stop compiling.
+
+| # | Where the gap is | Public API | Native |
+|---|---|---|---|
+| 1 | only `Device::memory_report`, what this device allocated itself | `Adapter::memory() -> AdapterMemory`, `Device::memory_budget() -> Result<MemoryBudget, _>` with `available()` | `VK_EXT_memory_budget` for the heap textures are in; without it an estimate that says so |
+| 2 | `create_shader_module` screens, parses, rewrites and writes on the caller | `Device::{compile,poll,wait}_shader_module`, `PendingShaderModule` | nothing: admission needs no device |
+| 3 | nothing orders the loader's calls of two instances | none | one lock of the process around the calls in which the loader changes or walks its lists of drivers |
+| 4 | twelve colour formats; of the one and two channel ones of WebGPU's core table fourteen are missing | 14 `TextureFormat` variants, `Rg16Float` among them | the same in `TexelFormat` |
+| 5 | the facade's rules are fixed, and the device is asked only when a texture is made | `Device::format_capabilities(format) -> FormatCapabilities` | format features and image format properties |
+| 6 | `submit.rs` and `check_region` refuse every depth format | `copy_texture_to_texture` takes depth formats, any region | both aspects in one region |
+| 7 | the rasterizer state has no clamp | `DeviceFeatures::DEPTH_CLAMP`, `RenderPipelineOptions`, `create_render_pipeline_with`, `compile_render_pipeline_with` | `depthClamp` |
+| 8 | `depth_ops` is required, and an attachment excludes every other use | `depth_ops: None` and `stencil_ops: None` read only | layout `DEPTH_STENCIL_READ_ONLY_OPTIMAL` |
+| 9 | bindings: refused by the native conversion; shaders: rule `multisampled-texture` in the admission | none new: `BindingType::Texture { multisampled: true }` starts to work | view kind and samples checked at the binding; the index of the sample guarded like a coordinate |
+| 10 | naga reads and writes `DepthLess` and `DepthGreater`, but its validator wants the capability `EARLY_DEPTH_TEST`, which both our validators leave out | none | the capability; refused where the shader writes no depth |
+| 11 | naga reads and writes `UnpackHalf2x16`, but its validator wants `SHADER_FLOAT16_IN_FLOAT32`; `f16tof32` of Slang is another matter, it makes 16-bit types | none | the capability |
+| 12 | naga's reader takes the three numbers of an array's size for two; its own representation has the number of layers | none | the read of the third number becomes the query for the layers, before validation |
+
+So 10 to 12 are not limits of naga that only naga can close. What stays outside: the 16-bit types
+behind `f16tof32` (a program calls `unpackHalf2x16ToFloat`), and the size of an array of *storage*
+textures, for which naga's writer makes invalid SPIR-V.
+
+To let a test do without something: `Adapter::without_features(features)`, on every backend, hides
+features that the adapter has. `NullConfig` stays as it is.
+
+Order: 1, 2, 3, then 4 to 12, one commit or more each; the audit of this file's open boxes last.
+
+### Gaps found by the renderer: review — 2026-12-28
+
+- Range `4a9f477..HEAD` on `codex/rhi-renderer-gaps`, pushed, no PR. Plan above.
+- All twelve gaps are closed; none was declined. Decisions #88 to #99, ledger L-42.
+
+#### API impact
+
+- Additive in both crates; `cargo semver-checks` against `4a9f477` and against `99f00d2` (`main`)
+  passes. The new names are in the CHANGELOG.
+- Three errors became successes, which semver-checks cannot see: L-42.
+- Different from the plan: `Device::format_capabilities` returns a `Result`, because the driver can
+  fail and a device can be lost.
+- Unsafe: one new site, `transfer/memory.rs` (#88); one of `render.rs` is gone (#91). No new
+  dependency. Vulkan extensions used where the driver has them: `VK_EXT_memory_budget`,
+  `VK_EXT_load_store_op_none` or its `KHR` form.
+
+#### What was built, how it is tested, and what lavapipe cannot prove
+
+| # | Closed by | Tests | Not proven here |
+|---|---|---|---|
+| 1 | `Adapter::memory`, `Device::memory_budget` | `capabilities`; host tests of the choice of the heap and of the estimate | that the numbers move with other programs on Windows, and that the old driver has the extension. lavapipe has one heap, the memory of the machine |
+| 2 | `compile_shader_module`, `poll_`, `wait_` | `pipeline`, `device_loss`, `background`: valid and refused modules, loss, a foreign device, a dropped request | that no frame of the renderer waits for it |
+| 3 | a lock of the process around the loader (#89) | `steps_that_enter_the_loader_wait_for_each_other`, `instances_of_several_threads` (leaf) | **that this was the cause.** The crash was not provoked, with the lock or without it. Loader 1.3.275 here, 1.4.328 on hosted Windows, 1.4.341 where it crashed |
+| 4 | 14 formats | `capabilities`: each is created, written, read, drawn and cleared | nothing special |
+| 5 | `Device::format_capabilities` | `capabilities`: the answer against what the device then does, usage by usage | a format that a GPU supports in part; lavapipe has nearly everything |
+| 6 | depth in `copy_texture_to_texture` | `depth`: a part, another layer, another mip, both aspects read back through a shader; refusals | compressed depth of a GPU. `Depth24PlusStencil8` is `D32S8` here |
+| 7 | `DeviceFeatures::DEPTH_CLAMP`, `RenderPipelineOptions` | `depth`: before the near and behind the far plane, a viewport with a depth range of its own, without the feature on both providers | the old driver |
+| 8 | `RenderPassDepthStencilAttachment::read_only` | `depth`: test and read of the same texels, depth and stencil, twice in a row, then a pass that writes; refusals | drivers without the extension, see Gaps; any gain on a tiled GPU |
+| 9 | `Texture2DMS` in shaders | `reads`: four samples with a color and a depth each, a sample and a texel that do not exist, a resolve in a fragment stage; the leaf's three guards | `robustImageAccess` of a GPU with samples. The test accepts zero or a real sample |
+| 10 | `SV_DepthLessEqual`, `SV_DepthGreaterEqual` | `reads`: the written depth decides against the one of the triangle, and is stored; `depth-mode` refusals | any gain in speed |
+| 11 | `UnpackHalf2x16`, `PackHalf2x16` | `reads`: 262 words against the definition of a half | halves below the smallest normal one on a GPU; the test accepts zero for them |
+| 12 | `GetDimensions` with layers and cubes | `reads`, `cube-arrays`: the view's layers and not the texture's, at two levels | nothing special |
+
+Null runs every one of these programs and gives the same errors. It executes no shader, so only the
+native device compares pictures and numbers. `Adapter::without_features` takes features away on
+either provider.
+
+#### Where items 9 to 12 came from
+
+None is a limit that only naga can lift. 9 was a rule of our own admission. 10 and 11 were
+capabilities of naga's validator that our two validators left out. 12 is a defect of naga's reader,
+and its own representation has what is needed: the facade writes the right query in, before the
+module is validated. A module that uses it cannot have been valid before, so no other one changes.
+naga is neither patched nor forked.
+
+#### Found on the way
+
+- **`UnpackHalf2x16` crashes lavapipe on a processor without F16C**, and the setting of our Windows
+  job hid F16C. The job now uses `LP_NATIVE_VECTOR_WIDTH=128` (#99). **A consumer whose CI copied
+  `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` from here changes it before its shaders unpack halves.**
+  A crash of that kind ends the process: exit code 3221225477 on Windows, `SIGSEGV` on Linux.
+
+#### Checks
+
+- In the author's container (Linux, no GPU): fmt; clippy without warnings for the workspace with all
+  targets and features, and for Null alone; tests of the workspace (456) and doctests (203); Null
+  alone; Rust 1.88 with all targets and doctests; rustdoc without warnings; `cargo semver-checks`;
+  the audit against the `layers.toml` of `4a9f477`; `package_slang.py`, which builds every shader anew.
+- `native_tests.py --jobs 1` on lavapipe (Mesa 25.2.8) under synchronization validation, and once more
+  with `--staged`: all suites silent except `textures`, where the older layer of this container,
+  1.3.275, reports `WRITE_AFTER_WRITE` for `vkCmdCopyBufferToImage`. It does so at `4a9f477`, too, and
+  the layer 1.4.341 of the hosted job does not.
+- Suite `depth` with `VK_EXT_load_store_op_none` hidden: right pictures, and the reports under Gaps.
+- Golden images: no difference, and `golden.txt` is unchanged.
+- Shader mutants: 400,000 with five new seeds, no invalid module from an accepted one.
+- Bench gate against `4a9f477`, three rounds: every measurement in its limit; 0.99 to 1.03 where
+  three rounds were run. On hosted runners it runs in a pull request alone.
+- Hosted CI: green on the last code, `855915d` (run 52376722023); what follows it changes documents
+  and removes the trigger for this branch. Before that, `lavapipe (windows-latest)` failed for `f81119d` and `ae5a25a`, see
+  "Found on the way". With the new setting `rhi_golden` ran 80 times there, and none failed.
+- Time of hosted jobs, before (`1c81a95`) and with this work: `lavapipe` on Linux 244 and 154 to 253 s,
+  on Windows 240 and 215 to 323 s, the last with the eighty runs in it. The longest is Miri: 337 s
+  before, then 381, 506 and 547 s. The work adds 15% to it, about 45 s: eight tests more, and five
+  cases of multisampled textures. The rest is the runner: in the last two runs the tests that this
+  work did not touch took 1.3 to 1.5 times as long as before. The five cases are a test of their
+  own now, so that Miri runs them beside the others.
+
+#### Gaps
+
+- No GPU in this review. Everything on the GTX 650 is left to the commands below.
+- **A read-only depth attachment without `VK_EXT_load_store_op_none`.** Vulkan counts the store at the
+  end of the pass as a write. A fragment that reads the texel of its own pixel is safe by the
+  specification; a read of other texels has no guarantee, though the values stored are the ones that
+  were there. The validation layer reports both as `SYNC-HAZARD-WRITE-AFTER-READ`, for
+  `vkCmdEndRenderPass` and `VK_ATTACHMENT_STORE_OP_STORE`. With the extension hidden, the pictures
+  here stay right and this is the only report. Driver 475.14 is old enough that it may lack it.
+  *(Answered in the next review: the driver lacks it, and what is reported depends on the layer.)*
+- The budget is asked for one heap, the largest of the device. A card with several is not described
+  in full.
+- The limit of 512 MiB for a device stays: a shadow map of 256 MB is half of it (table below, 7).
+  *(Replaced by #100.)*
+- The lock around the loader does not reach another library that uses Vulkan in the same process,
+  such as a window library.
+- `SV_SampleIndex`, arrays of multisampled textures, `f16tof32` and the layers of a storage texture
+  stay refused.
+- The bench gate and semver-checks run on hosted runners in pull requests alone.
+
+#### Open questions
+
+1. **A read of other texels on a driver without the extension** (item 8): is the guarantee for the own
+   texel enough? The careful way taken: it works, and the limit is documented. The other way is an
+   optional feature that such a device does not offer, which would take soft particles from it, too.
+   *(Answered: keep it, and let a program ask: #102.)*
+2. **512 MiB for a device.** Should the limit follow the heap now that a program can ask? Not changed,
+   because it was not among the twelve. *(Answered: yes, #100.)*
+3. **The crash of the loader.** If it is seen again with this version, the lock was not the cure.
+   A dump of all threads would then tell more than another guess.
+
+#### Commands for the GTX 650
+
+Windows 10, PowerShell, in a desktop session. Not run on Windows by the author. The first two fetch
+and prepare.
+
+```powershell
+git fetch origin codex/rhi-renderer-gaps; git switch codex/rhi-renderer-gaps; git pull --ff-only
+```
+
+```powershell
+python tools/package_slang.py
+```
+
+The memory, the budget and the table of formats. Run it twice, the second time with a game or a video
+in full screen: `budget` should fall.
+
+```powershell
+cargo test -p pragma_rhi --test capabilities -- --ignored --nocapture --test-threads=1
+```
+
+The new suites and the ones next to them:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1 --only capabilities,depth,reads,cube-arrays,background,admission,textures,render,leaf
+```
+
+Whether the driver has the two extensions, if the Vulkan SDK is installed:
+
+```powershell
+vulkaninfo | Select-String "VK_EXT_memory_budget", "load_store_op_none", "robustImageAccess ", "depthClamp "
+```
+
+The same suites under synchronization validation, if the SDK's layer is installed. Without
+`load_store_op_none` the suite `depth` is expected to fail with the report named under Gaps, and with
+no other; the rest must be silent.
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only capabilities,reads,cube-arrays,admission,textures,render,depth
+```
+
+```powershell
+Select-String -Path target\native\depth.log -Pattern "SYNC-HAZARD", "VUID", "^test "
+```
+
+Threads that make and drop instances at once, fifty times. Every run must end with `ok`.
+
+```powershell
+1..50 | ForEach-Object { cargo test -q -p pragma_rhi_vk --lib -- --ignored instances_of_several_threads; if ($LASTEXITCODE) { "failed in run $_"; break } }
+```
+
+Every suite, with windows that open and close:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
+
+### Memory that follows the card: plan and review — 2026-12-28
+
+- Range `aefacfb..HEAD` on `codex/rhi-renderer-gaps`, pushed, no PR. Asked for after the acceptance on
+  the GTX 650: rows 7 (first half), 17, 21 and the part of 13 that is Null's, and a question about
+  read-only depth. Decisions #100 to #103, ledger L-43.
+- Plan, as built: an account for each heap in the leaf; `Adapter::with_memory_limit` beside
+  `without_features`, because a field of `DeviceDescriptor` would break programs; a field in
+  `OutOfMemory`, whose fields may grow; a feature for the question about depth, so that a program can
+  also require it and a test can take it away.
+
+#### API impact
+
+Additive: `Adapter::with_memory_limit`, `MemoryBudget::{host_limit, host_allocated}`,
+`OutOfMemory { limit }`, `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL`; in the leaf
+`Error::MemoryLimit`, `Adapter::{with_memory_limit, read_only_depth_is_unwritten,
+without_store_none}`. What behaves differently is in L-43. No new unsafe, no new dependency.
+
+#### What was built, how it is tested, and what lavapipe cannot prove
+
+| Item | Tests | Not proven here |
+|---|---|---|
+| limit by heap | leaf: heaps of the GTX 650, of a card with 8 GiB and a window, of a GPU without memory of its own, and broken tables; accounts apart; `a_limit_is_met_before_the_driver_and_frees_what_is_released` | lavapipe has one heap, so host and device memory were apart in the leaf's tests of the tables only. `a_program_sets_a_lower_limit_native` checks it on a card |
+| lower limit, error with the limit | `capabilities`: `a_program_sets_a_lower_limit_*`, Null and native | a refusal of a real driver (`limit: None`) |
+| memory of destroyed resources | the same test: under a limit that holds one of two textures, the next one follows as soon as the last use is over, on Null with two submissions in flight and on native; the model of `handles` | nothing special |
+| buffers above 256 MiB | `capabilities`: one of 320 MiB, written and read at its end and bound | a driver that allows less, or refuses |
+| no driver | the texts; the code -3 | the old loader without a driver: remove the driver's entry, or `VK_DRIVER_FILES` at a missing file |
+| Null refuses `loop-exit` and odd ranges | `admission`, unit tests of `binding` | nothing special |
+| `READ_ONLY_DEPTH_ANY_TEXEL` | `depth`: `missing_features_*`; suite `depth-stored` runs the pictures as on a driver without the operation | a driver that really lacks it |
+
+What a frame pays: nothing. The accounts are two additions where a resource is made or freed; the
+second try and its poll happen only after a failure. At first it did cost 20 ns for each buffer,
+which the bench gate let pass as noise: the calls were no longer inlined. That is repaired, and the
+error of a stale handle is no longer built where it is not returned.
+
+#### Checks
+
+- fmt, clippy, tests of the workspace (463) with all features, Null alone, doctests, rustdoc, Rust
+  1.88, the audit against the `layers.toml` of `aefacfb`, `cargo semver-checks` for both crates against
+  `aefacfb`, `4a9f477` and `99f00d2`.
+- `native_tests.py` on lavapipe under synchronization validation: silent but for `textures`, as before,
+  and `depth-stored`, both with the layer 1.3.275 of this container alone (see Gaps). `--staged` was run
+  before the last two commits of code, with the same result.
+- Bench gate against `aefacfb`, three rounds: all within the limits, `head/base` 0.83 to 1.05; a
+  buffer made and freed 37.6 against 40.6 ns, a texture with its view 112 against 126 ns.
+- Hosted CI: green on the last code, `5b3207e` (run 52388553095); what follows it changes this
+  document and removes the trigger for this branch. The longest job is still Miri, 316 s.
+
+#### Gaps
+
+- **Read-only depth, what the layers say.** With the operation `NONE` missing, layer 1.3.275 reports
+  `SYNC-HAZARD-WRITE-AFTER-READ` for `vkCmdEndRenderPass` and `VK_ATTACHMENT_STORE_OP_STORE` (lavapipe
+  with the extension hidden, this container). Layer 1.4.341 is silent for the same suite,
+  `depth-stored`, on the hosted runner, and so is 1.4.370 on the GTX 650, whose driver 475.14 lacks the
+  extension. So the layers differ, not the devices. The runner stays strict. A silent layer is
+  no guarantee; the specification gives one for the fragment's own texel only.
+- **The layer 1.3.275 crashes with threads.** `instances_of_several_threads` died three times here
+  with `SIGSEGV` under the validation layer, twice of them in 247 runs of a loop. The dump shows the layer's own code
+  below `vkDestroyDescriptorPool`, on a device that one thread alone uses, while two other threads
+  destroyed or used devices of theirs. Without the layer 44 runs passed. It is not the crash of
+  #89, which was in the loader, and nothing was changed for it.
+- The limit does not see other programs or other devices of this process: two devices may take seven
+  eighths each. `memory_budget` counts both.
+- The reserve is a choice and not a measurement. If the GTX 650 stalls below the limit, the budget
+  was lower, which `available()` had said.
+- `limit: Some` is about buffers and textures. Pipelines, command memory, swapchains and staging
+  have no account.
+
+#### Shared blocks for small resources: what to measure first
+
+Not ordered, not built. Each resource has an allocation of its own, and it pays to change that if one
+of these is true on the GTX 650:
+
+1. the renderer comes near 4096 allocations: `device.memory_report()`, field `allocations`, in its
+   largest scene at `Ultra`;
+2. rounding wastes a part of the card that matters: the lines `small:` below, bytes allocated against
+   bytes asked for, times the number of resources of that size in the renderer;
+3. making one costs enough to be seen while a level loads or streams: the time in the same lines, times
+   the resources made in a frame.
+
+```powershell
+cargo test --release -p pragma_rhi --test capabilities -- --ignored --nocapture the_cost_of_small_resources
+```
+
+A proposal for the threshold: more than 2000 allocations, more than 5% of the card lost, or more than
+1 ms in a frame. On lavapipe a resource takes 0.02 to 0.07 ms and no rounding worth a word.
+
+#### Commands for the GTX 650
+
+```powershell
+git fetch origin codex/rhi-renderer-gaps; git switch codex/rhi-renderer-gaps; git pull --ff-only
+```
+
+The limit (861 MiB expected, 4.5 GiB for the host), a buffer of 320 MiB if there is room, and the lower
+limit. The second run with other programs open.
+
+```powershell
+cargo test -p pragma_rhi --test capabilities -- --ignored --nocapture --test-threads=1
+```
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only capabilities,depth,depth-stored,reads,limits,render,textures
+```
+
+The text without a driver. The variable must not be set in an elevated shell, where the loader ignores it.
+
+```powershell
+$env:VK_DRIVER_FILES="C:\missing.json"; $env:VK_ICD_FILENAMES="C:\missing.json"; cargo test -p pragma_rhi --test providers -- --nocapture native_never_falls_back; Remove-Item Env:VK_DRIVER_FILES, Env:VK_ICD_FILENAMES
+```
+
+#### Accepted on the GTX 650, 2026-12-29
+
+Windows 10, driver 475.14 (Vulkan 1.2.175), validation layer 1.4.370. This covers the twelve gaps and
+the memory limit.
+
+- `aefacfb`: all 26 suites; seven of them (`capabilities`, `depth`, `reads`, `cube-arrays`,
+  `admission`, `textures`, `render`) under synchronization validation without a report; fifty runs of
+  `instances_of_several_threads`, all `ok`. The crash of the loader was not provoked here either.
+- `5b3207e`: all 27 suites, and all 27 again under synchronization validation without a report,
+  `depth-stored` included. At `2f124fb` one test of the leaf had failed on the card: it looked for a
+  mapped buffer on the account of the device. The test was wrong and is repaired.
+- Memory: heap 984 MiB, limit 861 MiB, host limit 4600 MiB, budget 836 MiB as the driver measures it,
+  835 MiB available; 16 MiB more are seen as 16 MiB; a buffer of 320 MiB works; a question costs 4.5 us.
+- Without a driver (`VK_DRIVER_FILES` and `VK_ICD_FILENAMES` at a missing file): "the Native provider
+  found no GPU to use: no Vulkan driver is installed, or no device has Vulkan 1.2, ...".
+- The driver has `VK_EXT_memory_budget` and `depthClamp`, and lacks `load_store_op_none`.
+
+| Small resource (release) | Allocated | Asked for | Made in |
+|---|---|---|---|
+| buffer of 256 B | 256 B | 256 B | 0.156 ms |
+| buffer of 64 KiB | 64 KiB | 64 KiB | 0.150 ms |
+| texture 4x4 | 512 B | 64 B | 0.013 ms |
+| texture 256x256 | 256 KiB | 256 KiB | 0.034 ms |
+
+Rounding loses nothing worth a word. Seven new buffers in a frame cost 1 ms, so a consumer keeps its
+buffers; whether the renderer makes that many while it streams, and its number of allocations at
+`Ultra`, is measured when it uses this version. Shared blocks wait for that.
+
+Not tried on the card: the budget with a game in full screen beside it, a refusal of the driver itself
+(`limit: None`), and whether frames stall between `available()` and the limit.
+
+### Open in the RHI — 2026-12-28
+
+Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
+done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
+CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
+records call open and is not in this table was answered or overtaken by a later one; the
+list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 in part.
+
+| # | Open | Whose | Proposal |
+|---|---|---|---|
+| 1 | Memory that the host sees but not coherently (V1, S2d). No device at hand has it; the code has a host model and a test that skips | RHI | Leave it open and run `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` on the first device that has it, likely an ARM one. No release waits for it |
+| 2 | Compute on a second queue (V2a) | RHI | Not before a consumer measures that compute and graphics wait for each other. It needs transfers between queue families, so a decision |
+| 3 | Surfaces (V4): no run met an acquire timeout, a family that cannot present, or a device without a swapchain | RHI | Close the box with its note: the mapping has host tests, and the windows ran on Win32, Xlib, Xcb and Wayland |
+| 4 | Shader library, imports, variants (V5) | renderer | Move the box to the renderer, which did it on Slang packages |
+| 5 | Loading progress and cancellation (V5, S9) | engine first | The RHI's part is a count of bytes that uploads have accepted and finished, readable without a wait. Add it when a loading screen asks |
+| 6 | The matrix of cold and warm starts (V5); consumers, order of packages, clean builds, evidence of publication (V6) | renderer and engine; owner | The matrix belongs where the shader cache is. The rest is the day of 2.0.0: `pragma_rhi_vk` first, then `pragma_rhi`, from the owner's account |
+| 7 | One allocation for each buffer and texture, 4096 or so on Windows (S11). The limit of 512 MiB is gone: it follows the card (#100) | RHI | Shared blocks for small resources wait for numbers from the GTX 650: which, and the command, are under "Memory that follows the card" |
+| 8 | CPU time of native submission with many draws, 1.4 times that of wgpu on lavapipe (S11); 50 ns for each binding check (S2c) | RHI | Measure on the GTX 650 with the renderer's `frame_budget` before anything is changed |
+| 9 | Defaults of `Limits` that a device at Vulkan's minimum does not have (S2c) | owner | Leave them. `Adapter::limits` tells what there is. A lower set when such a device is met |
+| 10 | No field of `Limits` for workgroup memory and combined fragment outputs (S2c); a driver that misreports the latter | RHI | Add the two fields when a consumer reaches one; no exception for a driver without a report of it |
+| 11 | Staging blocks stay until the device is dropped, 36 MiB at most (S2d) | RHI | Leave it; host memory, bounded |
+| 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
+| 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
+| 14 | `Texture2DArray.Load` with a constant coordinate makes naga panic in a module without `int2`; reading and comparing one depth texture in one entry point fails (V5) | naga | Report both to naga. Both are typed errors here |
+| 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
+| 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
+| 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
+| 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
+| 20 | Hazards inside one submission are ordered by one barrier for all memory (V5a) | RHI | Correct as it is. Ranges only with a measurement that shows waiting |
+| 22 | The barriers of a pass count as its time (S11, question 3, answered with yes) | RHI | Record them before the first timestamp, with the decision that answer asked for |
+
+Answered since they were written: arrays of cubes (#87) and the number of cubes (#98); a pool for each
+group (#76); layouts and groups without entries (S10); the surface API of the facade and size of a window (S9, S10); `memory_report` on native
+(#81); the silent fallback to host memory, which `memory_budget` now makes visible beforehand; shader
+modules on the caller's thread (#90); compilation of pipelines (#77); pass timing and barriers (S11); the GTX 650's
+guard for texel loads (S11 acceptance); all runs that "had not run yet" on hosted CI or the GTX 650;
+everything about wgpu, WARP and WGSL, which are gone (V6).
+
 ## Scope
 
 RHI owns backend-neutral validation, native execution and reusable shader
@@ -2827,7 +3214,8 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       renderer skeleton (resize, device-loss recovery)
 - [x] crates.io metadata: version 1.0.0, `publish` enabled, the crate's own README and LICENSE,
       `documentation`; `cargo package -p pragma_rhi` verified
-- [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
+- [x] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner). *The tag is on
+      GitHub and 1.0.0, 1.1.0 and 1.2.0 are on crates.io; 1.1.0 and 1.2.0 have no tag.*
 
 ### 1.2.0 publication (2026-12-20)
 

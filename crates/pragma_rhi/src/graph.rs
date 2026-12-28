@@ -293,9 +293,7 @@ impl CommandGraph {
         }
         buffers
             .try_reserve_exact(self.recordings.len())
-            .map_err(|_| RhiError::OutOfMemory {
-                bytes: self.recordings.len() as u64,
-            })?;
+            .map_err(|_| RhiError::out_of_memory(self.recordings.len() as u64))?;
         self.graph.run(pool, resources)?;
         for recording in &self.recordings {
             match lock(&recording.slot).take() {

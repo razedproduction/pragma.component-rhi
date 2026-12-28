@@ -52,7 +52,7 @@ void size()
     output[1] = float4(levels);
 }
 
-// naga has no name for the third component of an array's size, on any provider.
+// The number of cubes, which the facade tells naga how to ask for.
 [shader("compute")] [numthreads(1, 1, 1)]
 void count()
 {

@@ -265,7 +265,7 @@ pub(crate) fn native_subset(words: &[u32]) -> Result<(), RhiError> {
             return Err(rejected(rule, message));
         }
     }
-    loop_exits(words)
+    Ok(())
 }
 
 /// Refuses a branch that leaves a loop from inside a `switch`. naga reads it as a `break` of
@@ -274,8 +274,10 @@ pub(crate) fn native_subset(words: &[u32]) -> Result<(), RhiError> {
 ///
 /// Like naga, this reads the blocks in the order of the file, where a construct's header comes
 /// before its blocks.
-#[cfg(feature = "native")]
-fn loop_exits(words: &[u32]) -> Result<(), RhiError> {
+///
+/// This is no question of what a provider supports: naga reads every module that is not in the
+/// registry, so Null refuses it as well (DECISIONS.md #101).
+pub(crate) fn loop_exits(words: &[u32]) -> Result<(), RhiError> {
     /// What branching to a label means.
     #[derive(Clone, Copy, PartialEq)]
     enum Role {
@@ -528,10 +530,9 @@ mod tests {
         assert_eq!(rule(&[&[59, 1, 2, 9]]), "push-constants");
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn a_loop_is_left_only_from_its_own_body() {
-        let rule = |body: &[&[u32]]| match native_subset(&module(20, body)) {
+        let rule = |body: &[&[u32]]| match loop_exits(&module(20, body)) {
             Err(RhiError::ShaderRejected { rule, .. }) => rule,
             _ => "accepted",
         };

@@ -184,6 +184,42 @@ fn the_calling_thread_never_enters_the_driver_to_compile() -> T {
     Ok(())
 }
 
+/// A module that is checked while the pool is held is not checked at all, and gives the same
+/// pipelines as one checked by the caller.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn the_calling_thread_never_checks_a_module() -> T {
+    let mut held = Held::new()?;
+    let mut scene = Scene::new()?;
+    let source = words(include_bytes!("../../tests/shaders/docs.spv"));
+    let desc = ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(&source),
+    };
+    let mut pending = scene.device.compile_shader_module(&desc, &held.executor)?;
+    let dropped = scene.device.compile_shader_module(&desc, &held.executor)?;
+    assert!(!pending.is_ready() && scene.device.poll_shader_module(&mut pending).is_none());
+    drop(dropped);
+    held.release();
+    let there = scene.device.wait_shader_module(pending)?;
+    let here = scene.device.create_shader_module(&desc)?;
+    let layout = scene
+        .device
+        .create_pipeline_layout(&PipelineLayoutDescriptor::default())?;
+    for module in [here, there] {
+        let desc = ComputePipelineDescriptor {
+            label: None,
+            layout,
+            module,
+            entry_point: Some("cs"),
+        };
+        scene.device.create_compute_pipeline(&desc)?;
+    }
+    // Equal words, so the leaf compiled one pipeline.
+    assert_eq!(scene.builds(), 1);
+    Ok(())
+}
+
 #[test]
 #[ignore = "Vulkan hardware"]
 fn a_dropped_compilation_never_runs_and_leaves_the_equal_one() -> T {

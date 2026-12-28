@@ -352,18 +352,19 @@ pub(crate) fn parse(source: ShaderSource<'_>, native: bool) -> Result<ParsedShad
     #[cfg(feature = "native")]
     if let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words) {
         let entries = trusted_reflection(trusted)?;
-        let module = match naga_reflection(words) {
+        let module = match screen::structure(words).and_then(|()| naga_reflection(words)) {
             Ok(read) if read.entries == entries => Ok(Arc::new(read.module)),
             Ok(_) => Err("naga reads another interface than the registry's".to_owned()),
             Err(err) => Err(err.to_string()),
         };
         return Ok(parsed(module, entries));
     }
+    screen::structure(words)?;
     #[cfg(feature = "native")]
     if native {
-        screen::structure(words)?;
         screen::native_subset(words)?;
     }
+    screen::loop_exits(words)?;
     let read = naga_reflection(words)?;
     Ok(parsed(Ok(Arc::new(read.module)), read.entries))
 }
@@ -459,8 +460,8 @@ fn trusted_reflection(
     }])
 }
 
+/// Reads words whose structure the screen accepted.
 fn naga_reflection(words: &[u32]) -> Result<Read, RhiError> {
-    screen::structure(words)?;
     screen::contained(|| translate(words))
 }
 
@@ -479,7 +480,7 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
     };
     let stripped = screen::without_draw_parameters(words);
     let words = stripped.as_deref().unwrap_or(words);
-    let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
+    let mut module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
         .parse()
         .map_err(|err| match err {
             naga::front::spv::Error::FunctionCallCycle(_) => {
@@ -489,17 +490,112 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
                 message: error_chain(&err),
             },
         })?;
+    name_layer_counts(&mut module);
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::default(),
+        // A bound on the written depth and `UnpackHalf2x16` need no feature of a device.
+        naga::valid::Capabilities::default()
+            | naga::valid::Capabilities::EARLY_DEPTH_TEST
+            | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
     );
     let info = validator
         .validate(&module)
         .map_err(|err| RhiError::Shader {
             message: error_chain(err.as_inner()),
         })?;
+    for entry in &module.entry_points {
+        check_depth_mode(&module, entry)?;
+    }
     let entries = reflect(&module, &info)?;
     Ok(Read { module, entries })
+}
+
+/// Names the number of layers in the size of an array of textures.
+///
+/// SPIR-V gives the size of such an array as width, height and layers in one vector. naga keeps
+/// the two apart, but its reader (30.0.1, `parse_image_query_size`, "TODO: handle arrays and
+/// cubes") turns the whole into a size of two components and leaves the third as an index
+/// outside it. No valid module has that index, so it means the layers and nothing else.
+/// Storage textures stay refused: naga's writer asks for the size of a level, which they lack.
+fn name_layer_counts(module: &mut naga::Module) {
+    let functions = module.functions.iter_mut().map(|(_, function)| function);
+    let entries = module.entry_points.iter_mut().map(|e| &mut e.function);
+    for function in functions.chain(entries) {
+        let counts: Vec<_> = function
+            .expressions
+            .iter()
+            .filter_map(|(at, expression)| {
+                let naga::Expression::AccessIndex { base, index: 2 } = *expression else {
+                    return None;
+                };
+                let naga::Expression::ImageQuery {
+                    image,
+                    query: naga::ImageQuery::Size { .. },
+                } = *function.expressions.try_get(base).ok()?
+                else {
+                    return None;
+                };
+                let ty = match *function.expressions.try_get(image).ok()? {
+                    naga::Expression::GlobalVariable(variable) => {
+                        module.global_variables.try_get(variable).ok()?.ty
+                    }
+                    naga::Expression::FunctionArgument(index) => {
+                        let index = usize::try_from(index).ok()?;
+                        function.arguments.get(index)?.ty
+                    }
+                    _ => return None,
+                };
+                matches!(
+                    module.types.get_handle(ty).ok()?.inner,
+                    naga::TypeInner::Image {
+                        dim: naga::ImageDimension::D2 | naga::ImageDimension::Cube,
+                        arrayed: true,
+                        class: naga::ImageClass::Sampled { multi: false, .. }
+                            | naga::ImageClass::Depth { multi: false },
+                    }
+                )
+                .then_some((at, image))
+            })
+            .collect();
+        for (at, image) in counts {
+            // The handle comes from this arena, which keeps its length.
+            *function.expressions.get_mut(at) = naga::Expression::ImageQuery {
+                image,
+                query: naga::ImageQuery::NumLayers,
+            };
+        }
+    }
+}
+
+/// A fragment stage may promise that the depth it writes is not above or not below its own,
+/// which SPIR-V allows only beside a written depth. The other modes are not part of this API.
+fn check_depth_mode(module: &naga::Module, entry: &naga::EntryPoint) -> Result<(), RhiError> {
+    use naga::{BuiltIn, ConservativeDepth as Depth, EarlyDepthTest as Mode};
+    let is_depth = |binding: &Option<naga::Binding>| {
+        matches!(binding, Some(naga::Binding::BuiltIn(BuiltIn::FragDepth)))
+    };
+    match entry.early_depth_test {
+        None => return Ok(()),
+        Some(Mode::Allow {
+            conservative: Depth::LessEqual | Depth::GreaterEqual,
+        }) => {
+            let written = entry.function.result.as_ref().is_some_and(|result| {
+                is_depth(&result.binding)
+                    || module.types.get_handle(result.ty).is_ok_and(|ty| {
+                        matches!(&ty.inner, naga::TypeInner::Struct { members, .. }
+                            if members.iter().any(|member| is_depth(&member.binding)))
+                    })
+            });
+            if written {
+                return Ok(());
+            }
+        }
+        Some(_) => {}
+    }
+    Err(screen::rejected(
+        "depth-mode",
+        "early fragment tests, an unchanged depth, or a bound on a depth that is not written",
+    ))
 }
 
 /// An error and its sources, joined: naga's top-level messages name only the function.
@@ -688,6 +784,20 @@ const fn storage_format(format: naga::StorageFormat) -> Option<TextureFormat> {
         naga::StorageFormat::Rg32Float => TextureFormat::Rg32Float,
         naga::StorageFormat::Rgba32Float => TextureFormat::Rgba32Float,
         naga::StorageFormat::R32Uint => TextureFormat::R32Uint,
+        naga::StorageFormat::R8Snorm => TextureFormat::R8Snorm,
+        naga::StorageFormat::R8Uint => TextureFormat::R8Uint,
+        naga::StorageFormat::R8Sint => TextureFormat::R8Sint,
+        naga::StorageFormat::Rg8Snorm => TextureFormat::Rg8Snorm,
+        naga::StorageFormat::Rg8Uint => TextureFormat::Rg8Uint,
+        naga::StorageFormat::Rg8Sint => TextureFormat::Rg8Sint,
+        naga::StorageFormat::R16Uint => TextureFormat::R16Uint,
+        naga::StorageFormat::R16Sint => TextureFormat::R16Sint,
+        naga::StorageFormat::Rg16Uint => TextureFormat::Rg16Uint,
+        naga::StorageFormat::Rg16Sint => TextureFormat::Rg16Sint,
+        naga::StorageFormat::Rg16Float => TextureFormat::Rg16Float,
+        naga::StorageFormat::R32Sint => TextureFormat::R32Sint,
+        naga::StorageFormat::Rg32Uint => TextureFormat::Rg32Uint,
+        naga::StorageFormat::Rg32Sint => TextureFormat::Rg32Sint,
         _ => return None,
     })
 }

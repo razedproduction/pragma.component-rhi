@@ -415,9 +415,7 @@ fn strip_rows(bytes: &[u8], row: usize, padded: usize) -> Result<Vec<u8>, RhiErr
     let lines = bytes.len().checked_div(padded).unwrap_or(0);
     let mut out = Vec::new();
     out.try_reserve_exact(lines.saturating_mul(row))
-        .map_err(|_| RhiError::OutOfMemory {
-            bytes: lines.saturating_mul(row) as u64,
-        })?;
+        .map_err(|_| RhiError::out_of_memory(lines.saturating_mul(row) as u64))?;
     for line in bytes.chunks(padded) {
         out.extend_from_slice(line.get(..row).unwrap_or(line));
     }
@@ -565,7 +563,7 @@ impl Device {
                 "bytes_per_row or rows_per_image is smaller than the region",
             ));
         }
-        let overflow = || RhiError::OutOfMemory { bytes: u64::MAX };
+        let overflow = || RhiError::out_of_memory(u64::MAX);
         // The last row of the last image ends `row` bytes after its start.
         let last_row = rows_per_image
             .checked_mul(images.saturating_sub(1))
@@ -605,7 +603,7 @@ impl Device {
         let len = usize::try_from(total).map_err(|_| overflow())?;
         packed
             .try_reserve_exact(len)
-            .map_err(|_| RhiError::OutOfMemory { bytes: total })?;
+            .map_err(|_| RhiError::out_of_memory(total))?;
         let (row_len, padding) = (
             usize::try_from(row).map_err(|_| overflow())?,
             usize::try_from(padded.saturating_sub(row)).map_err(|_| overflow())?,
@@ -687,12 +685,12 @@ impl Device {
     /// with it.
     fn reserve_upload(&mut self, len: u64, alignment: u64) -> Result<(usize, u64), RhiError> {
         let capacity = self.belt.config.capacity;
-        let needed = round_up(len, 256).ok_or(RhiError::OutOfMemory { bytes: len })?;
+        let needed = round_up(len, 256).ok_or(RhiError::out_of_memory(len))?;
         if needed > capacity {
             return Err(RhiError::limit("upload capacity", needed, capacity));
         }
         let size = needed.max(self.belt.config.chunk_size.min(capacity));
-        let size = round_up(size, 256).ok_or(RhiError::OutOfMemory { bytes: size })?;
+        let size = round_up(size, 256).ok_or(RhiError::out_of_memory(size))?;
         // Every round frees or recycles at least one chunk, so this bound is never reached
         // while the GPU makes progress.
         let rounds = self.belt.chunks.len().saturating_add(2).saturating_mul(2);
@@ -738,7 +736,7 @@ impl Device {
         self.belt
             .chunks
             .try_reserve(1)
-            .map_err(|_| RhiError::OutOfMemory { bytes: 64 })?;
+            .map_err(|_| RhiError::out_of_memory(64))?;
         self.buffers.reserve()?;
         let obj = self.backend.create_mapped_buffer(&info)?;
         let buffer = self.buffers.insert(BufferEntry {
@@ -914,7 +912,7 @@ impl Device {
         self.readbacks
             .pending
             .try_reserve(1)
-            .map_err(|_| RhiError::OutOfMemory { bytes: 16 })?;
+            .map_err(|_| RhiError::out_of_memory(16))?;
         let staging = self.staging(size)?;
         let mut encoder = CommandEncoder::new(Some("pragma_rhi readback"));
         record(&mut encoder, staging);
@@ -1011,7 +1009,7 @@ impl Device {
         if row == 0 || height == 0 || images == 0 {
             return Err(site_error("copy_texture_to_buffer", "the region is empty"));
         }
-        let overflow = || RhiError::OutOfMemory { bytes: u64::MAX };
+        let overflow = || RhiError::out_of_memory(u64::MAX);
         let padded = round_up(row, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT)).ok_or_else(overflow)?;
         let bytes_per_row = u32::try_from(padded)
             .map_err(|_| RhiError::limit("bytes_per_row", padded, u32::MAX))?;

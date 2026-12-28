@@ -8,6 +8,7 @@ pub mod graphics;
 pub(crate) mod jobs;
 mod lifetime;
 pub(crate) mod limits;
+pub(crate) mod memory;
 mod pools;
 pub mod present;
 pub mod render;
@@ -26,8 +27,6 @@ use std::{
     },
 };
 
-const BUDGET: u64 = 512 << 20;
-const MAX_SIZE: u64 = 256 << 20;
 const SLOTS: usize = 3;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -81,11 +80,14 @@ impl From<vk::Result> for Error {
     }
 }
 
-/// A loader without any usable driver refuses instance creation: there is no adapter here,
-/// which is not a driver failure.
+/// A loader without any usable driver refuses instance creation or the list of its devices:
+/// there is no adapter here, which is not a driver failure.
 pub(super) fn instance_error(r: vk::Result) -> Error {
     match r {
-        vk::Result::ERROR_INCOMPATIBLE_DRIVER => Error::Unavailable,
+        // Loaders of Vulkan 1.2 and older say the second for the same.
+        vk::Result::ERROR_INCOMPATIBLE_DRIVER | vk::Result::ERROR_INITIALIZATION_FAILED => {
+            Error::Unavailable
+        }
         r => r.into(),
     }
 }
@@ -99,6 +101,7 @@ struct Runtime {
 impl Drop for Runtime {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        let _loader = super::loader_lock();
         // SAFETY: devices retain this runtime through teardown. Entry is still loaded.
         unsafe { self.instance.destroy_instance(None) }
     }
@@ -135,6 +138,8 @@ impl Drop for Core {
             // A swapchain that may be in use: `Surface` leaks what it needs, too.
             return;
         }
+        // Released before the field with the runtime is dropped, which may take it again.
+        let _loader = super::loader_lock();
         // SAFETY: the last owner. The device destroyed its objects after draining the queue,
         // every swapchain is gone, and the runtime outlives this call.
         unsafe { self.raw.destroy_device(None) }
@@ -154,11 +159,16 @@ pub struct Adapter {
     compression: (bool, bool),
     anisotropy: bool,
     cube_array: bool,
+    depth_clamp: bool,
     draw_parameters: bool,
     /// Full 32-bit indices, per-target blending, depth bias clamping.
     full_index: bool,
     independent_blend: bool,
     bias_clamp: bool,
+    /// The driver tells what is left of its memory (`VK_EXT_memory_budget`).
+    memory_budget: bool,
+    /// The extension with a store operation that writes nothing, if there is one.
+    store_none: Option<&'static std::ffi::CStr>,
     wave: bool,
     robust: bool,
     /// Texel loads outside an image read zero by themselves (`robustImageAccess`).
@@ -170,6 +180,8 @@ pub struct Adapter {
     props: vk::PhysicalDeviceProperties,
     memory: vk::PhysicalDeviceMemoryProperties,
     max_alloc: u64,
+    /// A lower limit than the leaf's for the device's own heap, if the program set one.
+    memory_limit: Option<u64>,
     /// Descriptors one set layout may hold.
     max_set: u32,
     driver_cache: Option<cache::DriverCache>,
@@ -185,6 +197,7 @@ impl std::fmt::Debug for Adapter {
 /// An instance with the surface extensions of every window system the loader offers, if any.
 #[allow(unsafe_code)]
 pub(super) fn instance(entry: Arc<ash::Entry>) -> Result<present::Instance, Error> {
+    let _loader = super::loader_lock();
     let offered = present::instance_extensions(&entry)?;
     instance_with(entry, offered)
 }
@@ -222,10 +235,11 @@ fn instance_with(
 /// The eligible adapters of an instance.
 #[allow(unsafe_code)]
 fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
+    let _loader = super::loader_lock();
     let i = &runtime.instance;
     let mut out = Vec::new();
     // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
-    for physical in unsafe { i.enumerate_physical_devices() }? {
+    for physical in unsafe { i.enumerate_physical_devices() }.map_err(instance_error)? {
         let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
@@ -274,6 +288,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
         let robust = features.features.robust_buffer_access != 0;
         let anisotropy = features.features.sampler_anisotropy != 0;
         let cube_array = features.features.image_cube_array != 0;
+        let depth_clamp = features.features.depth_clamp != 0;
         let full_index = features.features.full_draw_index_uint32 != 0;
         let independent_blend = features.features.independent_blend != 0;
         let bias_clamp = features.features.depth_bias_clamp != 0;
@@ -287,10 +302,18 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 compression,
                 anisotropy,
                 cube_array,
+                depth_clamp,
                 draw_parameters: draw.shader_draw_parameters != 0,
                 full_index,
                 independent_blend,
                 bias_clamp,
+                memory_budget: has(ash::ext::memory_budget::NAME),
+                store_none: [
+                    ash::ext::load_store_op_none::NAME,
+                    ash::khr::load_store_op_none::NAME,
+                ]
+                .into_iter()
+                .find(|name| has(name)),
                 robust,
                 robust_images: images.robust_image_access != 0,
                 wave: subgroup
@@ -307,6 +330,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 props,
                 memory,
                 max_alloc: maintenance.max_memory_allocation_size,
+                memory_limit: None,
                 max_set: maintenance.max_per_set_descriptors,
                 driver_cache: None,
             });
@@ -363,6 +387,24 @@ impl Adapter {
     pub fn cube_arrays(&self) -> bool {
         self.cube_array
     }
+    /// Whether a render pass can leave alone a depth attachment that it only reads
+    /// (`VK_EXT_load_store_op_none` or its `KHR` form). Elsewhere it stores what it loaded, which
+    /// Vulkan counts as a write.
+    #[must_use]
+    pub fn read_only_depth_is_unwritten(&self) -> bool {
+        self.store_none.is_some()
+    }
+    /// The adapter as if its driver had no store operation `NONE`.
+    #[must_use]
+    pub fn without_store_none(mut self) -> Self {
+        self.store_none = None;
+        self
+    }
+    /// Whether pipelines of this adapter's devices can clamp depth instead of clipping
+    /// (`depthClamp`). Without it a pipeline that asks for it is [`Error::Unavailable`].
+    pub fn depth_clamp(&self) -> bool {
+        self.depth_clamp
+    }
     /// Create an independent headless device.
     pub fn open(&self) -> Result<Device, Error> {
         self.open_with_tiles(TileFeatures::default())
@@ -415,6 +457,7 @@ impl Adapter {
             .texture_compression_astc_ldr(compressed.astc)
             .sampler_anisotropy(self.anisotropy)
             .image_cube_array(self.cube_array)
+            .depth_clamp(self.depth_clamp)
             .full_draw_index_uint32(self.full_index)
             .independent_blend(self.independent_blend)
             .depth_bias_clamp(self.bias_clamp)
@@ -422,12 +465,18 @@ impl Adapter {
             .robust_buffer_access(self.robust);
         let mut images =
             vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
-        let mut extensions = Vec::with_capacity(2);
+        let mut extensions = Vec::with_capacity(3);
         if self.swapchain {
             extensions.push(ash::khr::swapchain::NAME.as_ptr());
         }
         if self.robust_images {
             extensions.push(ash::ext::image_robustness::NAME.as_ptr());
+        }
+        if let Some(name) = self.store_none {
+            extensions.push(name.as_ptr());
+        }
+        if self.memory_budget {
+            extensions.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         let mut info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&extensions)
@@ -438,6 +487,8 @@ impl Adapter {
         if self.robust_images {
             info = info.push_next(&mut images);
         }
+        // Until the functions of the device are loaded; a failure below drops the device.
+        let loader = super::loader_lock();
         // SAFETY: negotiated family, queue count, extensions and features. Chain lives through call.
         let raw = unsafe {
             self.runtime
@@ -455,6 +506,7 @@ impl Adapter {
             retired: AtomicU64::new(0),
             _runtime: Arc::clone(&self.runtime),
         });
+        drop(loader);
         let mut d = Device {
             raw,
             adapter: self.clone(),
@@ -463,7 +515,7 @@ impl Adapter {
             buffers: IdMap::default(),
             submitted: 0,
             completed: 0,
-            allocated: 0,
+            accounts: memory::Accounts::new(&self.memory, self.memory_limit),
             lost: false,
             tiles,
             graphics: None,
@@ -516,6 +568,8 @@ struct Buffer {
     memory: vk::DeviceMemory,
     size: u64,
     bytes: u64,
+    /// The heap the bytes are of.
+    heap: usize,
     last: u64,
     dead: bool,
     usage: vk::BufferUsageFlags,
@@ -554,7 +608,8 @@ pub struct Device {
     buffers: IdMap<Buffer>,
     submitted: u64,
     completed: u64,
-    allocated: u64,
+    /// What buffers and textures take of each heap.
+    accounts: memory::Accounts,
     lost: bool,
     tiles: TileFeatures,
     scans: [scan::Slot; 2],
@@ -773,7 +828,7 @@ impl Buffer {
                 unsafe { d.invalidate_mapped_memory_ranges(&ranges) }.map_err(Error::from)
             },
             |ptr| {
-                // SAFETY: checked range in a <=256 MiB logical buffer. The only first
+                // SAFETY: checked range in a buffer of at most isize::MAX bytes (`max_buffer_size`). The only first
                 // access is zero initialization (performed before constructing a slice).
                 unsafe {
                     if matches!(mode, Mapping::Initialize) {
@@ -868,7 +923,7 @@ impl Device {
         place: Place,
     ) -> Result<(u64, u32), Error> {
         self.run(|d| {
-            if size == 0 || size > MAX_SIZE {
+            if size == 0 || size > limits::max_buffer_size(d.adapter.max_alloc) {
                 return Err(Error::Memory(size));
             }
             d.check_count()?;
@@ -877,12 +932,11 @@ impl Device {
                 d.wait_room()?;
             }
             let id = next_id(&NEXT)?;
-            let left = BUDGET.saturating_sub(d.allocated);
-            let (mut b, index) = d.make_buffer(size, usage, place, Some(left))?;
+            let (mut b, index) = d.make_buffer(size, usage, place, true)?;
             if b.home.memory == BufferMemory::Device {
                 d.stage_zeros(&mut b, id);
             }
-            d.allocated = d.allocated.saturating_add(b.bytes);
+            d.accounts.take(b.heap, b.bytes);
             d.buffers.insert(id, b);
             Ok((id, index))
         })
@@ -904,15 +958,16 @@ impl Device {
         }
         Ok(())
     }
-    /// A buffer with its own memory of at most `left` bytes, zeroed unless it lives in memory
-    /// of the device. The caller checked size and count and keeps the accounts.
+    /// A buffer with its own memory, zeroed unless it lives in memory of the device. If it is
+    /// `bounded`, the limits of the heaps hold for it. The caller checked size and count and
+    /// keeps the accounts.
     #[allow(unsafe_code)]
     fn make_buffer(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
         place: Place,
-        left: Option<u64>,
+        bounded: bool,
     ) -> Result<(Buffer, u32), Error> {
         // Fills work on whole words.
         let whole = size
@@ -926,6 +981,7 @@ impl Device {
             memory: vk::DeviceMemory::null(),
             size,
             bytes: 0,
+            heap: 0,
             last: 0,
             dead: false,
             usage,
@@ -951,11 +1007,16 @@ impl Device {
                     staging::homes(table, req, host_read, staging::share())
                 }
             };
-            if left.is_some_and(|left| req.size > left) || req.size > self.adapter.max_alloc {
+            if req.size > self.adapter.max_alloc {
                 return Err(Error::Memory(size));
             }
             let mut index = None;
             for (n, home) in homes.into_iter().flatten() {
+                // The second home is for a driver without memory, not for a full account.
+                let heap = memory::heap_of(table, n);
+                if bounded {
+                    self.accounts.check(heap, req.size)?;
+                }
                 let alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(n);
@@ -966,7 +1027,7 @@ impl Device {
                 // SAFETY: checked compatible memory type, allocation size, count and heap.
                 match unsafe { self.raw.allocate_memory(&alloc, None) } {
                     Ok(memory) => {
-                        (b.memory, b.home, index) = (memory, home, Some(n));
+                        (b.memory, b.home, b.heap, index) = (memory, home, heap, Some(n));
                         break;
                     }
                     Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
@@ -1018,7 +1079,7 @@ impl Device {
             if !b.dead || b.last > self.completed {
                 return true;
             }
-            self.allocated = self.allocated.saturating_sub(b.bytes);
+            self.accounts.give(b.heap, b.bytes);
             b.destroy(&self.raw);
             false
         })
@@ -1429,7 +1490,7 @@ mod tests {
             let (src, index) = match d.allocate_with(64, true, false) {
                 Err(e @ Error::MemoryType { .. }) => {
                     assert!(d.buffers.is_empty());
-                    assert_eq!(d.allocated, 0);
+                    assert_eq!(d.accounts.total(), 0);
                     eprintln!("SKIP {a:?}: {e}");
                     missing = e;
                     continue;
@@ -1484,6 +1545,7 @@ mod tests {
             memory: vk::DeviceMemory::null(),
             size: 64,
             bytes: 64,
+            heap: 0,
             last: 0,
             dead: false,
             usage: vk::BufferUsageFlags::empty(),
@@ -1520,9 +1582,12 @@ mod tests {
         let mut other = a.open()?;
         FAILURE.set(Some(Fault::Bound));
         assert!(matches!(d.allocate(64), Err(Error::Memory(0))));
-        assert_eq!(d.allocated, 0);
+        assert_eq!(d.accounts.total(), 0);
         assert!(d.buffers.is_empty());
-        assert!(d.allocate(MAX_SIZE.saturating_add(1)).is_err());
+        assert!(
+            d.allocate(limits::max_buffer_size(d.adapter.max_alloc).saturating_add(1))
+                .is_err()
+        );
         let id = d.allocate(64)?;
         assert!(matches!(other.read(id, 0, 4), Err(Error::ForeignOwner)));
         d.write(id, 0, &[7; 64])?;
@@ -1547,9 +1612,9 @@ mod tests {
         assert_eq!(d.slots.len(), SLOTS);
         d.release(id);
         assert!(d.read(id, 0, 4).is_err());
-        assert!(d.allocated > 0);
+        assert!(d.accounts.total() > 0);
         d.poll(Some(32))?;
-        assert_eq!(d.allocated, 0);
+        assert_eq!(d.accounts.total(), 0);
         assert!(matches!(
             d.run::<()>(|_| Err(Error::Lost)),
             Err(Error::Lost)

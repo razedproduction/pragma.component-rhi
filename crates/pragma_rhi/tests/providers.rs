@@ -95,7 +95,8 @@ fn native_never_falls_back() -> Result<(), ProviderError> {
                 Ok(list) => assert!(
                     !list.is_empty() && list.iter().all(|a| a.info().backend == Backend::Vulkan)
                 ),
-                Err(ProviderError::Unavailable(Provider::Native)) => {
+                Err(e @ ProviderError::Unavailable(Provider::Native)) => {
+                    eprintln!("{e}");
                     assert!(instance.adapters().is_empty())
                 }
                 Err(e) => return Err(e),

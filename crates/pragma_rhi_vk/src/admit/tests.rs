@@ -95,13 +95,6 @@ fn each_rule_refuses() {
         ("scalar-width", compute("var<private> d: f64;", "")),
         ("validation", compute("", "let x = 2.0lf;")),
         (
-            "multisampled-texture",
-            compute(
-                "@group(0) @binding(0) var t: texture_multisampled_2d<f32>;",
-                "let x = textureNumSamples(t);",
-            ),
-        ),
-        (
             "descriptor-array",
             compute(
                 "enable wgpu_binding_array;
@@ -316,6 +309,7 @@ fn hand_built_modules_are_refused() {
     assert_eq!(refused(&module), "type");
     // What stays refused around arrays of cubes (DECISIONS.md #87).
     let (cube, solid) = (naga::ImageDimension::Cube, naga::ImageDimension::D3);
+    let flat = naga::ImageDimension::D2;
     let sampled = |multi| naga::ImageClass::Sampled {
         kind: naga::ScalarKind::Float,
         multi,
@@ -327,6 +321,13 @@ fn hand_built_modules_are_refused() {
     for (dim, class, rule) in [
         (cube, stored, "texture-dimension"),
         (cube, sampled(true), "multisampled-texture"),
+        // One 2D texture of several samples is admitted, an array is not (#95).
+        (flat, sampled(true), "multisampled-texture"),
+        (
+            flat,
+            naga::ImageClass::Depth { multi: true },
+            "multisampled-texture",
+        ),
         (
             cube,
             naga::ImageClass::Depth { multi: true },
@@ -913,7 +914,9 @@ fn load(guard: ImageLoadGuard, texture: &str, arguments: &str) -> impl Fn(u32) -
 
 const FETCH: u32 = 95;
 const QUERY_SIZE: u32 = 103;
+const QUERY_SIZE_ONLY: u32 = 104;
 const QUERY_LEVELS: u32 = 106;
+const QUERY_SAMPLES: u32 = 107;
 const SELECT: u32 = 169;
 const SELECTION: u32 = 247;
 
@@ -953,6 +956,117 @@ fn a_device_that_checks_loads_gets_them_bare() {
     );
 }
 
+/// A sample is checked as a level is: Vulkan's promise names the dimensions of a view alone.
+#[test]
+fn samples_are_checked_by_every_guard() {
+    use ImageLoadGuard as G;
+    let texture = "texture_multisampled_2d<f32>";
+    let count = |guard, arguments| {
+        let count = load(guard, texture, arguments);
+        [QUERY_SIZE_ONLY, QUERY_SAMPLES, SELECT, SELECTION].map(count)
+    };
+    assert_eq!(count(G::Device, "at.xy, 0"), [0; 4]);
+    assert_eq!(count(G::Device, "at.xy, at.z"), [0, 1, 2, 0]);
+    assert_eq!(count(G::Device, "at.xy, u32(at.z)"), [0, 1, 2, 0]);
+    assert_eq!(count(G::Clamp, "at.xy, at.z"), [1, 1, 0, 0]);
+    assert_eq!(count(G::Zero, "at.xy, at.z"), [1, 1, 0, 1]);
+}
+
+/// What a module says of a multisampled texture, and a query of the samples.
+#[test]
+fn multisampled_textures_have_an_interface_of_their_own() {
+    let module = admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: vec4u;
+         @group(0) @binding(1) var t: texture_multisampled_2d<f32>;
+         @group(0) @binding(2) var d: texture_depth_multisampled_2d;",
+        "o = vec4u(textureDimensions(t), textureNumSamples(t), textureNumSamples(d));",
+    ));
+    let entry = module.entry(ModuleStage::Compute, "main").unwrap();
+    let found: Vec<_> = entry.view().slots.iter().map(|s| s.access).collect();
+    let texture = |sample| Access::Texture {
+        view: ViewKind::D2Multisampled,
+        sample,
+    };
+    assert_eq!(
+        found[1..],
+        [texture(SampleKind::Float), texture(SampleKind::Depth)]
+    );
+}
+
+/// naga writes the query of a level for these, which is invalid SPIR-V.
+#[test]
+fn layers_of_a_storage_array_are_refused() {
+    let count = |texture: &str| {
+        let source = compute(
+            &format!(
+                "@group(0) @binding(0) var<storage, read_write> o: u32;
+                 @group(0) @binding(1) var t: {texture};"
+            ),
+            "o = textureNumLayers(t);",
+        );
+        AdmittedModule::new(&wgsl(&source)).map_err(|e| e.rule)
+    };
+    assert!(count("texture_2d_array<f32>").is_ok());
+    assert!(count("texture_depth_2d_array").is_ok());
+    assert_eq!(
+        count("texture_storage_2d_array<r32uint, write>").err(),
+        Some("image-query")
+    );
+}
+
+/// A bound on the depth goes with a depth that is written, alone or in a structure (#96).
+#[test]
+fn a_bound_on_depth_needs_a_depth() {
+    use naga::{ConservativeDepth as Depth, EarlyDepthTest as Mode};
+    let alone = "@fragment fn main() -> @builtin(frag_depth) f32 { return 0.5; }";
+    let beside = "struct Out { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
+         @fragment fn main() -> Out { return Out(vec4f(), 0.5); }";
+    let without = "@fragment fn main() -> @location(0) vec4f { return vec4f(); }";
+    let refused = |module: &naga::Module| AdmittedModule::new(module).unwrap_err().rule;
+    let with = |source, mode| {
+        let mut module = wgsl(source);
+        module.entry_points[0].early_depth_test = Some(mode);
+        module
+    };
+    for (conservative, mode) in [(Depth::LessEqual, 15), (Depth::GreaterEqual, 14)] {
+        let bound = Mode::Allow { conservative };
+        for source in [alone, beside] {
+            let module = admit_module(&with(source, bound));
+            // `OpExecutionMode` of the one entry point.
+            let modes = words(&module)
+                .windows(3)
+                .filter(|w| w[0] == (3 << 16) | 16)
+                .map(|w| w[2]);
+            assert!(modes.clone().any(|m| m == mode));
+            assert!(modes.clone().any(|m| m == 12), "DepthReplacing");
+        }
+        assert_eq!(refused(&with(without, bound)), "depth-mode");
+    }
+    let unchanged = Mode::Allow {
+        conservative: Depth::Unchanged,
+    };
+    for source in [alone, without] {
+        assert_eq!(refused(&with(source, unchanged)), "depth-mode");
+        assert_eq!(refused(&with(source, Mode::Force)), "depth-mode");
+    }
+}
+
+/// Halves in a word need no 16-bit type and no capability (#97).
+#[test]
+fn halves_are_unpacked() {
+    let module = admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: vec4f;
+         @group(0) @binding(1) var<storage, read> w: u32;",
+        "let two = unpack2x16float(w);
+         o = vec4f(two, bitcast<f32>(pack2x16float(two)), quantizeToF16(two.x));",
+    ));
+    let capabilities = words(&module)
+        .windows(2)
+        .filter(|w| w[0] == (2 << 16) | 17)
+        .count();
+    assert_eq!(capabilities, 1, "`Shader` alone");
+}
+
 /// naga clamps with a signed one whatever the coordinates are, which is invalid SPIR-V for
 /// unsigned ones, so it gets signed ones.
 #[test]
@@ -981,6 +1095,26 @@ fn guarded_loads_of_every_dimension_are_valid() {
             ("texture_3d<f32>", "vec3u(at.xyz), at.w"),
             ("texture_depth_2d", "at.xy, at.z"),
             ("texture_depth_2d_array", "vec2u(at.xy), at.z, at.w"),
+        ] {
+            assert_eq!(load(guard, texture, arguments)(FETCH), 1, "{texture}");
+        }
+    }
+}
+
+/// Apart from the test above so that Miri runs both at once.
+#[test]
+fn guarded_loads_of_samples_are_valid() {
+    for guard in [
+        ImageLoadGuard::Device,
+        ImageLoadGuard::Clamp,
+        ImageLoadGuard::Zero,
+    ] {
+        for (texture, arguments) in [
+            ("texture_multisampled_2d<f32>", "at.xy, at.z"),
+            ("texture_multisampled_2d<f32>", "vec2u(at.xy), u32(at.z)"),
+            ("texture_multisampled_2d<u32>", "at.xy, u32(at.z)"),
+            ("texture_multisampled_2d<i32>", "vec2u(at.xy), at.z"),
+            ("texture_depth_multisampled_2d", "at.xy, at.z"),
         ] {
             assert_eq!(load(guard, texture, arguments)(FETCH), 1, "{texture}");
         }

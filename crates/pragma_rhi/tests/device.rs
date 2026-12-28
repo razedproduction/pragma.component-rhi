@@ -116,7 +116,11 @@ fn null_budget_reports_out_of_memory_and_recovers() {
         .expect("fits exactly");
     assert!(matches!(
         device.create_buffer(&buffer(4)),
-        Err(RhiError::OutOfMemory { bytes: 4, .. })
+        Err(RhiError::OutOfMemory {
+            bytes: 4,
+            limit: Some(16384),
+            ..
+        })
     ));
     assert_eq!(
         device.live(ResourceKind::Buffer),
@@ -240,7 +244,7 @@ fn compression_is_opt_in_and_copies_physical_blocks() -> Result<(), RhiError> {
     assert!(matches!(
         adapter.request_device_with_features(
             &DeviceDescriptor::default(),
-            DeviceFeatures::from_bits_retain(128)
+            DeviceFeatures::from_bits_retain(1 << 31)
         ),
         Err(RhiError::UnsupportedFeatures(_))
     ));

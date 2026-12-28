@@ -1,6 +1,6 @@
 //! Closed Vulkan 1.2 parity workload. Each prepared scene owns its queue and
 //! all dependencies until drain, including after a failed fence wait.
-use super::{Adapter, BUDGET, Device, Error, select_memory};
+use super::{Adapter, Device, Error, select_memory};
 use ash::vk::{
     self, AccessFlags as Access, DescriptorType as Kind, ImageLayout as Layout,
     ImageUsageFlags as Usage, PipelineStageFlags as Stage, SampleCountFlags as Samples,
@@ -200,15 +200,17 @@ impl Image {
                 None,
             )?;
             let req = d.get_image_memory_requirements(self.raw);
-            dev.allocated = dev
-                .allocated
-                .checked_add(req.size)
-                .filter(|n| *n <= BUDGET && req.size <= a.max_alloc)
-                .ok_or(Error::Memory(req.size))?;
+            if req.size > a.max_alloc {
+                return Err(Error::Memory(req.size));
+            }
+            let index = select_memory(&a.memory, req, false, false)?;
+            let heap = super::memory::heap_of(&a.memory, index);
+            dev.accounts.check(heap, req.size)?;
+            dev.accounts.take(heap, req.size);
             self.memory = d.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(select_memory(&a.memory, req, false, false)?),
+                    .memory_type_index(index),
                 None,
             )?;
             d.bind_image_memory(self.raw, self.memory, 0)?;
@@ -1010,7 +1012,7 @@ impl Prepared {
             submit,
             gpu_ns,
             pass_ns,
-            allocated: dev.allocated,
+            allocated: dev.accounts.total(),
         }))
     }
 }

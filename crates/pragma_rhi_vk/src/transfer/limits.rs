@@ -1,6 +1,5 @@
 //! What a device of this leaf accepts (DECISIONS.md #66): the Vulkan limits, combined where
 //! Vulkan counts differently from the facade, within the leaf's own fixed bounds.
-use super::MAX_SIZE;
 use super::dispatch::{INDIRECT_LIMIT, MAX_BINDINGS, MAX_SETS};
 use super::render::{MAX_ATTRIBUTES, MAX_COLOR, MAX_SLOTS, MAX_STRIDE};
 use ash::vk;
@@ -52,9 +51,18 @@ pub struct DeviceLimits {
 const STAGES: u32 = 3;
 /// The largest side of a compute workgroup naga validates.
 const MAX_WORKGROUP_SIDE: u32 = 16_384;
-/// Memory requirements round a buffer's size up; an allocation limit below [`MAX_SIZE`]
-/// leaves this much room.
+/// Memory requirements round a buffer's size up, so the largest is this much smaller than the
+/// largest allocation.
 const ALLOCATION_ROOM: u64 = 64 << 10;
+
+/// The largest buffer where the driver makes allocations of `max_allocation` bytes. A slice
+/// over a mapped one fits the address space.
+pub(super) fn max_buffer_size(max_allocation: u64) -> u64 {
+    max_allocation
+        .saturating_sub(ALLOCATION_ROOM)
+        .min(isize::MAX as u64)
+        & !3
+}
 
 impl DeviceLimits {
     /// `max_allocation` and `max_set` are `maxMemoryAllocationSize` and
@@ -78,11 +86,7 @@ impl DeviceLimits {
             .min(l.max_framebuffer_height)
             .min(viewport);
 
-        let max_buffer_size = if max_allocation < MAX_SIZE.saturating_add(ALLOCATION_ROOM) {
-            max_allocation.saturating_sub(ALLOCATION_ROOM) & !3
-        } else {
-            MAX_SIZE
-        };
+        let max_buffer_size = max_buffer_size(max_allocation);
 
         let color = l
             .max_color_attachments
@@ -349,7 +353,7 @@ mod tests {
                 max_texture_dimension_2d: 4096,
                 max_texture_dimension_3d: 256,
                 max_texture_array_layers: 256,
-                max_buffer_size: 1 << 28,
+                max_buffer_size: (1 << 30) - ALLOCATION_ROOM,
                 max_bind_groups: 4,
                 max_bind_groups_plus_vertex_buffers: 24,
                 max_bindings_per_bind_group: 1000,
@@ -386,7 +390,7 @@ mod tests {
                 max_texture_dimension_2d: 16384,
                 max_texture_dimension_3d: 2048,
                 max_texture_array_layers: 2048,
-                max_buffer_size: 1 << 28,
+                max_buffer_size: (4 << 30) - ALLOCATION_ROOM,
                 max_bind_groups: 8,
                 max_bind_groups_plus_vertex_buffers: 24,
                 max_bindings_per_bind_group: 1000,
@@ -399,7 +403,7 @@ mod tests {
                 max_storage_textures_per_shader_stage: 16,
                 max_uniform_buffers_per_shader_stage: 15,
                 max_uniform_buffer_binding_size: 65536,
-                max_storage_buffer_binding_size: 1 << 28,
+                max_storage_buffer_binding_size: (4 << 30) - ALLOCATION_ROOM,
                 min_uniform_buffer_offset_alignment: 256,
                 min_storage_buffer_offset_alignment: 32,
                 max_vertex_buffers: 16,
@@ -425,7 +429,7 @@ mod tests {
                 max_texture_dimension_2d: 32768,
                 max_texture_dimension_3d: u32::MAX,
                 max_texture_array_layers: u32::MAX,
-                max_buffer_size: 1 << 28,
+                max_buffer_size: isize::MAX as u64 & !3,
                 max_bind_groups: 8,
                 max_bind_groups_plus_vertex_buffers: 24,
                 max_bindings_per_bind_group: 1000,
@@ -436,8 +440,8 @@ mod tests {
                 max_storage_buffers_per_shader_stage: 8000,
                 max_storage_textures_per_shader_stage: 8000,
                 max_uniform_buffers_per_shader_stage: 8000,
-                max_uniform_buffer_binding_size: 1 << 28,
-                max_storage_buffer_binding_size: 1 << 28,
+                max_uniform_buffer_binding_size: u64::from(u32::MAX) & !3,
+                max_storage_buffer_binding_size: u64::from(u32::MAX) & !3,
                 min_uniform_buffer_offset_alignment: 4,
                 min_storage_buffer_offset_alignment: 4,
                 max_vertex_buffers: 16,
