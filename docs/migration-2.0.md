@@ -429,7 +429,7 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   below them in: 1D and 2D textures (4096 against 8192), 3D textures (256 against 2048), storage
   buffers per stage (4 against 8), uniform binding size (16 KiB against 64 KiB), color attachments
   (4 against 8), invocations (128 against 256) and workgroup sizes x and y (128 against 256).
-  Native limits can also be below those of wgpu on the same device: buffers of 256 MiB, 2048 bytes
+  Native limits can also be below those of wgpu on the same device: buffers of 256 MiB (until L-43), 2048 bytes
   of vertex stride. On native, a fragment output at a location at or above `max_color_attachments`
   is `LimitExceeded`, also without a color target; workgroup memory over the device, and fragment
   outputs with storage buffers over the device, are `LimitExceeded` instead of `Backend`. In the
@@ -450,7 +450,7 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   program can notice: `write_buffer` to a buffer in use no longer waits for the GPU; a
   `read_buffer` from memory the host cannot map waits for all earlier submissions, not only for
   the last that used the buffer; the leaf holds up to 36 MiB of host memory for staging, next to
-  the 512 MiB budget; `write_buffer` can be `OutOfMemory` when no staging block can be made, and
+  the 512 MiB budget (which follows the card since L-43); `write_buffer` can be `OutOfMemory` when no staging block can be made, and
   if it is longer than 4 MiB it may then have written a prefix. In the leaf: `BufferUse::mapped`
   is new, and a buffer allocated without it is written and read by staged copies; `Device::write`
   and `Device::read` keep their signatures; `BufferMemory` and `Device::buffer_memory` are new.
@@ -658,17 +658,40 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
 
   | Item | Instead of the way around |
   |---|---|
-  | memory | `device.memory_budget()?.available()` before the large textures of a level, and `measured` to know whether other programs are counted. The device's limit of 512 MiB is part of the answer |
+  | memory | `device.memory_budget()?.available()` before the large textures of a level, and `measured` to know whether other programs are counted. The limit of the device is part of the answer (L-43) |
   | shader modules | `compile_shader_module(&desc, &executor)`, then `poll_shader_module` once in a frame; pipelines after that |
   | instances | nothing. A lock of the renderer's own around them can go |
   | motion vectors | `TextureFormat::Rg16Float` |
   | what a card can do | `device.format_capabilities(format)?` once after the device is made |
   | shadow atlas | `copy_texture_to_texture` between two textures of one depth format, with `COPY_SRC` and `COPY_DST` |
   | casters before the near plane | request `adapter.features() & DeviceFeatures::DEPTH_CLAMP`; `create_render_pipeline_with(&desc, &RenderPipelineOptions::default().with_depth_clamp(true))` |
-  | the copy of the scene's depth | `RenderPassDepthStencilAttachment::read_only(view)`, pipelines with `depth_write_enabled: false`, and a group with the same texture. Without `VK_EXT_load_store_op_none` only the read of a fragment's own texel is guaranteed |
+  | the copy of the scene's depth | `RenderPassDepthStencilAttachment::read_only(view)`, pipelines with `depth_write_enabled: false`, and a group with the same texture. Without `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL` in `adapter.features()` only the read of a fragment's own texel is guaranteed: keep the copy for ambient occlusion and blurs there |
   | resolve of depth | `Texture2DMS` with `BindingType::Texture { multisampled: true, .. }`, sample type `Depth` or `Float { filterable: false }`, by how the shader declares it |
   | depth from a shader | `SV_DepthLessEqual`, `SV_DepthGreaterEqual` as they are |
   | halves | `unpackHalf2x16ToFloat(word)` for `f16tof32`, `packHalf2x16(float2)` for `f32tof16`. Where a test job sets `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` for lavapipe, set `LP_NATIVE_VECTOR_WIDTH=128` instead (DECISIONS #99) |
   | layers | `GetDimensions` as it is; the uniform that carried the number can go |
 - **Verify.** `cargo test -p pragma_rhi --test depth --test reads --test capabilities -- --include-ignored`.
+- **Status.** open for renderer.
+
+### L-43 The memory limit follows the card, and Null refuses two things more
+
+- **Change.** Nothing stops compiling. A native device takes up to seven eighths of the card's memory
+  (all but 512 MiB of a large one), no longer 512 MiB, and buffers that the host maps have a limit of
+  their own (DECISIONS #100). `max_buffer_size` and `max_storage_buffer_binding_size` in
+  `Adapter::limits` can be gigabytes. `MemoryBudget::allocated` counts the device's heap alone.
+  `OutOfMemory` carries `limit`, and a creation polls before it returns it. Null refuses shaders that
+  leave a loop from inside a `switch` (Slang's `continue`), as native did, and uniform buffer ranges
+  that are no multiple of 4 bytes are `InvalidDescriptor` on both (DECISIONS #101).
+- **Affects.** A program that relied on failing at 512 MiB, or that creates a buffer of
+  `max_buffer_size`. Tests on Null with such a shader or range.
+- **Rework.**
+
+  | For | Do |
+  |---|---|
+  | a level that wants large textures | `device.memory_budget()?.available()`, as before; it is no longer cut at 512 MiB |
+  | replacing a large texture by another one | `destroy_texture`, `device.wait(last_use)`, `create_texture` |
+  | an error on creation | `OutOfMemory { limit: Some(_), .. }`: free something. `limit: None`: take the lower level |
+  | a tool beside a game | `adapter.with_memory_limit(bytes)` before `request_device` |
+  | no GPU | show the text of the `ProviderError` from `try_adapters` |
+- **Verify.** `cargo test -p pragma_rhi --test capabilities -- --include-ignored`.
 - **Status.** open for renderer.

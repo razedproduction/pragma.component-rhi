@@ -590,8 +590,8 @@ prints what each costs.
 
 **`loop-exit`.** Slang compiles a loop that contains `continue` into a `switch` of one case
 around the body, and leaves the loop from inside it. naga's front end reads the branch as the end
-of the `switch`: the loop never ends. Native refuses
-it. Writing the rest of the body in an `if`
+of the `switch`: the loop never ends. Every
+provider refuses it (#101). Writing the rest of the body in an `if`
 avoids it.
 
 **Fall-through.** naga's writer sends a case that falls through to the wrong case when an empty
@@ -623,7 +623,7 @@ whole pipeline layout.
 |---|---|
 | `max_texture_dimension_1d`, `_3d`, `max_texture_array_layers` | the device's |
 | `max_texture_dimension_2d` | smallest of 2D image, cube image, framebuffer and viewport sides, and half the viewport bounds |
-| `max_buffer_size` | 256 MiB; `maxMemoryAllocationSize` less 64 KiB when that is smaller |
+| `max_buffer_size` | `maxMemoryAllocationSize` less 64 KiB. It says what the driver makes in one piece, not that there is room (see "What memory is left") |
 | `max_bind_groups` | device, at most 8 |
 | `max_bind_groups_plus_vertex_buffers` | 24, the leaf's 8 and 16; Vulkan has no such limit |
 | `max_bindings_per_bind_group` | `maxPerSetDescriptors`, at most 1000 |
@@ -652,8 +652,7 @@ the same device:
   65535 or sides by 16384.
 - wgpu reports at least 1000 bindings in a group; native never more than `maxPerSetDescriptors`.
 
-No field of `Limits` covers the leaf's budget of 512 MiB of memory for each device (staging
-blocks, at most 36 MiB of host memory, come on top), its object
+No field of `Limits` covers the limit on the memory of a device (`MemoryBudget`), its object
 counts, workgroup memory, or fragment outputs together with storage buffers. The first two are
 `OutOfMemory` when reached, the last two `LimitExceeded` when a pipeline is created.
 
@@ -755,9 +754,11 @@ ledger L-27.
 pass tests, its shaders read the same texture, and its pipelines write neither depth nor stencil.
 The render pass keeps the attachment in the read-only layout and stores with
 `VK_ATTACHMENT_STORE_OP_NONE` where the driver has `VK_EXT_load_store_op_none` or the `KHR` form.
-Elsewhere it stores the values it loaded. Vulkan counts that as a write after the last fragment
+Elsewhere it stores the values it loaded, and `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL` is
+missing from `Adapter::features` (#102). Vulkan counts that as a write after the last fragment
 test, so a shader that reads its own pixel is safe and one that reads other texels has no guarantee;
-synchronization validation may report `SYNC-HAZARD-WRITE-AFTER-READ` there for both.
+synchronization validation may report `SYNC-HAZARD-WRITE-AFTER-READ` there for both; layer 1.3.275
+does and layer 1.4.370 does not.
 
 **Depth clamp** (#93) is an option beside the pipeline's descriptor and needs
 `DeviceFeatures::DEPTH_CLAMP`. A clamped fragment gets the near or far end of the viewport's range.
@@ -803,7 +804,8 @@ Decision #88. `Adapter::memory` gives the size of the device's own heaps, which 
 | `heap` | the size of the heap | the same |
 | `budget` | what the driver says this process may hold now | four fifths of the heap |
 | `used` | what this process holds, other devices and libraries included | what this device allocated |
-| `limit`, `allocated` | the 512 MiB this crate gives one device, and what it took of them | the same |
+| `limit`, `allocated` | what this crate lets one device take of the heap, and what it took | the same |
+| `host_limit`, `host_allocated` | the same two for the memory of the machine | the same |
 
 `available()` is the smaller of the two rests. On Windows the system divides the card among the
 programs: the budget falls when another one, in front or full screen, takes memory, and rises
@@ -811,6 +813,29 @@ again. It is no reservation. An allocation above it may succeed and then be move
 the host, which shows as frames that stall and not as an error; so ask before a large texture and
 leave a margin. A value from the estimate knows nothing of other programs: on a small card a
 program should then start with its lower setting.
+
+**The limit of a device** (#100) follows the card. `transfer/memory.rs` keeps an account for each heap:
+
+| Heap | Limit | GTX 650 |
+|---|---|---|
+| of the device | its size less an eighth, at most less 512 MiB | 861 of 984 MiB |
+| of the device, where the GPU has no memory of its own | three quarters of it, for everything | |
+| of the machine: buffers with `MAP_READ` or `MAP_WRITE`, uploads, readbacks | half of it | 4.5 of 9 GiB |
+
+`Adapter::with_memory_limit` lowers the first. On Null both are `NullConfig::memory_budget`, or the
+lower limit. Staging blocks, at most 36 MiB of host memory, come on top. An allocation may be as
+large as the driver allows.
+
+`RhiError::OutOfMemory` has `limit: Some(bytes)` if this limit refused, and `None` if the driver or
+the system did. The first is the same on every run and is cured by freeing or by a higher limit;
+the second depends on the other programs.
+
+**When memory comes back.** What is destroyed counts until every submission made before has
+finished. `poll`, `wait` and `begin_frame` free it. A creation that finds no room polls by itself and
+tries once more, so a texture and its successor are both held only while a submission in flight may
+use the first. To replace a large texture where both do not fit: `destroy_texture`, then
+`device.wait(submission)` for the last submission that used it (`last_submission` or `wait_idle` if
+that is not known), then create. That waits for at most the frames in flight.
 
 ## What a format can do
 
@@ -826,6 +851,9 @@ crashed when two did. The leaf therefore holds one lock of the process while it 
 loader: opening the library, making and dropping instances and devices, listing adapters, making a
 surface. No path of a frame takes it. It does not reach other libraries that use Vulkan on their
 own, and that the loader was the cause is likely and not proven.
+
+A machine without the Vulkan library, a driver or a device that fits gets `ProviderError::Loader`,
+`Unsupported` or `Unavailable`, each with a sentence that can be shown to a person (#103).
 
 ## Presentation and recovery
 

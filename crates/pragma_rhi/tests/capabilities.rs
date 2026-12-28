@@ -10,6 +10,7 @@ mod wgsl;
 
 use pragma_rhi::*;
 use std::error::Error;
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -85,10 +86,9 @@ fn memory(provider: Provider) -> Result {
     let each = start.elapsed().checked_div(QUESTIONS).unwrap_or_default();
     eprintln!("a question costs {each:?}");
 
-    // A buffer above 256 MiB, bound as a whole, where there is room for it.
+    // A buffer above 256 MiB, bound as far as a binding reaches, where there is room for it.
     let limits = adapter.limits();
     let most = limits.max_buffer_size;
-    let most = most.min(limits.max_storage_buffer_binding_size);
     let large = 320 * MIB;
     if most >= large && before.available() >= large + 64 * MIB {
         let mut device = adapter.request_device(&DeviceDescriptor {
@@ -126,12 +126,12 @@ fn memory(provider: Provider) -> Result {
                     resource: BindingResource::Buffer(BufferBinding {
                         buffer,
                         offset: 0,
-                        size: None,
+                        size: NonZeroU64::new(large.min(limits.max_storage_buffer_binding_size)),
                     }),
                 }],
             },
         )?;
-        eprintln!("a buffer of {} MiB is bound", large / MIB);
+        eprintln!("a buffer of {} MiB works", large / MIB);
     } else {
         eprintln!(
             "no buffer of {} MiB: the largest here is {most}",
@@ -296,6 +296,56 @@ fn a_program_sets_a_lower_limit_null() -> Result {
 #[ignore = "Vulkan hardware"]
 fn a_program_sets_a_lower_limit_native() -> Result {
     limited(Provider::Native)
+}
+
+/// What small resources cost that have an allocation each: the numbers by which to decide
+/// whether to put them into shared blocks. It asserts little and prints a line for each kind.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn the_cost_of_small_resources_native() -> Result {
+    const COUNT: u32 = 256;
+    let mut device = adapter(Provider::Native)?.request_device(&DeviceDescriptor::default())?;
+    let texture = |side| TextureDescriptor {
+        size: Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        ..TextureDescriptor::default()
+    };
+    let buffer = |size| BufferDescriptor {
+        label: None,
+        size,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    };
+    type Make = Box<dyn Fn(&mut Device) -> std::result::Result<(), RhiError>>;
+    let of_buffer = |size| -> Make { Box::new(move |d| d.create_buffer(&buffer(size)).map(drop)) };
+    let of_texture =
+        |side| -> Make { Box::new(move |d| d.create_texture(&texture(side)).map(drop)) };
+    for (name, asked, make) in [
+        ("buffer of 256 B", 256, of_buffer(256)),
+        ("buffer of 64 KiB", 64 << 10, of_buffer(64 << 10)),
+        ("texture of 4x4", 64, of_texture(4)),
+        ("texture of 256x256", 256 << 10, of_texture(256)),
+    ] {
+        device.wait_idle()?;
+        let before = device.memory_report().ok_or("no report")?;
+        let start = Instant::now();
+        for _ in 0..COUNT {
+            make(&mut device)?;
+        }
+        let each = start.elapsed().checked_div(COUNT).unwrap_or_default();
+        let after = device.memory_report().ok_or("no report")?;
+        let bytes = after.allocated.saturating_sub(before.allocated);
+        assert!(bytes >= u64::saturating_mul(asked, COUNT.into()));
+        eprintln!(
+            "small: {name}: {} B allocated for {asked} B, made in {each:?}",
+            bytes.checked_div(u64::from(COUNT)).unwrap_or(0)
+        );
+    }
+    Ok(())
 }
 
 #[test]

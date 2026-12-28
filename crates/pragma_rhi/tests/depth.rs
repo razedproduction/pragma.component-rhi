@@ -590,16 +590,26 @@ fn clamp(provider: Provider) -> Result {
     Ok(())
 }
 
-/// Every provider can do without the clamp, and says so.
-fn no_clamp(provider: Provider) -> Result {
+/// Every provider can do without the clamp, and without the guarantee for reads of other texels
+/// than one's own, and says so.
+fn missing_features(provider: Provider) -> Result {
     let instance = Instance::try_new(&InstanceDescriptor::default(), provider)?;
-    let adapter = instance.try_adapters()?.remove(0);
-    let adapter = adapter.without_features(DeviceFeatures::DEPTH_CLAMP);
-    assert!(!adapter.features().contains(DeviceFeatures::DEPTH_CLAMP));
-    let desc = DeviceDescriptor::default();
-    let asked = adapter.request_device_with_features(&desc, DeviceFeatures::DEPTH_CLAMP);
+    let whole = instance.try_adapters()?.remove(0);
+    for feature in [
+        DeviceFeatures::DEPTH_CLAMP,
+        DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL,
+    ] {
+        let adapter = whole.without_features(feature);
+        assert!(!adapter.features().contains(feature));
+        let desc = DeviceDescriptor::default();
+        let asked = adapter.request_device_with_features(&desc, feature);
+        assert_eq!(asked.err(), Some(RhiError::UnsupportedFeatures(feature)));
+        if whole.features().contains(feature) {
+            let device = whole.request_device_with_features(&desc, feature)?;
+            assert_eq!(device.features(), feature);
+        }
+    }
     let missing = RhiError::UnsupportedFeatures(DeviceFeatures::DEPTH_CLAMP);
-    assert_eq!(asked.err(), Some(missing.clone()));
 
     let mut b = bench(provider, DeviceFeatures::empty())?;
     let state = state(TextureFormat::Depth32Float, CompareFunction::Less, true);
@@ -626,5 +636,5 @@ providers! {
     copies_null, copies_native: copies;
     read_only_null, read_only_native: read_only;
     clamp_null, clamp_native: clamp;
-    no_clamp_null, no_clamp_native: no_clamp;
+    missing_features_null, missing_features_native: missing_features;
 }
