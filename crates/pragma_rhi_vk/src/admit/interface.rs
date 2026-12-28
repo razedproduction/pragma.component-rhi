@@ -202,6 +202,7 @@ fn storage_format(format: naga::StorageFormat) -> Result<TexelFormat, Rejection>
         F::R32Float => TexelFormat::R32Float,
         F::Rgba32Float => TexelFormat::Rgba32Float,
         F::R32Uint => TexelFormat::R32Uint,
+        F::R32Sint => TexelFormat::R32Sint,
         _ => return refuse("storage-texture-format", format!("{format:?}")),
     })
 }

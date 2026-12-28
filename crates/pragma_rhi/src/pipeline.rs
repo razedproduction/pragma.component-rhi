@@ -790,7 +790,7 @@ impl Default for ColorWrites {
 pub struct ColorTargetState {
     /// The attachment's format; a color format.
     pub format: TextureFormat,
-    /// The blending; only for blendable formats (not `R32Uint` or the 32-bit floats).
+    /// The blending; only for blendable formats (not the integers or the 32-bit floats).
     pub blend: Option<BlendState>,
     /// The channels written.
     pub write_mask: ColorWrites,
@@ -1520,23 +1520,6 @@ fn validate_depth_stencil(
 }
 
 /// The scalar kind a fragment output for a color format must have.
-const fn target_kind(format: TextureFormat) -> IoKind {
-    match format {
-        TextureFormat::R32Uint => IoKind::Uint,
-        _ => IoKind::Float,
-    }
-}
-
-const fn is_blendable(format: TextureFormat) -> bool {
-    !matches!(
-        format,
-        TextureFormat::R32Uint
-            | TextureFormat::R32Float
-            | TextureFormat::Rg32Float
-            | TextureFormat::Rgba32Float
-    )
-}
-
 fn validate_targets(
     targets: &[Option<ColorTargetState>],
     sample_count: u32,
@@ -1561,6 +1544,12 @@ fn validate_targets(
                 "a color target has a depth or compressed format",
             ));
         }
+        if !target.format.supports_render_attachment() {
+            return Err(RhiError::invalid(
+                RENDER,
+                "a color target's format is no render attachment",
+            ));
+        }
         if !ColorWrites::all().contains(target.write_mask) {
             return Err(RhiError::invalid(
                 RENDER,
@@ -1574,7 +1563,7 @@ fn validate_targets(
             ));
         }
         if let Some(blend) = target.blend {
-            if !is_blendable(target.format) {
+            if !target.format.is_blendable() {
                 return Err(RhiError::invalid(
                     RENDER,
                     "blending needs a blendable color format",
@@ -1602,7 +1591,7 @@ fn validate_targets(
             .iter()
             .find(|(at, _)| *at == location)
             .map(|(_, kind)| *kind);
-        let expected = target_kind(target.format);
+        let expected = target.format.io_kind();
         match output {
             None if !target.write_mask.is_empty() => {
                 return Err(mismatch(

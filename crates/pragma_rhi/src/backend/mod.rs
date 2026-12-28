@@ -901,6 +901,28 @@ impl DeviceBackend {
         }
     }
 
+    /// What the backend does with textures of a format that the rules allow `allowed`.
+    #[cfg_attr(
+        not(feature = "native"),
+        allow(unused_variables, clippy::unnecessary_wraps)
+    )]
+    pub(crate) fn format_capabilities(
+        &self,
+        format: crate::TextureFormat,
+        allowed: crate::FormatCapabilities,
+    ) -> Result<crate::FormatCapabilities, RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let has = d
+                    .format_support(native::format(format))
+                    .map_err(native_error)?;
+                Ok(native::format_capabilities(has, allowed))
+            }
+            Self::Null(_) => Ok(allowed),
+        }
+    }
+
     /// What is left of the device's memory.
     pub(crate) fn memory_budget(&self) -> crate::MemoryBudget {
         match self {

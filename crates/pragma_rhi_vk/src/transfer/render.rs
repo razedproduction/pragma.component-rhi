@@ -700,14 +700,6 @@ fn past_end(first: u32, count: u32, limit: u32) -> bool {
     u64::from(first).saturating_add(u64::from(count)) > u64::from(limit)
 }
 
-fn scalar_of(format: TexelFormat) -> Scalar {
-    if format == TexelFormat::R32Uint {
-        Scalar::Uint
-    } else {
-        Scalar::Float
-    }
-}
-
 fn samples_flag(samples: u32) -> vk::SampleCountFlags {
     if samples == 4 {
         vk::SampleCountFlags::TYPE_4
@@ -918,21 +910,11 @@ impl Device {
             }
             let output = outputs.iter().find(|(at, _)| *at == location);
             match output {
-                Some((_, scalar)) if *scalar != scalar_of(target.format) => return Err(BAD),
+                Some((_, scalar)) if *scalar != target.format.scalar() => return Err(BAD),
                 None if target.write_mask != 0 => return Err(BAD),
                 _ => {}
             }
-            // SAFETY: a live adapter of this instance and a core format.
-            let features = unsafe {
-                self.adapter
-                    .runtime
-                    .instance
-                    .get_physical_device_format_properties(
-                        self.adapter.physical,
-                        target.format.vk(),
-                    )
-            }
-            .optimal_tiling_features;
+            let features = self.adapter.format_features(target.format.vk());
             if !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
                 || (target.blend.is_some()
                     && !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND))
@@ -2238,7 +2220,7 @@ impl Device {
             Some(depth) => textures.target(depth.view)?.format.has_stencil(),
             None => false,
         };
-        let mut attach = |view: u64, overwrites: bool| -> Result<Scalar, Error> {
+        let mut attach = |view: u64, overwrites: bool| -> Result<TexelFormat, Error> {
             let target = textures.target(view)?;
             let layout = if target.format.has_depth() {
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -2254,21 +2236,12 @@ impl Device {
                 layout,
                 overwrites,
             )?;
-            Ok(scalar_of(target.format))
+            Ok(target.format)
         };
         for color in spec.colors.iter().flatten() {
-            let scalar = attach(color.view, color.clear.is_some())?;
-            let rgba = color.clear.unwrap_or_default();
+            let format = attach(color.view, color.clear.is_some())?;
             push(vk::ClearValue {
-                color: if scalar == Scalar::Uint {
-                    vk::ClearColorValue {
-                        uint32: rgba.map(|v| v as u32),
-                    }
-                } else {
-                    vk::ClearColorValue {
-                        float32: rgba.map(|v| v as f32),
-                    }
-                },
+                color: format.clear_color(color.clear.unwrap_or_default()),
             })?;
         }
         for resolve in spec.colors.iter().flatten().filter_map(|c| c.resolve) {

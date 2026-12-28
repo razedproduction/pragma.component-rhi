@@ -29,12 +29,13 @@ use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutInfo, BindingResource,
     BindingType, Buffer, BufferDescriptor, BufferInfo, ComputePipeline, ComputePipelineDescriptor,
-    ComputePipelineInfo, DeviceFeatures, Limits, PendingComputePipeline, PendingRenderPipeline,
-    PendingShaderModule, PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor,
-    PipelineLayoutInfo, RenderPipeline, RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind,
-    RhiError, Sampler, SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor,
-    ShaderModuleInfo, ShaderSource, ShaderStage, Texture, TextureDescriptor, TextureInfo,
-    TextureView, TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
+    ComputePipelineInfo, DeviceFeatures, FormatCapabilities, Limits, PendingComputePipeline,
+    PendingRenderPipeline, PendingShaderModule, PipelineCacheStats, PipelineLayout,
+    PipelineLayoutDescriptor, PipelineLayoutInfo, RenderPipeline, RenderPipelineDescriptor,
+    RenderPipelineInfo, ResourceKind, RhiError, Sampler, SamplerDescriptor, SamplerInfo,
+    ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage, Texture,
+    TextureDescriptor, TextureFormat, TextureInfo, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
 };
 
 /// Describes a [`Device`].
@@ -532,6 +533,46 @@ impl Device {
             surface: false,
             obj,
         })
+    }
+
+    /// What textures of a format can do here: what this crate allows of the format and the
+    /// driver supports. Creating a 2D texture with these usages, or one of them, succeeds unless
+    /// it is too large; for a 1D or 3D texture the driver may support less. On the Null backend
+    /// it is what the rules allow, so a program that asks for more fails there, too.
+    ///
+    /// It asks the driver each time: ask when a device is made, not in a frame.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// let velocity = device.format_capabilities(TextureFormat::Rg16Float)?;
+    /// assert!(velocity.usages.contains(TextureUsages::RENDER_ATTACHMENT));
+    /// assert!(velocity.filterable && velocity.blendable);
+    /// assert_eq!(velocity.sample_counts, [1, 4]);
+    /// // This device was made without the feature for BC formats.
+    /// let bc = device.format_capabilities(TextureFormat::Bc7RgbaUnorm)?;
+    /// assert!(bc.usages.is_empty() && bc.sample_counts.is_empty());
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::DeviceLost`], and what the driver reports.
+    pub fn format_capabilities(
+        &self,
+        format: TextureFormat,
+    ) -> Result<FormatCapabilities, RhiError> {
+        self.alive()?;
+        if !self.features.contains(format.required_features()) {
+            return Ok(FormatCapabilities {
+                usages: TextureUsages::empty(),
+                filterable: false,
+                blendable: false,
+                sample_counts: &[],
+            });
+        }
+        self.backend.format_capabilities(format, format.allowed())
     }
 
     /// A texture's properties.

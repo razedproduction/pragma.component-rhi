@@ -6,6 +6,7 @@
 
 use core::num::NonZeroU64;
 
+use crate::shader::IoKind;
 use crate::{
     BindGroupLayout, Buffer, BufferInfo, BufferUsages, FilterMode, Limits, ResourceKind, RhiError,
     Sampler, SamplerInfo, ShaderStages, TextureAspect, TextureFormat, TextureInfo, TextureUsages,
@@ -142,7 +143,7 @@ impl Default for TextureSampleType {
 /// };
 /// device.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &[entry] })?;
 ///
-/// // Read-write access exists only for R32Float and R32Uint.
+/// // Read-write access exists only for R32Float, R32Uint and R32Sint.
 /// let mut wrong = entry;
 /// wrong.ty = BindingType::StorageTexture {
 ///     access: StorageTextureAccess::ReadWrite,
@@ -164,7 +165,8 @@ pub enum StorageTextureAccess {
     WriteOnly,
     /// `read` access.
     ReadOnly,
-    /// `read_write` access; only [`TextureFormat::R32Float`] and [`TextureFormat::R32Uint`].
+    /// `read_write` access; only [`TextureFormat::R32Float`], [`TextureFormat::R32Uint`] and
+    /// [`TextureFormat::R32Sint`].
     ReadWrite,
 }
 
@@ -587,11 +589,14 @@ pub(crate) fn validate_bind_group_layout(
                     ));
                 }
                 if access == StorageTextureAccess::ReadWrite
-                    && !matches!(format, TextureFormat::R32Float | TextureFormat::R32Uint)
+                    && !matches!(
+                        format,
+                        TextureFormat::R32Float | TextureFormat::R32Uint | TextureFormat::R32Sint
+                    )
                 {
                     return Err(RhiError::invalid(
                         KIND,
-                        "read-write storage textures need R32Float or R32Uint",
+                        "read-write storage textures need R32Float, R32Uint or R32Sint",
                     ));
                 }
                 if vertex && access != StorageTextureAccess::ReadOnly {
@@ -909,12 +914,13 @@ const fn sample_type_fits(
             TextureSampleType::Float { filterable: true } | TextureSampleType::Sint => false,
         };
     }
-    match format {
-        TextureFormat::R32Uint => matches!(sample_type, TextureSampleType::Uint),
-        TextureFormat::R32Float | TextureFormat::Rg32Float | TextureFormat::Rgba32Float => {
-            matches!(sample_type, TextureSampleType::Float { filterable: false })
-        }
-        _ => matches!(sample_type, TextureSampleType::Float { .. }),
+    match format.io_kind() {
+        IoKind::Uint => matches!(sample_type, TextureSampleType::Uint),
+        IoKind::Sint => matches!(sample_type, TextureSampleType::Sint),
+        IoKind::Float => match sample_type {
+            TextureSampleType::Float { filterable } => !filterable || !format.is_float32(),
+            _ => false,
+        },
     }
 }
 

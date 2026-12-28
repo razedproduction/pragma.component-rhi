@@ -39,9 +39,9 @@ pub use transfer::render::{
 };
 pub use transfer::staging::BufferMemory;
 pub use transfer::texture::{
-    Address, BufferLayout, Compare, Compression, ImageKind, ImageUse, MAX_SAMPLERS, MAX_VIEWS,
-    SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect, ViewKind,
-    ViewSpec,
+    Address, BufferLayout, Compare, Compression, FormatSupport, ImageKind, ImageUse, MAX_SAMPLERS,
+    MAX_VIEWS, SampleKind, SamplerSpec, TexelFormat, TexturePoint, TextureSpec, ViewAspect,
+    ViewKind, ViewSpec,
 };
 pub use transfer::timestamps::{MAX_TIMESTAMP_QUERIES, MAX_TIMESTAMP_SLOTS};
 pub use transfer::{Adapter, Device, Transfer};

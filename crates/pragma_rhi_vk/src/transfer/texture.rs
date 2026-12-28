@@ -9,6 +9,7 @@
 use super::present::{Gates, Queue, Swapped};
 use super::staging::Place;
 use super::{Adapter, BUDGET, Core, Device, Error, IdMap, NEXT, next_id, select_memory};
+use crate::Scalar;
 use ash::vk;
 use std::{ops::Range, sync::atomic::Ordering};
 
@@ -88,6 +89,20 @@ formats! {
     Bc7RgbaUnormSrgb = BC7_SRGB_BLOCK, 4, 16;
     Astc4x4Unorm = ASTC_4X4_UNORM_BLOCK, 4, 16;
     Astc4x4UnormSrgb = ASTC_4X4_SRGB_BLOCK, 4, 16;
+    R8Snorm = R8_SNORM, 1, 1;
+    R8Uint = R8_UINT, 1, 1;
+    R8Sint = R8_SINT, 1, 1;
+    Rg8Snorm = R8G8_SNORM, 1, 2;
+    Rg8Uint = R8G8_UINT, 1, 2;
+    Rg8Sint = R8G8_SINT, 1, 2;
+    R16Uint = R16_UINT, 1, 2;
+    R16Sint = R16_SINT, 1, 2;
+    Rg16Uint = R16G16_UINT, 1, 4;
+    Rg16Sint = R16G16_SINT, 1, 4;
+    Rg16Float = R16G16_SFLOAT, 1, 4;
+    R32Sint = R32_SINT, 1, 4;
+    Rg32Uint = R32G32_UINT, 1, 8;
+    Rg32Sint = R32G32_SINT, 1, 8;
 }
 
 /// The values a shader reads through a sampled binding.
@@ -115,6 +130,60 @@ impl TexelFormat {
     }
     pub(super) const fn has_stencil(self) -> bool {
         matches!(self, Self::Depth24PlusStencil8)
+    }
+    /// What a shader reads and writes in a color format.
+    pub(super) const fn scalar(self) -> Scalar {
+        match self {
+            Self::R8Uint
+            | Self::Rg8Uint
+            | Self::R16Uint
+            | Self::Rg16Uint
+            | Self::R32Uint
+            | Self::Rg32Uint => Scalar::Uint,
+            Self::R8Sint
+            | Self::Rg8Sint
+            | Self::R16Sint
+            | Self::Rg16Sint
+            | Self::R32Sint
+            | Self::Rg32Sint => Scalar::Sint,
+            _ => Scalar::Float,
+        }
+    }
+    /// Whether shaders can name the format as one of a storage image without a further feature.
+    const fn storable(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Unorm
+                | Self::Rgba16Float
+                | Self::R32Float
+                | Self::Rgba32Float
+                | Self::R32Uint
+                | Self::R32Sint
+        )
+    }
+    /// Bytes of one channel of an integer format.
+    const fn integer_bytes(self) -> u32 {
+        match self {
+            Self::R8Uint | Self::R8Sint | Self::Rg8Uint | Self::Rg8Sint => 1,
+            Self::R16Uint | Self::R16Sint | Self::Rg16Uint | Self::Rg16Sint => 2,
+            _ => 4,
+        }
+    }
+    /// A clear value. Integers are cut to a whole number in the range of the format, since
+    /// Vulkan leaves open what a larger one stores.
+    pub(super) fn clear_color(self, rgba: [f64; 4]) -> vk::ClearColorValue {
+        let above = 32u32.saturating_sub(self.integer_bytes().saturating_mul(8));
+        match self.scalar() {
+            Scalar::Uint => vk::ClearColorValue {
+                uint32: rgba.map(|v| (v as u32).min(u32::MAX >> above)),
+            },
+            Scalar::Sint => vk::ClearColorValue {
+                int32: rgba.map(|v| (v as i32).clamp(i32::MIN >> above, i32::MAX >> above)),
+            },
+            Scalar::Float => vk::ClearColorValue {
+                float32: rgba.map(|v| v as f32),
+            },
+        }
     }
     const fn astc(self) -> bool {
         matches!(self, Self::Astc4x4Unorm | Self::Astc4x4UnormSrgb)
@@ -144,12 +213,36 @@ impl TexelFormat {
                 S::Float | S::Sint => false,
             };
         }
-        match self {
-            Self::R32Uint => sample == S::Uint,
-            Self::R32Float | Self::Rg32Float | Self::Rgba32Float => sample == S::UnfilterableFloat,
+        match self.scalar() {
+            Scalar::Uint => sample == S::Uint,
+            Scalar::Sint => sample == S::Sint,
+            _ if matches!(self, Self::R32Float | Self::Rg32Float | Self::Rgba32Float) => {
+                sample == S::UnfilterableFloat
+            }
             _ => matches!(sample, S::Float | S::UnfilterableFloat),
         }
     }
+}
+
+/// What a device does with the 2D textures of a format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FormatSupport {
+    /// Textures of it exist, and are copied and zeroed.
+    pub copies: bool,
+    /// Sampled or loaded by a shader.
+    pub sampled: bool,
+    /// Sampled with a linear filter.
+    pub filterable: bool,
+    /// Read and written as a storage image.
+    pub storage: bool,
+    /// A color or depth attachment.
+    pub attachment: bool,
+    /// A color attachment that blends.
+    pub blendable: bool,
+    /// An attachment with four samples.
+    pub four_samples: bool,
 }
 
 /// The dimensionality of a texture.
@@ -1383,18 +1476,57 @@ fn buffer_end(spec: &TextureSpec, layout: BufferLayout, size: [u32; 3]) -> Optio
 }
 
 impl Adapter {
-    /// Whether images of the format can be filtered linearly.
+    /// What the device does with images of the format.
     #[allow(unsafe_code)]
-    fn filters(&self, format: vk::Format) -> bool {
+    pub(super) fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
         // SAFETY: a live adapter of this instance and a core format.
         let properties = unsafe {
             self.runtime
                 .instance
                 .get_physical_device_format_properties(self.physical, format)
         };
-        properties
-            .optimal_tiling_features
+        properties.optimal_tiling_features
+    }
+
+    /// Whether images of the format can be filtered linearly.
+    fn filters(&self, format: vk::Format) -> bool {
+        self.format_features(format)
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }
+
+    /// The Vulkan format that stands for `format` in such images, and their limits; `None`
+    /// where the device has no such images.
+    #[allow(unsafe_code)]
+    fn image_format(
+        &self,
+        format: TexelFormat,
+        kind: vk::ImageType,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> Result<Option<(vk::Format, vk::ImageFormatProperties)>, Error> {
+        let fallback = format
+            .has_stencil()
+            .then_some(vk::Format::D24_UNORM_S8_UINT);
+        for raw in [Some(format.vk()), fallback].into_iter().flatten() {
+            // SAFETY: a live adapter of this instance and core enum values.
+            let caps = unsafe {
+                self.runtime
+                    .instance
+                    .get_physical_device_image_format_properties(
+                        self.physical,
+                        raw,
+                        kind,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        flags,
+                    )
+            };
+            match caps {
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
+                caps => return Ok(Some((raw, caps?))),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1444,6 +1576,55 @@ impl Device {
         }
     }
 
+    /// Whether the feature of a compressed format was asked for.
+    const fn enabled(&self, format: TexelFormat) -> bool {
+        let enabled = self.dispatch.textures.enabled;
+        if format.astc() {
+            enabled.astc
+        } else {
+            !format.compressed() || enabled.bc
+        }
+    }
+
+    /// What this device does with 2D textures of a format. A format whose feature the device
+    /// was opened without can do nothing.
+    pub fn format_support(&self, format: TexelFormat) -> Result<FormatSupport, Error> {
+        let mut support = FormatSupport::default();
+        if !self.enabled(format) {
+            return Ok(support);
+        }
+        // Every texture is a source and a destination of copies: it can be zeroed.
+        let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let ask = |usage| {
+            self.adapter.image_format(
+                format,
+                vk::ImageType::TYPE_2D,
+                copies | usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        support.copies = ask(vk::ImageUsageFlags::empty())?.is_some();
+        if let Some((raw, _)) = ask(vk::ImageUsageFlags::SAMPLED)? {
+            support.sampled = true;
+            support.filterable = self.adapter.filters(raw);
+        }
+        support.storage = format.storable() && ask(vk::ImageUsageFlags::STORAGE)?.is_some();
+        if format.has_depth() {
+            if let Some((_, caps)) = ask(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)? {
+                support.attachment = true;
+                support.four_samples = caps.sample_counts.contains(vk::SampleCountFlags::TYPE_4);
+            }
+        } else if let Some((raw, caps)) = ask(vk::ImageUsageFlags::COLOR_ATTACHMENT)? {
+            support.attachment = true;
+            support.four_samples = caps.sample_counts.contains(vk::SampleCountFlags::TYPE_4);
+            support.blendable = self
+                .adapter
+                .format_features(raw)
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND);
+        }
+        Ok(support)
+    }
+
     /// Create a texture. Its contents read as zero until written. Ids are never recycled.
     #[allow(unsafe_code)]
     pub fn create_texture(&mut self, spec: &TextureSpec) -> Result<u64, Error> {
@@ -1455,12 +1636,7 @@ impl Device {
         let spec = *spec;
         let format = spec.format;
         if format.compressed() {
-            let enabled = self.dispatch.textures.enabled;
-            if !(if format.astc() {
-                enabled.astc
-            } else {
-                enabled.bc
-            }) {
+            if !self.enabled(format) {
                 return Err(UNSUPPORTED);
             }
             if self.dispatch.textures.zero.is_none() {
@@ -1509,32 +1685,10 @@ impl Device {
             } else {
                 vk::SampleCountFlags::TYPE_1
             };
-            let query = |format| {
-                // SAFETY: a live adapter of this instance and core enum values.
-                unsafe {
-                    d.adapter
-                        .runtime
-                        .instance
-                        .get_physical_device_image_format_properties(
-                            d.adapter.physical,
-                            format,
-                            kind,
-                            vk::ImageTiling::OPTIMAL,
-                            usage,
-                            flags,
-                        )
-                }
-            };
-            let mut raw_format = format.vk();
-            let mut caps = query(raw_format);
-            if format.has_stencil() && matches!(caps, Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)) {
-                raw_format = vk::Format::D24_UNORM_S8_UINT;
-                caps = query(raw_format);
-            }
-            let caps = match caps {
-                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Err(UNSUPPORTED),
-                other => other?,
-            };
+            let (raw_format, caps) = d
+                .adapter
+                .image_format(format, kind, usage, flags)?
+                .ok_or(UNSUPPORTED)?;
             let extent = vk::Extent3D {
                 width,
                 height,

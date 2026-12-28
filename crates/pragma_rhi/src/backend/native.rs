@@ -139,6 +139,35 @@ impl Drop for Hold {
     }
 }
 
+/// What both the rules and the device allow.
+pub(super) fn format_capabilities(
+    has: vk::FormatSupport,
+    allowed: crate::FormatCapabilities,
+) -> crate::FormatCapabilities {
+    use crate::TextureUsages as U;
+    let mut usages = U::empty();
+    for (usage, on) in [
+        (U::COPY_SRC | U::COPY_DST, has.copies),
+        (U::TEXTURE_BINDING, has.sampled),
+        (U::STORAGE_BINDING, has.storage),
+        (U::RENDER_ATTACHMENT, has.attachment),
+    ] {
+        usages.set(usage, on);
+    }
+    crate::FormatCapabilities {
+        usages: usages & allowed.usages,
+        filterable: allowed.filterable && has.filterable,
+        blendable: allowed.blendable && has.blendable,
+        sample_counts: if has.four_samples {
+            allowed.sample_counts
+        } else if has.copies {
+            &[1]
+        } else {
+            &[]
+        },
+    }
+}
+
 pub(super) const fn format(format: TextureFormat) -> vk::TexelFormat {
     use TextureFormat as F;
     use vk::TexelFormat as N;
@@ -155,6 +184,20 @@ pub(super) const fn format(format: TextureFormat) -> vk::TexelFormat {
         F::Rg32Float => N::Rg32Float,
         F::Rgba32Float => N::Rgba32Float,
         F::R32Uint => N::R32Uint,
+        F::R8Snorm => N::R8Snorm,
+        F::R8Uint => N::R8Uint,
+        F::R8Sint => N::R8Sint,
+        F::Rg8Snorm => N::Rg8Snorm,
+        F::Rg8Uint => N::Rg8Uint,
+        F::Rg8Sint => N::Rg8Sint,
+        F::R16Uint => N::R16Uint,
+        F::R16Sint => N::R16Sint,
+        F::Rg16Uint => N::Rg16Uint,
+        F::Rg16Sint => N::Rg16Sint,
+        F::Rg16Float => N::Rg16Float,
+        F::R32Sint => N::R32Sint,
+        F::Rg32Uint => N::Rg32Uint,
+        F::Rg32Sint => N::Rg32Sint,
         F::Depth32Float => N::Depth32Float,
         F::Depth24Plus => N::Depth24Plus,
         F::Depth24PlusStencil8 => N::Depth24PlusStencil8,

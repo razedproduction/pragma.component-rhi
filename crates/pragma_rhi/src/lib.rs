@@ -339,9 +339,9 @@ pub use pipeline::{
 };
 pub use resource::{
     AddressMode, BufferDescriptor, BufferInfo, BufferUsages, CompareFunction, Extent3d, FilterMode,
-    SamplerDescriptor, SamplerInfo, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureInfo, TextureUsages, TextureViewDescriptor, TextureViewDimension,
-    TextureViewInfo,
+    FormatCapabilities, SamplerDescriptor, SamplerInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureInfo, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension, TextureViewInfo,
 };
 pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,

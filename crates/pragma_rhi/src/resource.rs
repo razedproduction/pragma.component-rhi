@@ -7,6 +7,7 @@
 
 use bitflags::bitflags;
 
+use crate::shader::IoKind;
 use crate::{Limits, ResourceKind, RhiError, Texture};
 
 // ---------------------------------------------------------------------------------------------
@@ -269,6 +270,34 @@ pub enum TextureFormat {
     Astc4x4Unorm,
     /// Astc4x4UnormSrgb compressed 4×4 blocks.
     Astc4x4UnormSrgb,
+    /// One 8-bit signed normalized channel. Not a render attachment.
+    R8Snorm,
+    /// One 8-bit unsigned integer channel.
+    R8Uint,
+    /// One 8-bit signed integer channel.
+    R8Sint,
+    /// Two 8-bit signed normalized channels. Not a render attachment.
+    Rg8Snorm,
+    /// Two 8-bit unsigned integer channels.
+    Rg8Uint,
+    /// Two 8-bit signed integer channels.
+    Rg8Sint,
+    /// One 16-bit unsigned integer channel.
+    R16Uint,
+    /// One 16-bit signed integer channel.
+    R16Sint,
+    /// Two 16-bit unsigned integer channels.
+    Rg16Uint,
+    /// Two 16-bit signed integer channels.
+    Rg16Sint,
+    /// Two 16-bit float channels.
+    Rg16Float,
+    /// One 32-bit signed integer channel.
+    R32Sint,
+    /// Two 32-bit unsigned integer channels.
+    Rg32Uint,
+    /// Two 32-bit signed integer channels.
+    Rg32Sint,
 }
 
 impl TextureFormat {
@@ -313,8 +342,14 @@ impl TextureFormat {
     #[must_use]
     pub const fn block_size(self) -> u32 {
         match self {
-            Self::R8Unorm => 1,
-            Self::Rg8Unorm | Self::R16Float => 2,
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
+            Self::Rg8Unorm
+            | Self::R16Float
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::R16Uint
+            | Self::R16Sint => 2,
             Self::Rgba8Unorm
             | Self::Rgba8UnormSrgb
             | Self::Bgra8Unorm
@@ -323,13 +358,19 @@ impl TextureFormat {
             | Self::R32Uint
             | Self::Depth32Float
             | Self::Depth24Plus
-            | Self::Depth24PlusStencil8 => 4,
+            | Self::Depth24PlusStencil8
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rg16Float
+            | Self::R32Sint => 4,
             Self::Rgba16Float
             | Self::Rg32Float
             | Self::Bc1RgbaUnorm
             | Self::Bc1RgbaUnormSrgb
             | Self::Bc4RUnorm
-            | Self::Bc4RSnorm => 8,
+            | Self::Bc4RSnorm
+            | Self::Rg32Uint
+            | Self::Rg32Sint => 8,
             Self::Rgba32Float
             | Self::Bc2RgbaUnorm
             | Self::Bc2RgbaUnormSrgb
@@ -377,7 +418,8 @@ impl TextureFormat {
     }
 
     /// Whether the format may be used with [`TextureUsages::STORAGE_BINDING`] without optional
-    /// features (WebGPU's core set).
+    /// features: WebGPU's core set of the formats here, without `Rg32Uint` and `Rg32Sint`, which
+    /// shaders cannot name on every Vulkan device.
     #[must_use]
     pub const fn supports_storage(self) -> bool {
         matches!(
@@ -388,13 +430,48 @@ impl TextureFormat {
                 | Self::Rg32Float
                 | Self::Rgba32Float
                 | Self::R32Uint
+                | Self::R32Sint
         )
     }
 
-    /// Whether the format may be multisampled without optional features.
+    /// Whether the format may be used with [`TextureUsages::RENDER_ATTACHMENT`]: every format but
+    /// the compressed and the signed normalized ones.
+    #[must_use]
+    pub const fn supports_render_attachment(self) -> bool {
+        self.block_side() == 1 && !matches!(self, Self::R8Snorm | Self::Rg8Snorm)
+    }
+
+    /// The values a shader reads and writes in a color format.
+    pub(crate) const fn io_kind(self) -> IoKind {
+        match self {
+            Self::R8Uint
+            | Self::Rg8Uint
+            | Self::R16Uint
+            | Self::Rg16Uint
+            | Self::R32Uint
+            | Self::Rg32Uint => IoKind::Uint,
+            Self::R8Sint
+            | Self::Rg8Sint
+            | Self::R16Sint
+            | Self::Rg16Sint
+            | Self::R32Sint
+            | Self::Rg32Sint => IoKind::Sint,
+            _ => IoKind::Float,
+        }
+    }
+
+    /// Whether a color format holds floats that not every device can filter or blend.
+    pub(crate) const fn is_float32(self) -> bool {
+        matches!(self, Self::R32Float | Self::Rg32Float | Self::Rgba32Float)
+    }
+
+    /// Whether the format may be multisampled without optional features. Of the integer formats
+    /// only `R32Uint` is, and a device may still refuse it.
     #[must_use]
     pub const fn supports_multisampling(self) -> bool {
-        self.block_side() == 1 && !matches!(self, Self::Rg32Float | Self::Rgba32Float)
+        self.supports_render_attachment()
+            && !matches!(self, Self::Rg32Float | Self::Rgba32Float)
+            && (matches!(self.io_kind(), IoKind::Float) || matches!(self, Self::R32Uint))
     }
 }
 
@@ -420,6 +497,60 @@ bitflags! {
         const STORAGE_BINDING = 1 << 3;
         /// A color or depth/stencil attachment of a render pass.
         const RENDER_ATTACHMENT = 1 << 4;
+    }
+}
+
+/// What the 2D textures of a [`TextureFormat`] can do on a device; from
+/// [`Device::format_capabilities`](crate::Device::format_capabilities).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FormatCapabilities {
+    /// What a texture of the format may be created for. Empty where the device was made without
+    /// the [feature](TextureFormat::required_features) of the format. `STORAGE_BINDING` is left
+    /// out where the backend has no shaders for the format (native: `Rg32Float`).
+    pub usages: TextureUsages,
+    /// Whether a sampler may filter it: whether it may be bound as
+    /// [`TextureSampleType::Float`](crate::TextureSampleType::Float) with `filterable: true`.
+    pub filterable: bool,
+    /// Whether a color target of it may blend.
+    pub blendable: bool,
+    /// The values of [`TextureDescriptor::sample_count`] it may be created with; more than one
+    /// sample needs [`TextureUsages::RENDER_ATTACHMENT`].
+    pub sample_counts: &'static [u32],
+}
+
+impl TextureFormat {
+    /// Whether a color format blends by the rules that hold on every device.
+    pub(crate) const fn is_blendable(self) -> bool {
+        self.supports_render_attachment()
+            && !self.has_depth()
+            && matches!(self.io_kind(), IoKind::Float)
+            && !self.is_float32()
+    }
+
+    /// What the rules that hold on every device allow.
+    pub(crate) const fn allowed(self) -> FormatCapabilities {
+        let mut usages = TextureUsages::COPY_SRC
+            .union(TextureUsages::COPY_DST)
+            .union(TextureUsages::TEXTURE_BINDING);
+        if self.supports_storage() {
+            usages = usages.union(TextureUsages::STORAGE_BINDING);
+        }
+        if self.supports_render_attachment() {
+            usages = usages.union(TextureUsages::RENDER_ATTACHMENT);
+        }
+        FormatCapabilities {
+            usages,
+            filterable: matches!(self.io_kind(), IoKind::Float)
+                && !self.is_float32()
+                && !self.has_depth(),
+            blendable: self.is_blendable(),
+            sample_counts: if self.supports_multisampling() {
+                &[1, 4]
+            } else {
+                &[1]
+            },
+        }
     }
 }
 
@@ -622,6 +753,14 @@ pub(crate) fn validate_texture(
         return Err(RhiError::invalid(
             KIND,
             "a 1D texture cannot be a render attachment",
+        ));
+    }
+    if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        && !desc.format.supports_render_attachment()
+    {
+        return Err(RhiError::invalid(
+            KIND,
+            "the format does not support RENDER_ATTACHMENT",
         ));
     }
     if desc.usage.contains(TextureUsages::STORAGE_BINDING) && !desc.format.supports_storage() {
