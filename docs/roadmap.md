@@ -2827,9 +2827,11 @@ naga is neither patched nor forked.
   were there. The validation layer reports both as `SYNC-HAZARD-WRITE-AFTER-READ`, for
   `vkCmdEndRenderPass` and `VK_ATTACHMENT_STORE_OP_STORE`. With the extension hidden, the pictures
   here stay right and this is the only report. Driver 475.14 is old enough that it may lack it.
+  *(Answered in the next review: the driver lacks it, and what is reported depends on the layer.)*
 - The budget is asked for one heap, the largest of the device. A card with several is not described
   in full.
 - The limit of 512 MiB for a device stays: a shadow map of 256 MB is half of it (table below, 7).
+  *(Replaced by #100.)*
 - The lock around the loader does not reach another library that uses Vulkan in the same process,
   such as a window library.
 - `SV_SampleIndex`, arrays of multisampled textures, `f16tof32` and the layers of a storage texture
@@ -2841,8 +2843,9 @@ naga is neither patched nor forked.
 1. **A read of other texels on a driver without the extension** (item 8): is the guarantee for the own
    texel enough? The careful way taken: it works, and the limit is documented. The other way is an
    optional feature that such a device does not offer, which would take soft particles from it, too.
+   *(Answered: keep it, and let a program ask: #102.)*
 2. **512 MiB for a device.** Should the limit follow the heap now that a program can ask? Not changed,
-   because it was not among the twelve.
+   because it was not among the twelve. *(Answered: yes, #100.)*
 3. **The crash of the loader.** If it is seen again with this version, the lock was not the cure.
    A dump of all threads would then tell more than another guess.
 
@@ -2902,13 +2905,111 @@ Every suite, with windows that open and close:
 python tools/native_tests.py --no-validation --driver "" --jobs 1
 ```
 
+### Memory that follows the card: plan and review — 2026-12-28
+
+- Range `aefacfb..HEAD` on `codex/rhi-renderer-gaps`, pushed, no PR. Asked for after the acceptance on
+  the GTX 650: rows 7 (first half), 17, 21 and the part of 13 that is Null's, and a question about
+  read-only depth. Decisions #100 to #103, ledger L-43.
+- Plan, as built: an account for each heap in the leaf; `Adapter::with_memory_limit` beside
+  `without_features`, because a field of `DeviceDescriptor` would break programs; a field in
+  `OutOfMemory`, whose fields may grow; a feature for the question about depth, so that a program can
+  also require it and a test can take it away.
+
+#### API impact
+
+Additive: `Adapter::with_memory_limit`, `MemoryBudget::{host_limit, host_allocated}`,
+`OutOfMemory { limit }`, `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL`; in the leaf
+`Error::MemoryLimit`, `Adapter::{with_memory_limit, read_only_depth_is_unwritten,
+without_store_none}`. What behaves differently is in L-43. No new unsafe, no new dependency.
+
+#### What was built, how it is tested, and what lavapipe cannot prove
+
+| Item | Tests | Not proven here |
+|---|---|---|
+| limit by heap | leaf: heaps of the GTX 650, of a card with 8 GiB and a window, of a GPU without memory of its own, and broken tables; accounts apart; `a_limit_is_met_before_the_driver_and_frees_what_is_released` | lavapipe has one heap, so host and device memory were apart in the leaf's tests of the tables only. `a_program_sets_a_lower_limit_native` checks it on a card |
+| lower limit, error with the limit | `capabilities`: `a_program_sets_a_lower_limit_*`, Null and native | a refusal of a real driver (`limit: None`) |
+| memory of destroyed resources | the same test: under a limit that holds one of two textures, the next one follows as soon as the last use is over, on Null with two submissions in flight and on native; the model of `handles` | nothing special |
+| buffers above 256 MiB | `capabilities`: one of 320 MiB, written and read at its end and bound | a driver that allows less, or refuses |
+| no driver | the texts; the code -3 | the old loader without a driver: remove the driver's entry, or `VK_DRIVER_FILES` at a missing file |
+| Null refuses `loop-exit` and odd ranges | `admission`, unit tests of `binding` | nothing special |
+| `READ_ONLY_DEPTH_ANY_TEXEL` | `depth`: `missing_features_*`; suite `depth-stored` runs the pictures as on a driver without the operation | a driver that really lacks it |
+
+What a frame pays: nothing. The accounts are two additions where a resource is made or freed; the
+second try and its poll happen only after a failure.
+
+#### Gaps
+
+- **Read-only depth, what the layers say.** With the operation `NONE` missing, layer 1.3.275 reports
+  `SYNC-HAZARD-WRITE-AFTER-READ` for `vkCmdEndRenderPass` and `VK_ATTACHMENT_STORE_OP_STORE` (lavapipe
+  with the extension hidden, this container). Layer 1.4.341 is silent for the same suite,
+  `depth-stored`, on the hosted runner, and so is 1.4.370 on the GTX 650, whose driver 475.14 lacks the
+  extension. So the layers differ, not the devices. The runner stays strict. A silent layer is
+  no guarantee; the specification gives one for the fragment's own texel only.
+- **The layer 1.3.275 crashes with threads.** `instances_of_several_threads` died twice here with
+  `SIGSEGV` under the validation layer, once in 47 runs of a loop. The dump shows the layer's own code
+  below `vkDestroyDescriptorPool`, on a device that one thread alone uses, while two other threads
+  destroyed or used devices of theirs. Without the layer 44 runs passed. It is not the crash of
+  #89, which was in the loader, and nothing was changed for it.
+- The limit does not see other programs or other devices of this process: two devices may take seven
+  eighths each. `memory_budget` counts both.
+- The reserve is a choice and not a measurement. If the GTX 650 stalls below the limit, the budget
+  was lower, which `available()` had said.
+- `limit: Some` is about buffers and textures. Pipelines, command memory, swapchains and staging
+  have no account.
+
+#### Shared blocks for small resources: what to measure first
+
+Not ordered, not built. Each resource has an allocation of its own, and it pays to change that if one
+of these is true on the GTX 650:
+
+1. the renderer comes near 4096 allocations: `device.memory_report()`, field `allocations`, in its
+   largest scene at `Ultra`;
+2. rounding wastes a part of the card that matters: the lines `small:` below, bytes allocated against
+   bytes asked for, times the number of resources of that size in the renderer;
+3. making one costs enough to be seen while a level loads or streams: the time in the same lines, times
+   the resources made in a frame.
+
+```powershell
+cargo test --release -p pragma_rhi --test capabilities -- --ignored --nocapture the_cost_of_small_resources
+```
+
+A proposal for the threshold: more than 2000 allocations, more than 5% of the card lost, or more than
+1 ms in a frame. On lavapipe a resource takes 0.02 to 0.07 ms and no rounding worth a word.
+
+#### Commands for the GTX 650
+
+```powershell
+git fetch origin codex/rhi-renderer-gaps; git switch codex/rhi-renderer-gaps; git pull --ff-only
+```
+
+The limit (861 MiB expected, 4.5 GiB for the host), a buffer of 320 MiB if there is room, and the lower
+limit. The second run with other programs open.
+
+```powershell
+cargo test -p pragma_rhi --test capabilities -- --ignored --nocapture --test-threads=1
+```
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only capabilities,depth,depth-stored,reads,limits,render,textures
+```
+
+The text without a driver. The variable must not be set in an elevated shell, where the loader ignores it.
+
+```powershell
+$env:VK_DRIVER_FILES="C:\missing.json"; $env:VK_ICD_FILENAMES="C:\missing.json"; cargo test -p pragma_rhi --test providers -- --nocapture native_never_falls_back; Remove-Item Env:VK_DRIVER_FILES, Env:VK_ICD_FILENAMES
+```
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
 done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
 CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
 records call open and is not in this table was answered or overtaken by a later one; the
-list is below. Nothing here was built.
+list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 in part.
 
 | # | Open | Whose | Proposal |
 |---|---|---|---|
@@ -2918,21 +3019,19 @@ list is below. Nothing here was built.
 | 4 | Shader library, imports, variants (V5) | renderer | Move the box to the renderer, which did it on Slang packages |
 | 5 | Loading progress and cancellation (V5, S9) | engine first | The RHI's part is a count of bytes that uploads have accepted and finished, readable without a wait. Add it when a loading screen asks |
 | 6 | The matrix of cold and warm starts (V5); consumers, order of packages, clean builds, evidence of publication (V6) | renderer and engine; owner | The matrix belongs where the shader cache is. The rest is the day of 2.0.0: `pragma_rhi_vk` first, then `pragma_rhi`, from the owner's account |
-| 7 | One allocation for each buffer and texture, 4096 or so on Windows, and 512 MiB for a device (S11, #36) | RHI | The next thing worth building. The renderer's `Ultra` wants 256 MB for one texture, so half of the limit is one shadow map. Proposal: a limit that follows the device's heap, then blocks shared by small resources, with numbers from the GTX 650 |
+| 7 | One allocation for each buffer and texture, 4096 or so on Windows (S11). The limit of 512 MiB is gone: it follows the card (#100) | RHI | Shared blocks for small resources wait for numbers from the GTX 650: which, and the command, are under "Memory that follows the card" |
 | 8 | CPU time of native submission with many draws, 1.4 times that of wgpu on lavapipe (S11); 50 ns for each binding check (S2c) | RHI | Measure on the GTX 650 with the renderer's `frame_budget` before anything is changed |
 | 9 | Defaults of `Limits` that a device at Vulkan's minimum does not have (S2c) | owner | Leave them. `Adapter::limits` tells what there is. A lower set when such a device is met |
 | 10 | No field of `Limits` for workgroup memory and combined fragment outputs (S2c); a driver that misreports the latter | RHI | Add the two fields when a consumer reaches one; no exception for a driver without a report of it |
 | 11 | Staging blocks stay until the device is dropped, 36 MiB at most (S2d) | RHI | Leave it; host memory, bounded |
 | 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
-| 13 | `continue` inside a loop is refused, as `loop-exit` (V5) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if`. Null accepts such a shader and does not run it: make it refuse, too, so that a test without a GPU finds it |
+| 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
 | 14 | `Texture2DArray.Load` with a constant coordinate makes naga panic in a module without `int2`; reading and comparing one depth texture in one entry point fails (V5) | naga | Report both to naga. Both are typed errors here |
 | 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
 | 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
-| 17 | A machine without a driver gets `Vulkan error -3` (V6 acceptance) | RHI | Small and visible to users: give it a text before 2.0.0 |
 | 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
 | 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
 | 20 | Hazards inside one submission are ordered by one barrier for all memory (V5a) | RHI | Correct as it is. Ranges only with a measurement that shows waiting |
-| 21 | A bound buffer range that is no multiple of 4 bytes is refused on native alone (S2c) | RHI | Refuse it on Null, too |
 | 22 | The barriers of a pass count as its time (S11, question 3, answered with yes) | RHI | Record them before the first timestamp, with the decision that answer asked for |
 
 Answered since they were written: arrays of cubes (#87) and the number of cubes (#98); a pool for each
