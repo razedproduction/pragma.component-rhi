@@ -2935,7 +2935,22 @@ without_store_none}`. What behaves differently is in L-43. No new unsafe, no new
 | `READ_ONLY_DEPTH_ANY_TEXEL` | `depth`: `missing_features_*`; suite `depth-stored` runs the pictures as on a driver without the operation | a driver that really lacks it |
 
 What a frame pays: nothing. The accounts are two additions where a resource is made or freed; the
-second try and its poll happen only after a failure.
+second try and its poll happen only after a failure. At first it did cost 20 ns for each buffer,
+which the bench gate let pass as noise: the calls were no longer inlined. That is repaired, and the
+error of a stale handle is no longer built where it is not returned.
+
+#### Checks
+
+- fmt, clippy, tests of the workspace (463) with all features, Null alone, doctests, rustdoc, Rust
+  1.88, the audit against the `layers.toml` of `aefacfb`, `cargo semver-checks` for both crates against
+  `aefacfb`, `4a9f477` and `99f00d2`.
+- `native_tests.py` on lavapipe under synchronization validation: silent but for `textures`, as before,
+  and `depth-stored`, both with the layer 1.3.275 of this container alone (see Gaps). `--staged` was run
+  before the last two commits of code, with the same result.
+- Bench gate against `aefacfb`, three rounds: all within the limits, `head/base` 0.83 to 1.05; a
+  buffer made and freed 37.6 against 40.6 ns, a texture with its view 112 against 126 ns.
+- Hosted CI: green on the last code, `5b3207e` (run 52388553095); what follows it changes this
+  document and removes the trigger for this branch. The longest job is still Miri, 316 s.
 
 #### Gaps
 
