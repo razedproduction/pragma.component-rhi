@@ -2583,6 +2583,113 @@ The error of a machine without a driver. It must name the cause and exit, not cr
 $env:VK_DRIVER_FILES = "C:\none.json"; cargo run -p pragma_rhi --example rhi_window -- 1; Remove-Item Env:VK_DRIVER_FILES
 ```
 
+### Arrays of cube maps review — 2026-12-28
+
+- Range `99f00d2..HEAD` on `codex/rhi-cube-arrays`, pushed, no PR. The owner approved the capability
+  on 2026-12-28; the V5 record above says why it was refused until then.
+- Scope. Shaders may sample a `TextureCubeArray` (DECISIONS #87), for the renderer's reflection
+  probes. Ledger: L-41 new.
+
+#### API impact
+
+- Facade, additive: `DeviceFeatures::CUBE_ARRAY_TEXTURES`, value 32. Leaf, additive:
+  `Adapter::cube_arrays`. `cargo semver-checks` against `99f00d2` passes for both crates.
+- One change of behaviour that semver-checks cannot see: a view of dimension `CubeArray`, and on Null
+  a shader with such a texture, needs the feature to be requested and is `UnsupportedFeatures`
+  without it (L-41). Before, the view was created without asking, but on native no shader could read it.
+- Unsafe budgets and sites are unchanged. No new dependency.
+
+#### Accepted and refused
+
+| | |
+|---|---|
+| Accepted, values compared on a driver | explicit level, between two levels, implicit level, gradient, gather, comparison with a depth texture (level zero in compute, implicit level in a fragment), size of a side and number of levels |
+| Accepted, checked as SPIR-V only | a level bias; any of it in a vertex stage follows the same rules and has no test |
+| Refused | storage arrays of cubes, multisampled ones, arrays of 3D textures, 1D textures |
+| Refused by naga, on native and on Null | the number of cubes from `GetDimensions`. naga's front end reads the size of every array as two numbers, 2D arrays included. Nothing works around it: the program passes the number |
+
+#### Tests
+
+- `tests/cube_arrays.rs`, one program for Null and native, suite `cube-arrays` of
+  `tools/native_tests.py`. Three cubes, each side of each cube at each of three levels in a colour of
+  its own; read by direction, cube and level in a compute and in a fragment stage, through the whole
+  array and through a view that starts at the second cube; a quarter of a texel from four edges of a
+  side and on them, where two sides mix 3 to 1 and 1 to 1; a cube outside the view. 18 depths against
+  a reference just below and just above each.
+- The test is sensitive: with the implicit level replaced by zero, or the cube by a constant, in the
+  rewrite, it fails.
+- Without the feature: both providers refuse every such module and the view, with the name of the
+  feature, and go on working. In the leaf an adapter that is told it has no `imageCubeArray` refuses
+  the pipeline and the view before the driver.
+- Leaf: each refusal on a module built by hand. Three of the new shaders are seeds of the mutants.
+- `refused/cube_array` is now `refused/storage_cube_array`.
+
+#### Checks
+
+In a container: Ubuntu 24.04, 4 cores, Rust 1.99.0, lavapipe (Mesa 25.2.8), validation layer
+1.3.275, Xvfb. Hosted: run 52219401964 at `1c81a95`, green, which has all code of this branch; after
+it came documents and the removal of the temporary trigger.
+
+- fmt with the fuzz workspace, clippy `-D warnings` on all targets and features, audit against the
+  `layers.toml` of `99f00d2`, `package_slang.py` with every test shader reproduced: pass. Workspace
+  tests with doctests: 425 passed.
+- `tools/native_tests.py` under synchronization validation: 22 of 23 suites pass here, and 7 of 8 with
+  `--staged`. `textures` has the reports known from S10 (`SYNC-HAZARD-WRITE-AFTER-WRITE` in a copy);
+  the same suite at `99f00d2` gives the same ones in this container. The hosted Ubuntu runs all 23
+  and all 8 without a report. `cube-arrays` has none anywhere.
+- Hosted only: lavapipe on Windows (23 suites, no layer), MSRV 1.88 with doctests, Miri, cargo-deny,
+  Null alone, four fuzz targets for 60 s, `spirv-val` over 100,000 mutants: 0 invalid.
+- Bench gate against `99f00d2`, three rounds here: no regression in nine measurements; head to base
+  0.98 to 1.01 when normalized.
+
+#### Gaps
+
+- No GPU. lavapipe is one implementation of the filter across edges and of the derivatives of a
+  cube; the GTX 650 is to confirm both.
+- No device without `imageCubeArray` was at hand: its absence is simulated, by not asking for the
+  feature in the facade and by a changed adapter in the leaf.
+- Gradients, gather and the sizes are read in compute alone, and the comparison with a texture of one
+  level.
+- The corner of a cube, where three sides meet, anisotropic filtering and compressed formats are not
+  tested with arrays of cubes.
+- A cube index with a fraction is cut off, not rounded, as for 2D arrays: naga makes an integer of it.
+- The bench gate and semver-checks run on hosted runners in pull requests alone.
+
+#### Commands for the GTX 650
+
+Windows 10, PowerShell. The first two fetch and prepare.
+
+```powershell
+git fetch origin codex/rhi-cube-arrays; git switch codex/rhi-cube-arrays; git pull --ff-only
+```
+
+```powershell
+python tools/package_slang.py
+```
+
+The new suite and the ones next to it:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1 --only cube-arrays,admission,textures,render,leaf
+```
+
+The same under synchronization validation, if the Vulkan SDK's layer is installed:
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only cube-arrays,admission,textures,render
+```
+
+What to read: the name of the card, and that the nine tests ran.
+
+```powershell
+Select-String -Path target\native\cube-arrays.log -Pattern "Native:", "^test ", "row "
+```
+
+Every suite, with windows that open and close:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
 
 ## Scope
 
