@@ -5,7 +5,8 @@
 [architecture](architecture.md) and the [guide from 1.2](migration-2.0.md). [Earlier milestones and reviews](#release-history)
 remain below. Each gate records its reviews and open coverage under its
 heading. Still open across gates: a non-coherent host memory type (V1),
-positive ASTC execution (V2) and Linux GPU and hosted CI runs.
+positive ASTC execution (V2) and runs on a Linux GPU. What is open in all is in one table:
+[Open in the RHI](#open-in-the-rhi--2026-12-28).
 
 ## Native Vulkan roadmap
 
@@ -231,9 +232,13 @@ their own decision and evidence before a consumer depends on them.
 
 ## V2 — Slang, shader caching and compute
 
-- [ ] Use a standalone harness to compile packaged Slang on demand. Pin
+- [x] Use a standalone harness to compile packaged Slang on demand. Pin
       compiler distributions, check redistribution and runtime dependencies,
       and verify per-variant import closures. Run `spirv-val` in CI.
+      *Done, closed in the audit of 2026-12-28: what was missing was a hosted
+      result. `tools/package_slang.py` and the suites `slang` and `scan` run on
+      hosted Ubuntu and Windows, `spirv-val` in a job of its own (run
+      52369858072).*
 - [x] Close the [shader acceptance review](architecture.md#shader-acceptance)
       before exposing native modules. Test malformed modules, mismatched
       reflection, unsupported capabilities and binding errors on Null and
@@ -2357,13 +2362,17 @@ the renderer does that, so it stays.
 
 ## V6 — Vulkan-only release
 
-- [ ] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
+- [x] Decide legacy WGSL and SPIR-V input compatibility. Publish a migration
       guide for Windows and Linux. Remove DX12 API names, preserve remaining
       flag values and reserve the former bit. Reject DX12-only settings with
       guidance and migrate mixed Vulkan/DX12 settings to Vulkan.
-- [ ] Establish Windows native Vulkan golden and presentation CI before
+      *DECISIONS #83 to #85, [the guide](migration-2.0.md#from-12-to-20), ledger
+      L-37 to L-39.*
+- [x] Establish Windows native Vulkan golden and presentation CI before
       removing WARP. Keep Linux lavapipe. Archive comparison evidence and
       retire wgpu, migration-only fixtures and unused dependencies.
+      *DECISIONS #86; the job `lavapipe (windows-latest)` runs the suite `window`
+      and the golden images, green in run 52369858072.*
 - [ ] Check consumer graphs, documentation, examples and CI for residual
       wgpu and DX12 assumptions. Review intentional semver breaks. Verify
       package order, clean consumer builds and release artifacts. Record
@@ -2732,6 +2741,46 @@ features that the adapter has. `NullConfig` stays as it is.
 
 Order: 1, 2, 3, then 4 to 12, one commit or more each; the audit of this file's open boxes last.
 
+### Open in the RHI — 2026-12-28
+
+Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
+done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
+CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
+records call open and is not in this table was answered or overtaken by a later one; the
+list is below. Nothing here was built.
+
+| # | Open | Whose | Proposal |
+|---|---|---|---|
+| 1 | Memory that the host sees but not coherently (V1, S2d). No device at hand has it; the code has a host model and a test that skips | RHI | Leave it open and run `PRAGMA_RHI_REQUIRE_NON_COHERENT=1` on the first device that has it, likely an ARM one. No release waits for it |
+| 2 | Compute on a second queue (V2a) | RHI | Not before a consumer measures that compute and graphics wait for each other. It needs transfers between queue families, so a decision |
+| 3 | Surfaces (V4): no run met an acquire timeout, a family that cannot present, or a device without a swapchain | RHI | Close the box with its note: the mapping has host tests, and the windows ran on Win32, Xlib, Xcb and Wayland |
+| 4 | Shader library, imports, variants (V5) | renderer | Move the box to the renderer, which did it on Slang packages |
+| 5 | Loading progress and cancellation (V5, S9) | engine first | The RHI's part is a count of bytes that uploads have accepted and finished, readable without a wait. Add it when a loading screen asks |
+| 6 | The matrix of cold and warm starts (V5); consumers, order of packages, clean builds, evidence of publication (V6) | renderer and engine; owner | The matrix belongs where the shader cache is. The rest is the day of 2.0.0: `pragma_rhi_vk` first, then `pragma_rhi`, from the owner's account |
+| 7 | One allocation for each buffer and texture, 4096 or so on Windows, and 512 MiB for a device (S11, #36) | RHI | The next thing worth building. The renderer's `Ultra` wants 256 MB for one texture, so half of the limit is one shadow map. Proposal: a limit that follows the device's heap, then blocks shared by small resources, with numbers from the GTX 650 |
+| 8 | CPU time of native submission with many draws, 1.4 times that of wgpu on lavapipe (S11); 50 ns for each binding check (S2c) | RHI | Measure on the GTX 650 with the renderer's `frame_budget` before anything is changed |
+| 9 | Defaults of `Limits` that a device at Vulkan's minimum does not have (S2c) | owner | Leave them. `Adapter::limits` tells what there is. A lower set when such a device is met |
+| 10 | No field of `Limits` for workgroup memory and combined fragment outputs (S2c); a driver that misreports the latter | RHI | Add the two fields when a consumer reaches one; no exception for a driver without a report of it |
+| 11 | Staging blocks stay until the device is dropped, 36 MiB at most (S2d) | RHI | Leave it; host memory, bounded |
+| 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
+| 13 | `continue` inside a loop is refused, as `loop-exit` (V5) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if`. Null accepts such a shader and does not run it: make it refuse, too, so that a test without a GPU finds it |
+| 14 | `Texture2DArray.Load` with a constant coordinate makes naga panic in a module without `int2`; reading and comparing one depth texture in one entry point fails (V5) | naga | Report both to naga. Both are typed errors here |
+| 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
+| 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
+| 17 | A machine without a driver gets `Vulkan error -3` (V6 acceptance) | RHI | Small and visible to users: give it a text before 2.0.0 |
+| 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
+| 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
+| 20 | Hazards inside one submission are ordered by one barrier for all memory (V5a) | RHI | Correct as it is. Ranges only with a measurement that shows waiting |
+| 21 | A bound buffer range that is no multiple of 4 bytes is refused on native alone (S2c) | RHI | Refuse it on Null, too |
+| 22 | The barriers of a pass count as its time (S11, question 3, answered with yes) | RHI | Record them before the first timestamp, with the decision that answer asked for |
+
+Answered since they were written: arrays of cubes (#87) and the number of cubes (#98); a pool for each
+group (#76); layouts and groups without entries (S10); the surface API of the facade and size of a window (S9, S10); `memory_report` on native
+(#81); the silent fallback to host memory, which `memory_budget` now makes visible beforehand; shader
+modules on the caller's thread (#90); compilation of pipelines (#77); pass timing and barriers (S11); the GTX 650's
+guard for texel loads (S11 acceptance); all runs that "had not run yet" on hosted CI or the GTX 650;
+everything about wgpu, WARP and WGSL, which are gone (V6).
+
 ## Scope
 
 RHI owns backend-neutral validation, native execution and reusable shader
@@ -2859,7 +2908,8 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       renderer skeleton (resize, device-loss recovery)
 - [x] crates.io metadata: version 1.0.0, `publish` enabled, the crate's own README and LICENSE,
       `documentation`; `cargo package -p pragma_rhi` verified
-- [ ] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner)
+- [x] Release: the tag `v1.0.0` and `cargo publish -p pragma_rhi` (the owner). *The tag is on
+      GitHub and 1.0.0, 1.1.0 and 1.2.0 are on crates.io; 1.1.0 and 1.2.0 have no tag.*
 
 ### 1.2.0 publication (2026-12-20)
 

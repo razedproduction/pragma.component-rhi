@@ -114,8 +114,10 @@ jobs:
           ls -l
           cygpath -w "$PWD" >> "$GITHUB_PATH"
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$(cygpath -w "$PWD/lvp_icd.x86_64.json")" /t REG_DWORD /d 0 /f
-          # On Windows this driver aligns memory to 16 bytes, but its AVX code needs 32 and crashes.
-          echo "GALLIUM_OVERRIDE_CPU_CAPS=sse4.1" >> "$GITHUB_ENV"
+          # On Windows this driver aligns memory to 16 bytes, but its code with vectors of 256 bits
+          # needs 32 and crashes. Hiding AVX would help too, but hides F16C with it, and without that
+          # the driver crashes on UnpackHalf2x16, on every system (DECISIONS #97).
+          echo "LP_NATIVE_VECTOR_WIDTH=128" >> "$GITHUB_ENV"
       - name: Verify the packaged Slang distribution and compiler import closure
         run: python tools/package_slang.py
       - name: Native tests with synchronization validation
@@ -131,6 +133,16 @@ jobs:
       # without it fails instead of passing silently.
       - name: golden images
         run: cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --dump target/golden
+      - name: Temporary - the driver under its new setting, eighty times
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          bad=0
+          for i in $(seq 80); do
+            ./target/debug/examples/rhi_golden.exe --adapter lavapipe > /dev/null 2>&1 || bad=$((bad+1))
+          done
+          echo "failed runs: $bad of 80"
+          test "$bad" = 0
       - if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -523,7 +523,8 @@ be a whole number: SPIR-V rounds the layer, and naga cuts off its fraction, as f
 arrays of them and `SV_SampleIndex` do not. `SV_DepthLessEqual` and `SV_DepthGreaterEqual` are a
 promise that the driver may use for a test before the shader runs; a shader that breaks it gets a
 wrong depth test and no error. `unpackHalf2x16ToFloat` and `packHalf2x16` stand in for `f16tof32`
-and `f32tof16`, which need 16-bit types. `GetDimensions` gives the layers of a 2D array and the
+and `f32tof16`, which need 16-bit types. lavapipe on a processor without F16C
+crashes on the former (#99). `GetDimensions` gives the layers of a 2D array and the
 cubes of an array of cubes, of the view and not of the texture.
 
 **What becomes defined.** An index out of range is clamped to the last element; a texel outside
