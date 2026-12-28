@@ -2741,6 +2741,165 @@ features that the adapter has. `NullConfig` stays as it is.
 
 Order: 1, 2, 3, then 4 to 12, one commit or more each; the audit of this file's open boxes last.
 
+### Gaps found by the renderer: review — 2026-12-28
+
+- Range `4a9f477..HEAD` on `codex/rhi-renderer-gaps`, pushed, no PR. Plan above.
+- All twelve gaps are closed; none was declined. Decisions #88 to #99, ledger L-42.
+
+#### API impact
+
+- Additive in both crates; `cargo semver-checks` against `4a9f477` and against `99f00d2` (`main`)
+  passes. The new names are in the CHANGELOG.
+- Three errors became successes, which semver-checks cannot see: L-42.
+- Different from the plan: `Device::format_capabilities` returns a `Result`, because the driver can
+  fail and a device can be lost.
+- Unsafe: one new site, `transfer/memory.rs` (#88); one of `render.rs` is gone (#91). No new
+  dependency. Vulkan extensions used where the driver has them: `VK_EXT_memory_budget`,
+  `VK_EXT_load_store_op_none` or its `KHR` form.
+
+#### What was built, how it is tested, and what lavapipe cannot prove
+
+| # | Closed by | Tests | Not proven here |
+|---|---|---|---|
+| 1 | `Adapter::memory`, `Device::memory_budget` | `capabilities`; host tests of the choice of the heap and of the estimate | that the numbers move with other programs on Windows, and that the old driver has the extension. lavapipe has one heap, the memory of the machine |
+| 2 | `compile_shader_module`, `poll_`, `wait_` | `pipeline`, `device_loss`, `background`: valid and refused modules, loss, a foreign device, a dropped request | that no frame of the renderer waits for it |
+| 3 | a lock of the process around the loader (#89) | `steps_that_enter_the_loader_wait_for_each_other`, `instances_of_several_threads` (leaf) | **that this was the cause.** The crash was not provoked, with the lock or without it. Loader 1.3.275 here, 1.4.328 on hosted Windows, 1.4.341 where it crashed |
+| 4 | 14 formats | `capabilities`: each is created, written, read, drawn and cleared | nothing special |
+| 5 | `Device::format_capabilities` | `capabilities`: the answer against what the device then does, usage by usage | a format that a GPU supports in part; lavapipe has nearly everything |
+| 6 | depth in `copy_texture_to_texture` | `depth`: a part, another layer, another mip, both aspects read back through a shader; refusals | compressed depth of a GPU. `Depth24PlusStencil8` is `D32S8` here |
+| 7 | `DeviceFeatures::DEPTH_CLAMP`, `RenderPipelineOptions` | `depth`: before the near and behind the far plane, a viewport with a depth range of its own, without the feature on both providers | the old driver |
+| 8 | `RenderPassDepthStencilAttachment::read_only` | `depth`: test and read of the same texels, depth and stencil, twice in a row, then a pass that writes; refusals | drivers without the extension, see Gaps; any gain on a tiled GPU |
+| 9 | `Texture2DMS` in shaders | `reads`: four samples with a color and a depth each, a sample and a texel that do not exist, a resolve in a fragment stage; the leaf's three guards | `robustImageAccess` of a GPU with samples. The test accepts zero or a real sample |
+| 10 | `SV_DepthLessEqual`, `SV_DepthGreaterEqual` | `reads`: the written depth decides against the one of the triangle, and is stored; `depth-mode` refusals | any gain in speed |
+| 11 | `UnpackHalf2x16`, `PackHalf2x16` | `reads`: 262 words against the definition of a half | halves below the smallest normal one on a GPU; the test accepts zero for them |
+| 12 | `GetDimensions` with layers and cubes | `reads`, `cube-arrays`: the view's layers and not the texture's, at two levels | nothing special |
+
+Null runs every one of these programs and gives the same errors. It executes no shader, so only the
+native device compares pictures and numbers. `Adapter::without_features` takes features away on
+either provider.
+
+#### Where items 9 to 12 came from
+
+None is a limit that only naga can lift. 9 was a rule of our own admission. 10 and 11 were
+capabilities of naga's validator that our two validators left out. 12 is a defect of naga's reader,
+and its own representation has what is needed: the facade writes the right query in, before the
+module is validated. A module that uses it cannot have been valid before, so no other one changes.
+naga is neither patched nor forked.
+
+#### Found on the way
+
+- **`UnpackHalf2x16` crashes lavapipe on a processor without F16C**, and the setting of our Windows
+  job hid F16C. The job now uses `LP_NATIVE_VECTOR_WIDTH=128` (#99). **A consumer whose CI copied
+  `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` from here changes it before its shaders unpack halves.**
+  A crash of that kind ends the process: exit code 3221225477 on Windows, `SIGSEGV` on Linux.
+
+#### Checks
+
+- In the author's container (Linux, no GPU): fmt; clippy without warnings for the workspace with all
+  targets and features, and for Null alone; tests of the workspace (456) and doctests (203); Null
+  alone; Rust 1.88 with all targets and doctests; rustdoc without warnings; `cargo semver-checks`;
+  the audit against the `layers.toml` of `4a9f477`; `package_slang.py`, which builds every shader anew.
+- `native_tests.py --jobs 1` on lavapipe (Mesa 25.2.8) under synchronization validation, and once more
+  with `--staged`: all suites silent except `textures`, where the older layer of this container,
+  1.3.275, reports `WRITE_AFTER_WRITE` for `vkCmdCopyBufferToImage`. It does so at `4a9f477`, too, and
+  the layer 1.4.341 of the hosted job does not.
+- Suite `depth` with `VK_EXT_load_store_op_none` hidden: right pictures, and the reports under Gaps.
+- Golden images: no difference, and `golden.txt` is unchanged.
+- Shader mutants: 400,000 with five new seeds, no invalid module from an accepted one.
+- Bench gate against `4a9f477`, three rounds: every measurement in its limit; 0.99 to 1.03 where
+  three rounds were run. On hosted runners it runs in a pull request alone.
+- Hosted CI: green, except that `lavapipe (windows-latest)` failed for `f81119d` and `ae5a25a`, see
+  "Found on the way". With the new setting `rhi_golden` ran 80 times there, and none failed.
+- Time of hosted jobs, before (`1c81a95`) and with this work: `lavapipe` on Linux 244 and 154 to 253 s,
+  on Windows 240 and 215 to 323 s, the last with the eighty runs in it. The longest is Miri: 337 s
+  before, 381 s at `f81119d` and 506 s for the same tests one commit later, so the runner matters more
+  than the work. One of its tests had grown by five cases of multisampled textures; it is two tests now,
+  which run side by side.
+
+#### Gaps
+
+- No GPU in this review. Everything on the GTX 650 is left to the commands below.
+- **A read-only depth attachment without `VK_EXT_load_store_op_none`.** Vulkan counts the store at the
+  end of the pass as a write. A fragment that reads the texel of its own pixel is safe by the
+  specification; a read of other texels has no guarantee, though the values stored are the ones that
+  were there. The validation layer reports both as `SYNC-HAZARD-WRITE-AFTER-READ`, for
+  `vkCmdEndRenderPass` and `VK_ATTACHMENT_STORE_OP_STORE`. With the extension hidden, the pictures
+  here stay right and this is the only report. Driver 475.14 is old enough that it may lack it.
+- The budget is asked for one heap, the largest of the device. A card with several is not described
+  in full.
+- The limit of 512 MiB for a device stays: a shadow map of 256 MB is half of it (table below, 7).
+- The lock around the loader does not reach another library that uses Vulkan in the same process,
+  such as a window library.
+- `SV_SampleIndex`, arrays of multisampled textures, `f16tof32` and the layers of a storage texture
+  stay refused.
+- The bench gate and semver-checks run on hosted runners in pull requests alone.
+
+#### Open questions
+
+1. **A read of other texels on a driver without the extension** (item 8): is the guarantee for the own
+   texel enough? The careful way taken: it works, and the limit is documented. The other way is an
+   optional feature that such a device does not offer, which would take soft particles from it, too.
+2. **512 MiB for a device.** Should the limit follow the heap now that a program can ask? Not changed,
+   because it was not among the twelve.
+3. **The crash of the loader.** If it is seen again with this version, the lock was not the cure.
+   A dump of all threads would then tell more than another guess.
+
+#### Commands for the GTX 650
+
+Windows 10, PowerShell, in a desktop session. Not run on Windows by the author. The first two fetch
+and prepare.
+
+```powershell
+git fetch origin codex/rhi-renderer-gaps; git switch codex/rhi-renderer-gaps; git pull --ff-only
+```
+
+```powershell
+python tools/package_slang.py
+```
+
+The memory, the budget and the table of formats. Run it twice, the second time with a game or a video
+in full screen: `budget` should fall.
+
+```powershell
+cargo test -p pragma_rhi --test capabilities -- --ignored --nocapture --test-threads=1
+```
+
+The new suites and the ones next to them:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1 --only capabilities,depth,reads,cube-arrays,background,admission,textures,render,leaf
+```
+
+Whether the driver has the two extensions, if the Vulkan SDK is installed:
+
+```powershell
+vulkaninfo | Select-String "VK_EXT_memory_budget", "load_store_op_none", "robustImageAccess ", "depthClamp "
+```
+
+The same suites under synchronization validation, if the SDK's layer is installed. Without
+`load_store_op_none` the suite `depth` is expected to fail with the report named under Gaps, and with
+no other; the rest must be silent.
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only capabilities,reads,cube-arrays,admission,textures,render,depth
+```
+
+```powershell
+Select-String -Path target\native\depth.log -Pattern "SYNC-HAZARD", "VUID", "^test "
+```
+
+Threads that make and drop instances at once, fifty times. Every run must end with `ok`.
+
+```powershell
+1..50 | ForEach-Object { cargo test -q -p pragma_rhi_vk --lib -- --ignored instances_of_several_threads; if ($LASTEXITCODE) { "failed in run $_"; break } }
+```
+
+Every suite, with windows that open and close:
+
+```powershell
+python tools/native_tests.py --no-validation --driver "" --jobs 1
+```
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were

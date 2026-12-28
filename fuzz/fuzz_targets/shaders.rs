@@ -10,11 +10,14 @@ use pragma_rhi::{
     DeviceDescriptor, Instance, InstanceDescriptor, ShaderModuleDescriptor, ShaderSource,
 };
 
-const SEEDS: [&[u8]; 6] = [
+const SEEDS: [&[u8]; 9] = [
     include_bytes!("../../crates/pragma_rhi/tests/shaders/forward.spv"),
     include_bytes!("../../crates/pragma_rhi/tests/shaders/outline.spv"),
     include_bytes!("../../crates/pragma_rhi/tests/shaders/mask.spv"),
     include_bytes!("../../crates/pragma_rhi/tests/shaders/edge.spv"),
+    include_bytes!("../../crates/pragma_rhi/tests/shaders/reads/samples.spv"),
+    include_bytes!("../../crates/pragma_rhi/tests/shaders/reads/less.spv"),
+    include_bytes!("../../crates/pragma_rhi/tests/shaders/reads/layers.spv"),
     include_bytes!("../../crates/pragma_rhi_vk/shaders/scanblock.spv"),
     include_bytes!("../../crates/pragma_rhi_vk/shaders/texsample.spv"),
 ];

@@ -1095,6 +1095,21 @@ fn guarded_loads_of_every_dimension_are_valid() {
             ("texture_3d<f32>", "vec3u(at.xyz), at.w"),
             ("texture_depth_2d", "at.xy, at.z"),
             ("texture_depth_2d_array", "vec2u(at.xy), at.z, at.w"),
+        ] {
+            assert_eq!(load(guard, texture, arguments)(FETCH), 1, "{texture}");
+        }
+    }
+}
+
+/// Apart from the test above so that Miri runs both at once.
+#[test]
+fn guarded_loads_of_samples_are_valid() {
+    for guard in [
+        ImageLoadGuard::Device,
+        ImageLoadGuard::Clamp,
+        ImageLoadGuard::Zero,
+    ] {
+        for (texture, arguments) in [
             ("texture_multisampled_2d<f32>", "at.xy, at.z"),
             ("texture_multisampled_2d<f32>", "vec2u(at.xy), u32(at.z)"),
             ("texture_multisampled_2d<u32>", "at.xy, u32(at.z)"),

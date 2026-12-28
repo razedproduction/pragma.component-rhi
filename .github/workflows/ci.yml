@@ -133,16 +133,6 @@ jobs:
       # without it fails instead of passing silently.
       - name: golden images
         run: cargo run -p pragma_rhi --example rhi_golden -- --adapter lavapipe --dump target/golden
-      - name: Temporary - the driver under its new setting, eighty times
-        if: always() && runner.os == 'Windows'
-        shell: bash
-        run: |
-          bad=0
-          for i in $(seq 80); do
-            ./target/debug/examples/rhi_golden.exe --adapter lavapipe > /dev/null 2>&1 || bad=$((bad+1))
-          done
-          echo "failed runs: $bad of 80"
-          test "$bad" = 0
       - if: always()
         uses: actions/upload-artifact@v4
         with:
