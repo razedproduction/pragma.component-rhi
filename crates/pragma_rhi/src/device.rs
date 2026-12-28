@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use pragma_core::tasks::Executor;
 
 use crate::backend::{
-    BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob, ComputePipelineObj,
-    DeviceBackend, PipelineLayoutObj, PipelineObj, RenderJob, RenderPipelineObj, SamplerObj,
-    ShaderModuleObj, TextureObj, TextureViewObj,
+    AdmittedShader, BindGroupLayoutObj, BindGroupObj, BoundObj, BufferObj, ComputeJob,
+    ComputePipelineObj, DeviceBackend, PipelineLayoutObj, PipelineObj, RenderJob,
+    RenderPipelineObj, SamplerObj, ShaderModuleObj, TextureObj, TextureViewObj,
 };
 use crate::binding::{
     check_buffer_binding, check_sampler_binding, check_texture_binding, validate_bind_group_layout,
@@ -22,7 +22,7 @@ use crate::pipeline::{
     ComputeKey, PipelineMeta, RenderKey, Stage, late_sizes, validate_compute, validate_render,
 };
 use crate::resource::{validate_buffer, validate_sampler, validate_texture, validate_texture_view};
-use crate::shader::{self, EntryReflection, ParsedShader};
+use crate::shader::{EntryReflection, ParsedShader};
 use crate::surface::SurfaceError;
 use crate::upload::{Belt, Readbacks, UploadConfig};
 use crate::{
@@ -30,11 +30,11 @@ use crate::{
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutInfo, BindingResource,
     BindingType, Buffer, BufferDescriptor, BufferInfo, ComputePipeline, ComputePipelineDescriptor,
     ComputePipelineInfo, DeviceFeatures, Limits, PendingComputePipeline, PendingRenderPipeline,
-    PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor, PipelineLayoutInfo,
-    RenderPipeline, RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind, RhiError, Sampler,
-    SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor, ShaderModuleInfo,
-    ShaderStage, Texture, TextureDescriptor, TextureInfo, TextureView, TextureViewDescriptor,
-    TextureViewDimension, TextureViewInfo,
+    PendingShaderModule, PipelineCacheStats, PipelineLayout, PipelineLayoutDescriptor,
+    PipelineLayoutInfo, RenderPipeline, RenderPipelineDescriptor, RenderPipelineInfo, ResourceKind,
+    RhiError, Sampler, SamplerDescriptor, SamplerInfo, ShaderModule, ShaderModuleDescriptor,
+    ShaderModuleInfo, ShaderSource, ShaderStage, Texture, TextureDescriptor, TextureInfo,
+    TextureView, TextureViewDescriptor, TextureViewDimension, TextureViewInfo,
 };
 
 /// Describes a [`Device`].
@@ -421,13 +421,7 @@ impl Device {
 
     /// An error with the features of `needed` this device was created without.
     fn require(&self, needed: DeviceFeatures) -> Result<(), RhiError> {
-        if self.features.contains(needed) {
-            Ok(())
-        } else {
-            Err(RhiError::UnsupportedFeatures(
-                needed.difference(self.features),
-            ))
-        }
+        self.features.require(needed)
     }
 
     pub(crate) fn alive(&self) -> Result<(), RhiError> {
@@ -711,16 +705,78 @@ impl Device {
         desc: &ShaderModuleDescriptor<'_>,
     ) -> Result<ShaderModule, RhiError> {
         self.alive()?;
-        let parsed = shader::parse(desc.source, self.backend.native())?;
-        self.require(parsed.required_features())?;
+        let admitted = self.backend.admission().admit(desc.source, self.features)?;
+        self.install_module(admitted)
+    }
+
+    fn install_module(&mut self, module: AdmittedShader) -> Result<ShaderModule, RhiError> {
+        self.alive()?;
         let serial = self.next_serial()?;
         self.shader_modules.reserve()?;
-        let obj = self.backend.create_shader_module(desc.source, &parsed)?;
         self.shader_modules.insert(ModuleEntry {
-            parsed,
+            parsed: module.parsed,
             serial,
-            obj,
+            obj: module.obj,
         })
+    }
+
+    /// Checks a shader module on `executor`'s blocking pool, off the frame thread; the words are
+    /// copied here. Install the result with [`Self::poll_shader_module`] or
+    /// [`Self::wait_shader_module`]. The checks are those of [`Self::create_shader_module`] and
+    /// take milliseconds for a large module; installing it takes none of that time.
+    ///
+    /// Unlike a pipeline, a module has no check that is made here: whatever is wrong with it
+    /// is told when polling.
+    ///
+    /// # Errors
+    ///
+    /// [`RhiError::OutOfMemory`] when there is no room for the copy; [`RhiError::DeviceLost`].
+    pub fn compile_shader_module(
+        &self,
+        desc: &ShaderModuleDescriptor<'_>,
+        executor: &Executor,
+    ) -> Result<PendingShaderModule, RhiError> {
+        self.alive()?;
+        let ShaderSource::SpirV(source) = desc.source;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(source.len())
+            .map_err(|_| RhiError::OutOfMemory {
+                bytes: u64::try_from(size_of_val(source)).unwrap_or(u64::MAX),
+            })?;
+        words.extend_from_slice(source);
+        let (admission, features) = (self.backend.admission(), self.features);
+        let task = executor.unblock(move || admission.admit(ShaderSource::SpirV(&words), features));
+        Ok(PendingShaderModule::new(self.id, task))
+    }
+
+    /// Installs a checked shader module: `None` while it is checked, then its result once.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create_shader_module`]; [`RhiError::Task`] if the task failed or the
+    /// result was already taken; [`RhiError::ForeignHandle`] if another device began it, which
+    /// leaves the result for that device; [`RhiError::DeviceLost`].
+    pub fn poll_shader_module(
+        &mut self,
+        pending: &mut PendingShaderModule,
+    ) -> Option<Result<ShaderModule, RhiError>> {
+        let module = pending.poll(self.id)?;
+        Some(module.and_then(|module| self.install_module(module)))
+    }
+
+    /// Blocks until a shader module is checked and installs it. Only outside pool work, as
+    /// [`Self::wait_render_pipeline`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::poll_shader_module`].
+    pub fn wait_shader_module(
+        &mut self,
+        pending: PendingShaderModule,
+    ) -> Result<ShaderModule, RhiError> {
+        let module = pending.wait(self.id)?;
+        self.install_module(module)
     }
 
     /// A shader module's entry points.

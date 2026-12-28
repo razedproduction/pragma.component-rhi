@@ -514,6 +514,73 @@ fn pipelines_compile_on_the_async_pool() {
     assert_eq!(device.live(ResourceKind::RenderPipeline), 1);
 }
 
+/// The other device neither gets the module nor takes it away, and every error waits for the poll.
+#[test]
+fn shader_modules_compile_on_the_async_pool() {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
+    let executor = Executor::new(&pool, AsyncConfig::default()).expect("an executor");
+    let mut device = null_device();
+    let words = wgsl::spirv(SHADER);
+    let desc = |words| ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(words),
+    };
+    let here = device.create_shader_module(&desc(&words)).expect("valid");
+
+    let mut pending = device
+        .compile_shader_module(&desc(&words), &executor)
+        .expect("started");
+    while !pending.is_ready() {
+        std::thread::yield_now();
+    }
+    let mut other = null_device();
+    assert!(matches!(
+        other.poll_shader_module(&mut pending),
+        Some(Err(RhiError::ForeignHandle {
+            resource: ResourceKind::ShaderModule,
+            ..
+        }))
+    ));
+    let there = device
+        .poll_shader_module(&mut pending)
+        .expect("ready")
+        .expect("valid");
+    assert_eq!(
+        device.shader_module_info(there),
+        device.shader_module_info(here)
+    );
+    assert_eq!(
+        device.poll_shader_module(&mut pending),
+        Some(Err(RhiError::Task(AsyncError::Consumed)))
+    );
+
+    let cut = words.get(..words.len() - 3).expect("longer");
+    for bad in [&[][..], cut] {
+        let expected = device.create_shader_module(&desc(bad)).expect_err("cut");
+        let pending = device
+            .compile_shader_module(&desc(bad), &executor)
+            .expect("started");
+        assert_eq!(device.wait_shader_module(pending), Err(expected));
+    }
+    let pending = device
+        .compile_shader_module(&desc(&words), &executor)
+        .expect("started");
+    assert!(other.wait_shader_module(pending).is_err());
+    assert_eq!(device.live(ResourceKind::ShaderModule), 2);
+    // The features of the device are asked for on the pool, too.
+    let cubes = include_bytes!("shaders/cubes/size.spv").as_chunks().0;
+    let cubes: Vec<u32> = cubes.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    let pending = device
+        .compile_shader_module(&desc(&cubes), &executor)
+        .expect("started");
+    assert_eq!(
+        device.wait_shader_module(pending),
+        Err(RhiError::UnsupportedFeatures(
+            pragma_rhi::DeviceFeatures::CUBE_ARRAY_TEXTURES
+        ))
+    );
+}
+
 #[test]
 fn a_layout_destroyed_during_compilation_is_reported() {
     let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");

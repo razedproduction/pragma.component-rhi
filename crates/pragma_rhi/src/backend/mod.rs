@@ -122,6 +122,42 @@ pub(crate) enum NativeShader {
     Admitted(pragma_rhi_vk::AdmittedModule),
 }
 
+/// The way of a shader module into a device. It is everything the check of a module needs to
+/// know of the device, so that the check can run on any thread.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Admission {
+    #[cfg(feature = "native")]
+    Native(pragma_rhi_vk::ImageLoadGuard),
+    Null,
+}
+
+impl Admission {
+    /// Parses a module, checks it against the features of the device and prepares what the
+    /// backend keeps of it.
+    pub(crate) fn admit(
+        self,
+        source: ShaderSource<'_>,
+        features: crate::DeviceFeatures,
+    ) -> Result<AdmittedShader, RhiError> {
+        let native = !matches!(self, Self::Null);
+        let parsed = crate::shader::parse(source, native)?;
+        features.require(parsed.required_features())?;
+        let obj = match self {
+            #[cfg(feature = "native")]
+            Self::Native(guard) => native_shader(source, parsed.module.as_deref().ok(), guard)
+                .map(ShaderModuleObj::Native)?,
+            Self::Null => ShaderModuleObj::Null,
+        };
+        Ok(AdmittedShader { parsed, obj })
+    }
+}
+
+/// A module that passed every check and waits for its place in a device.
+pub(crate) struct AdmittedShader {
+    pub(crate) parsed: crate::shader::ParsedShader,
+    pub(crate) obj: ShaderModuleObj,
+}
+
 #[cfg(feature = "native")]
 fn native_shader(
     source: ShaderSource<'_>,
@@ -509,19 +545,12 @@ impl DeviceBackend {
         }
     }
 
-    #[cfg_attr(not(feature = "native"), allow(unused_variables))]
-    pub(crate) fn create_shader_module(
-        &mut self,
-        source: ShaderSource<'_>,
-        parsed: &crate::shader::ParsedShader,
-    ) -> Result<ShaderModuleObj, RhiError> {
+    /// What a module is admitted by here.
+    pub(crate) fn admission(&self) -> Admission {
         match self {
             #[cfg(feature = "native")]
-            Self::Native(d) => {
-                native_shader(source, parsed.module.as_deref().ok(), d.image_load_guard())
-                    .map(ShaderModuleObj::Native)
-            }
-            Self::Null(_) => Ok(ShaderModuleObj::Null),
+            Self::Native(d) => Admission::Native(d.image_load_guard()),
+            Self::Null(_) => Admission::Null,
         }
     }
 

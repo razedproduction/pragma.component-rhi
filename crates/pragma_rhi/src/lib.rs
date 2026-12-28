@@ -328,7 +328,7 @@ pub use instance::{
     InstanceDescriptor, NullConfig, Provider, ProviderError,
 };
 pub use limits::Limits;
-pub use pending::{PendingComputePipeline, PendingRenderPipeline};
+pub use pending::{PendingComputePipeline, PendingRenderPipeline, PendingShaderModule};
 pub use pipeline::{
     BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState, ColorWrites,
     ComputePipelineDescriptor, ComputePipelineInfo, DepthBiasState, DepthStencilState, Face,

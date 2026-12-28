@@ -516,6 +516,17 @@ bitflags::bitflags! {
     }
 }
 
+impl DeviceFeatures {
+    /// An error with what of `needed` is missing here.
+    pub(crate) fn require(self, needed: Self) -> Result<(), RhiError> {
+        if self.contains(needed) {
+            Ok(())
+        } else {
+            Err(RhiError::UnsupportedFeatures(needed.difference(self)))
+        }
+    }
+}
+
 impl Adapter {
     /// Optional capabilities this adapter can enable. Null stores opaque blocks for both families.
     #[must_use]
@@ -639,12 +650,7 @@ impl Adapter {
         desc: &DeviceDescriptor<'_>,
         features: DeviceFeatures,
     ) -> Result<Device, RhiError> {
-        let supported = self.features();
-        if !supported.contains(features) {
-            return Err(RhiError::UnsupportedFeatures(
-                features.difference(supported),
-            ));
-        }
+        self.features().require(features)?;
         desc.required_limits.check_within(&self.limits)?;
         let backend = match &self.inner {
             #[cfg(feature = "native")]
