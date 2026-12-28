@@ -161,7 +161,18 @@ fn access(space: AddressSpace, ty: &TypeInner) -> Result<Access, Rejection> {
                 class,
             },
         ) => {
+            let multisampled = matches!(
+                class,
+                ImageClass::Sampled { multi: true, .. } | ImageClass::Depth { multi: true }
+            );
             let view = match (dim, arrayed) {
+                (D::D2, false) if multisampled => ViewKind::D2Multisampled,
+                _ if multisampled => {
+                    return refuse(
+                        "multisampled-texture",
+                        "a multisampled texture that is not one 2D texture",
+                    );
+                }
                 (D::D2, false) => ViewKind::D2,
                 (D::D2, true) => ViewKind::D2Array,
                 (D::D3, false) => ViewKind::D3,

@@ -16,3 +16,4 @@ refused.slang -entry image_atomic -target spirv -profile spirv_1_5 -fvk-use-entr
 refused.slang -entry draw_parameters -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/draw_parameters.spv -depfile deps
 refused.slang -entry vertex_write -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/vertex_write.spv -depfile deps
 refused.slang -entry loop_exit -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/loop_exit.spv -depfile deps
+refused.slang -entry early_tests -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o refused/early_tests.spv -depfile deps

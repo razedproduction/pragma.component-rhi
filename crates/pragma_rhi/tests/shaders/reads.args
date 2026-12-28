@@ -1,0 +1,7 @@
+reads.slang -entry samples -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/samples.spv -depfile deps
+reads.slang -entry cover -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/cover.spv -depfile deps
+reads.slang -entry resolve -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/resolve.spv -depfile deps
+reads.slang -entry less -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/less.spv -depfile deps
+reads.slang -entry greater -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/greater.spv -depfile deps
+reads.slang -entry halves -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/halves.spv -depfile deps
+reads.slang -entry layers -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o reads/layers.spv -depfile deps

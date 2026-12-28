@@ -13,8 +13,9 @@
 //!   The test for it reads the bits, because `x != x` may be folded away;
 //! - where the device checks texel loads itself ([`ImageLoadGuard::Device`]), it does not vouch
 //!   for the mip level, whose texels are poison if it does not exist: such a load goes to a
-//!   coordinate outside level zero instead, which reads zero. A level that is constant zero
-//!   always exists and costs nothing.
+//!   coordinate outside level zero instead, which reads zero. The sample of a multisampled
+//!   texture gets the same check, because the feature speaks of the dimensions of the view
+//!   alone. A level or a sample that is constant zero always exists and costs nothing.
 //!
 //! It also corrects what naga's validator lets through and its writer gets wrong
 //! (found by `mutants.rs` of the facade):
@@ -84,7 +85,41 @@ pub(super) fn subset(module: &Module) -> Result<(), Rejection> {
             _ => return refuse("address-space", format!("{:?} memory", var.space)),
         }
     }
+    for entry in &module.entry_points {
+        check_depth_mode(module, entry)?;
+    }
     Ok(())
+}
+
+/// A promise about the depth a fragment stage writes needs a depth that it writes
+/// (VUID-StandaloneSpirv-DepthLess and its kind). The other modes are outside the subset.
+fn check_depth_mode(module: &Module, entry: &naga::EntryPoint) -> Result<(), Rejection> {
+    use naga::{BuiltIn, ConservativeDepth as Depth, EarlyDepthTest as Mode};
+    let written = match entry.early_depth_test {
+        None => return Ok(()),
+        Some(Mode::Allow {
+            conservative: Depth::LessEqual | Depth::GreaterEqual,
+        }) => {
+            let is_depth = |binding: &Option<naga::Binding>| {
+                matches!(binding, Some(naga::Binding::BuiltIn(BuiltIn::FragDepth)))
+            };
+            entry.function.result.as_ref().is_some_and(|result| {
+                is_depth(&result.binding)
+                    || module.types.get_handle(result.ty).is_ok_and(|ty| {
+                        matches!(&ty.inner, TypeInner::Struct { members, .. }
+                            if members.iter().any(|member| is_depth(&member.binding)))
+                    })
+            })
+        }
+        Some(_) => false,
+    };
+    if written {
+        return Ok(());
+    }
+    refuse(
+        "depth-mode",
+        "early fragment tests, an unchanged depth, or a bound on a depth that is not written",
+    )
 }
 
 pub(super) fn rewrite(
@@ -258,8 +293,20 @@ fn check_type(ty: &TypeInner) -> Result<(), Rejection> {
         ),
         TypeInner::Image { class, .. } => match class {
             naga::ImageClass::Sampled { multi: true, .. }
-            | naga::ImageClass::Depth { multi: true } => {
-                refuse("multisampled-texture", "a multisampled texture")
+            | naga::ImageClass::Depth { multi: true }
+                if !matches!(
+                    ty,
+                    TypeInner::Image {
+                        dim: naga::ImageDimension::D2,
+                        arrayed: false,
+                        ..
+                    }
+                ) =>
+            {
+                refuse(
+                    "multisampled-texture",
+                    "a multisampled texture that is not one 2D texture",
+                )
             }
             naga::ImageClass::External => refuse("type", "an external texture"),
             _ => Ok(()),
@@ -403,7 +450,7 @@ struct Rewriter<'a> {
     infinity: Handle<Expression>,
     zero: Handle<Expression>,
     guard: ImageLoadGuard,
-    /// For loads whose level the shader has to check, if there are any.
+    /// For loads whose level or sample the shader has to check, if there are any.
     levels: Option<LevelLiterals>,
 }
 
@@ -435,8 +482,9 @@ impl<'a> Rewriter<'a> {
             literal(Literal::F32(0.0)),
         );
         let unknown = |(_, e): (_, &Expression)| {
-            matches!(e, Expression::ImageLoad { level: Some(level), .. }
-                if !is_zero(module, old, *level))
+            matches!(e, Expression::ImageLoad { level: Some(index), .. }
+                | Expression::ImageLoad { sample: Some(index), .. }
+                if !is_zero(module, old, *index))
         };
         let levels =
             (guard == ImageLoadGuard::Device && old.expressions.iter().any(unknown)).then(|| {
@@ -607,11 +655,13 @@ impl<'a> Rewriter<'a> {
         })
     }
 
-    /// The coordinate and level of a load where the device checks everything but the level: a
-    /// level the image lacks becomes a coordinate outside level zero.
-    fn existing_level(
+    /// The coordinate and the level or sample of a load where the device checks the coordinate
+    /// alone: an index the image lacks becomes a coordinate outside it and index zero. `count`
+    /// asks how many there are.
+    fn existing(
         &mut self,
         image: Expr,
+        count: naga::ImageQuery,
         old_coordinate: Expr,
         coordinate: Expr,
         old_level: Expr,
@@ -647,7 +697,7 @@ impl<'a> Rewriter<'a> {
         );
         let levels = self.add(Expression::ImageQuery {
             image,
-            query: naga::ImageQuery::NumLevels,
+            query: count,
         });
         let exists = self.binary(BinaryOperator::Less, bits, levels);
         let outside = self.splat(outside, size);
@@ -827,7 +877,7 @@ impl<'a> Rewriter<'a> {
                 image,
                 coordinate,
                 array_index,
-                sample: None,
+                sample,
                 level,
             } => {
                 let new_image = self.at(image)?;
@@ -837,24 +887,57 @@ impl<'a> Rewriter<'a> {
                 if let (Some(old), Some(new)) = (level, new_level)
                     && !is_zero(self.module, self.old, old)
                 {
+                    let count = naga::ImageQuery::NumLevels;
                     let (at, level) =
-                        self.existing_level(new_image, coordinate, new_coordinate, old, new);
+                        self.existing(new_image, count, coordinate, new_coordinate, old, new);
                     new_coordinate = at;
                     new_level = Some(level);
+                }
+                // An image has levels or samples, never both.
+                let mut new_sample = self.option(sample)?;
+                if let (Some(old), Some(new)) = (sample, new_sample)
+                    && !is_zero(self.module, self.old, old)
+                {
+                    let count = naga::ImageQuery::NumSamples;
+                    let (at, sample) =
+                        self.existing(new_image, count, coordinate, new_coordinate, old, new);
+                    new_coordinate = at;
+                    new_sample = Some(sample);
                 }
                 if self.guard == ImageLoadGuard::Clamp {
                     new_coordinate = self.signed(coordinate, new_coordinate);
                     if let (Some(old), Some(new)) = (level, new_level) {
                         new_level = Some(self.signed(old, new));
                     }
+                    if let (Some(old), Some(new)) = (sample, new_sample) {
+                        new_sample = Some(self.signed(old, new));
+                    }
                 }
                 E::ImageLoad {
                     image: new_image,
                     coordinate: new_coordinate,
                     array_index,
-                    sample: None,
+                    sample: new_sample,
                     level: new_level,
                 }
+            }
+            // naga would ask for the size of a level, which these do not have.
+            E::ImageQuery {
+                image,
+                query: naga::ImageQuery::NumLayers,
+            } if !matches!(
+                self.type_of(image),
+                TypeInner::Image {
+                    class: naga::ImageClass::Sampled { multi: false, .. }
+                        | naga::ImageClass::Depth { multi: false },
+                    ..
+                }
+            ) =>
+            {
+                return refuse(
+                    "image-query",
+                    "the number of layers of a storage or multisampled texture",
+                );
             }
             E::ImageQuery { image, query } => E::ImageQuery {
                 image: self.at(image)?,

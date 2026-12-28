@@ -235,8 +235,12 @@ impl StageModule {
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        // The rest of the subset is naga's core language.
-        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
+        // The rest of the subset is naga's core language. The second is a bound on the depth
+        // that a fragment stage writes, the third `UnpackHalf2x16` and its kind: both are plain
+        // SPIR-V that needs no feature of the device.
+        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES
+            | naga::valid::Capabilities::EARLY_DEPTH_TEST
+            | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
     )
     .validate(module)
     .or_else(|err| {

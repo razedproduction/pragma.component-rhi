@@ -420,6 +420,9 @@ pub enum ViewKind {
     Cube,
     CubeArray,
     D3,
+    /// Two dimensions and several samples: what a binding holds and a module reads. The view
+    /// that is bound there is a [`Self::D2`] one of a multisampled texture.
+    D2Multisampled,
 }
 
 /// The aspects a view covers.
@@ -1954,6 +1957,7 @@ impl Device {
                 ViewKind::Cube => image.cube && layers == 6,
                 ViewKind::CubeArray => image.cube && layers.is_multiple_of(6),
                 ViewKind::D3 => kind == ImageKind::D3,
+                ViewKind::D2Multisampled => false,
             };
             if !fits {
                 return Err(BAD);
@@ -1973,7 +1977,7 @@ impl Device {
                 .format(image.format)
                 .view_type(match spec.kind {
                     ViewKind::D1 => vk::ImageViewType::TYPE_1D,
-                    ViewKind::D2 => vk::ImageViewType::TYPE_2D,
+                    ViewKind::D2 | ViewKind::D2Multisampled => vk::ImageViewType::TYPE_2D,
                     ViewKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
                     ViewKind::Cube => vk::ImageViewType::CUBE,
                     ViewKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,

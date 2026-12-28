@@ -426,9 +426,6 @@ pub(super) fn binding(ty: BindingType) -> Result<(vk::BindingKind, bool), RhiErr
             view_dimension,
             multisampled,
         } => {
-            if multisampled {
-                return Err(RhiError::NativeUnsupported("multisampled texture bindings"));
-            }
             let sample = match sample_type {
                 TextureSampleType::Float { filterable: true } => vk::SampleKind::Float,
                 TextureSampleType::Float { filterable: false } => vk::SampleKind::UnfilterableFloat,
@@ -436,7 +433,12 @@ pub(super) fn binding(ty: BindingType) -> Result<(vk::BindingKind, bool), RhiErr
                 TextureSampleType::Uint => vk::SampleKind::Uint,
                 TextureSampleType::Sint => vk::SampleKind::Sint,
             };
-            let view = view_kind(view_dimension);
+            // The facade allows only two dimensions here.
+            let view = if multisampled {
+                vk::ViewKind::D2Multisampled
+            } else {
+                view_kind(view_dimension)
+            };
             (vk::BindingKind::Texture { view, sample }, false)
         }
         BindingType::StorageTexture {

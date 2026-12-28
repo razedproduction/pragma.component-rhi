@@ -73,6 +73,8 @@ SUITES = {
                      ["memory: heap=", "format table:"]),
     # Copies of a part, depth clamp and attachments that are only read (#92 to #94).
     "depth": (FACADE, "depth", ALL + ONE, []),
+    # Samples, bounded depth, halves and layers in shaders (#95 to #98).
+    "reads": (FACADE, "reads", ALL + ONE, []),
     "limits": (FACADE, "limits", ALL + ONE, []),
     "empty-groups": (FACADE, "empty_groups", ALL + ONE, []),
     "object-cost": (FACADE, "object_cost", ALL + ONE, ["expected variant=change"]),

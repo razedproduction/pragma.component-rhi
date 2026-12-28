@@ -1756,9 +1756,13 @@ impl Device {
             (BindingKind::Texture { view, sample }, GroupResource::View(id)) => {
                 let bound = textures.view(id)?;
                 let spec = textures.spec(bound.texture)?;
+                let kind = match (bound.spec.kind, spec.samples) {
+                    (kind, 1) => kind,
+                    (ViewKind::D2, _) => ViewKind::D2Multisampled,
+                    _ => return Err(MISMATCH),
+                };
                 if !spec.usage.sampled
-                    || spec.samples != 1
-                    || bound.spec.kind != view
+                    || kind != view
                     || !spec.format.samples_as(bound.spec.aspect, sample)
                 {
                     return Err(MISMATCH);

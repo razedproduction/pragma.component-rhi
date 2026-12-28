@@ -23,7 +23,7 @@ const GUARDS: [ImageLoadGuard; 3] = [
     ImageLoadGuard::Zero,
 ];
 
-const SEEDS: [&[u8]; 20] = [
+const SEEDS: [&[u8]; 25] = [
     include_bytes!("../../tests/shaders/forward.spv"),
     include_bytes!("../../tests/shaders/outline.spv"),
     include_bytes!("../../tests/shaders/mask.spv"),
@@ -37,6 +37,11 @@ const SEEDS: [&[u8]; 20] = [
     include_bytes!("../../tests/shaders/cubes/compare.spv"),
     include_bytes!("../../tests/shaders/cubes/implicit_pixel.spv"),
     include_bytes!("../../tests/shaders/kinds/outside.spv"),
+    include_bytes!("../../tests/shaders/reads/samples.spv"),
+    include_bytes!("../../tests/shaders/reads/resolve.spv"),
+    include_bytes!("../../tests/shaders/reads/less.spv"),
+    include_bytes!("../../tests/shaders/reads/halves.spv"),
+    include_bytes!("../../tests/shaders/reads/layers.spv"),
     include_bytes!("../../tests/shaders/refused/draw_parameters.spv"),
     include_bytes!("../../../pragma_rhi_vk/shaders/reduce.spv"),
     include_bytes!("../../../pragma_rhi_vk/shaders/particle.spv"),

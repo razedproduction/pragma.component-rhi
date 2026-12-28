@@ -276,6 +276,7 @@ fn native_names_the_rule() -> Result {
         "physical_pointer" "pointer",
         "formatless_image" "formatless-storage-image",
         "multisampled" "multisampled-texture",
+        "early_tests" "depth-mode",
         "one_dimensional" "capability",
         "storage_cube_array" "capability",
         "image_atomic" "image-atomic",
