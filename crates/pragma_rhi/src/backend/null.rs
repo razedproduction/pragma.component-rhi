@@ -90,6 +90,18 @@ impl NullDevice {
         self.allocated
     }
 
+    /// The configured budget is the only memory there is, and this device its only user.
+    pub(crate) const fn memory_budget(&self) -> crate::MemoryBudget {
+        crate::MemoryBudget {
+            heap: self.budget,
+            budget: self.budget,
+            used: self.allocated,
+            measured: true,
+            limit: self.budget,
+            allocated: self.allocated,
+        }
+    }
+
     /// Accounts `bytes` against the budget and names the new resource's memory.
     pub(crate) fn allocate(&mut self, bytes: u64) -> Result<NullId, RhiError> {
         match self.allocated.checked_add(bytes) {

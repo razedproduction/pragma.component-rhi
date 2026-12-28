@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 mod admit;
 mod registry;
 mod slang;
@@ -26,6 +26,7 @@ pub use transfer::dispatch::{
 };
 pub use transfer::jobs::PipelineJob;
 pub use transfer::limits::DeviceLimits;
+pub use transfer::memory::{AdapterMemory, MemoryBudget};
 pub use transfer::present::{
     AlphaKind, Frame, Instance, PresentModeKind, Surface, SurfaceConfig, SurfaceFault,
     SurfaceSupport,
@@ -156,6 +157,21 @@ impl core::fmt::Debug for Loader {
     }
 }
 
+/// Held while the Vulkan loader lists or changes its drivers, layers, instances and devices
+/// (DECISIONS.md #89): it is one library with global tables for the whole process, and version
+/// 1.4.341 crashed while one thread listed the devices of an instance and another loaded the
+/// functions of a device of another instance. Vulkan allows both at once, so this is a
+/// precaution against a loader's fault and nothing here rests on it. Calls through the tables
+/// of a device do not enter the loader, so no path of a frame takes it.
+///
+/// Never held while anything is dropped that takes it: the last owner of an instance or of a
+/// device.
+fn loader_lock() -> MutexGuard<'static, ()> {
+    static LOADER: Mutex<()> = Mutex::new(());
+    // It guards no data, so a panic leaves nothing half done.
+    LOADER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn checked<T>(
     entry: Result<T, Error>,
     query: impl FnOnce(&T) -> Result<Option<u32>, Error>,
@@ -172,6 +188,7 @@ impl Loader {
     /// Load the platform runtime or return a loader, query or version error.
     #[allow(unsafe_code)]
     pub fn load() -> Result<Self, Error> {
+        let _loader = loader_lock();
         // SAFETY: ash uses the fixed platform Vulkan library name and ABI.
         // We trust the system search path and library init/fini. Entry owns
         // the library and no symbol escapes it, including on early return.
@@ -219,6 +236,88 @@ mod tests {
             Err(Error::Query(-1))
         ));
         assert_eq!(Arc::strong_count(&entry), 1);
+    }
+
+    /// Each step that enters the loader waits while another thread is in it.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn steps_that_enter_the_loader_wait_for_each_other() {
+        fn waits<T: Send + 'static>(name: &str, step: impl FnOnce() -> T + Send + 'static) -> T {
+            let (done, finished) = std::sync::mpsc::channel();
+            let held = loader_lock();
+            let thread = std::thread::spawn(move || {
+                let result = step();
+                done.send(()).unwrap();
+                result
+            });
+            let early = finished.recv_timeout(std::time::Duration::from_millis(50));
+            drop(held);
+            let result = thread.join().unwrap();
+            assert!(early.is_err(), "{name} did not wait");
+            result
+        }
+        let loader = waits("load", Loader::load).unwrap();
+        let instance = waits("instance", move || loader.instance()).unwrap();
+        let (instance, adapters) = waits("adapters", move || {
+            let adapters = instance.adapters();
+            (instance, adapters)
+        });
+        let adapter = adapters.unwrap().remove(0);
+        let (adapter, device) = waits("open", move || {
+            let device = adapter.open();
+            (adapter, device)
+        });
+        let mut device = device.unwrap();
+        // The paths of a frame do not enter it.
+        let held = loader_lock();
+        let id = device.allocate(16).unwrap();
+        device.submit(&[Transfer::Clear(id, 0, 16)], 1).unwrap();
+        device.poll(Some(1)).unwrap();
+        device.memory_budget();
+        drop(held);
+        waits("drop of a device", move || drop(device));
+        drop(instance);
+        waits("drop of an instance", move || drop(adapter));
+    }
+
+    /// Instances, adapters and devices made and dropped on four threads, while a fifth goes on
+    /// using a device. It has never failed without the lock either: it shows that the lock
+    /// is not in the way of anything, not what the loader would do without it.
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn instances_of_several_threads() {
+        const ROUNDS: usize = 12;
+        let open = || Loader::load()?.try_adapters()?.remove(0).open();
+        let work = |device: &mut Device, index| -> Result<(), Error> {
+            let id = device.allocate(256)?;
+            device.submit(&[Transfer::Clear(id, 0, 256)], index)?;
+            device.poll(Some(index))?;
+            device.release(id);
+            Ok(())
+        };
+        let running = std::sync::atomic::AtomicUsize::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for Done<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let _done = Done(&running);
+                    for _ in 0..ROUNDS {
+                        work(&mut open().unwrap(), 1).unwrap();
+                    }
+                });
+            }
+            let mut device = open().unwrap();
+            let mut index = 0;
+            while running.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                index += 1;
+                work(&mut device, index).unwrap();
+            }
+        });
     }
 
     #[test]

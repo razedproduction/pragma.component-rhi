@@ -590,6 +590,24 @@ impl Adapter {
         &self.limits
     }
 
+    /// How much memory of its own the device has. It never changes; what is left of it is
+    /// [`Device::memory_budget`]. On Null both numbers are [`NullConfig::memory_budget`].
+    #[must_use]
+    pub fn memory(&self) -> crate::AdapterMemory {
+        let (device_local, largest_heap) = match &self.inner {
+            #[cfg(feature = "native")]
+            AdapterInner::Native(a) => {
+                let memory = a.memory();
+                (memory.device_local, memory.largest_heap)
+            }
+            AdapterInner::Null(config) => (config.memory_budget, config.memory_budget),
+        };
+        crate::AdapterMemory {
+            device_local,
+            largest_heap,
+        }
+    }
+
     /// Creates a device.
     ///
     /// # Errors

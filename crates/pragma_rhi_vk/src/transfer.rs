@@ -8,6 +8,7 @@ pub mod graphics;
 pub(crate) mod jobs;
 mod lifetime;
 pub(crate) mod limits;
+pub(crate) mod memory;
 mod pools;
 pub mod present;
 pub mod render;
@@ -99,6 +100,7 @@ struct Runtime {
 impl Drop for Runtime {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        let _loader = super::loader_lock();
         // SAFETY: devices retain this runtime through teardown. Entry is still loaded.
         unsafe { self.instance.destroy_instance(None) }
     }
@@ -135,6 +137,8 @@ impl Drop for Core {
             // A swapchain that may be in use: `Surface` leaks what it needs, too.
             return;
         }
+        // Released before the field with the runtime is dropped, which may take it again.
+        let _loader = super::loader_lock();
         // SAFETY: the last owner. The device destroyed its objects after draining the queue,
         // every swapchain is gone, and the runtime outlives this call.
         unsafe { self.raw.destroy_device(None) }
@@ -159,6 +163,8 @@ pub struct Adapter {
     full_index: bool,
     independent_blend: bool,
     bias_clamp: bool,
+    /// The driver tells what is left of its memory (`VK_EXT_memory_budget`).
+    memory_budget: bool,
     wave: bool,
     robust: bool,
     /// Texel loads outside an image read zero by themselves (`robustImageAccess`).
@@ -185,6 +191,7 @@ impl std::fmt::Debug for Adapter {
 /// An instance with the surface extensions of every window system the loader offers, if any.
 #[allow(unsafe_code)]
 pub(super) fn instance(entry: Arc<ash::Entry>) -> Result<present::Instance, Error> {
+    let _loader = super::loader_lock();
     let offered = present::instance_extensions(&entry)?;
     instance_with(entry, offered)
 }
@@ -222,6 +229,7 @@ fn instance_with(
 /// The eligible adapters of an instance.
 #[allow(unsafe_code)]
 fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
+    let _loader = super::loader_lock();
     let i = &runtime.instance;
     let mut out = Vec::new();
     // SAFETY: the runtime pins the instance and its dispatch table throughout enumeration.
@@ -291,6 +299,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 full_index,
                 independent_blend,
                 bias_clamp,
+                memory_budget: has(ash::ext::memory_budget::NAME),
                 robust,
                 robust_images: images.robust_image_access != 0,
                 wave: subgroup
@@ -422,12 +431,15 @@ impl Adapter {
             .robust_buffer_access(self.robust);
         let mut images =
             vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
-        let mut extensions = Vec::with_capacity(2);
+        let mut extensions = Vec::with_capacity(3);
         if self.swapchain {
             extensions.push(ash::khr::swapchain::NAME.as_ptr());
         }
         if self.robust_images {
             extensions.push(ash::ext::image_robustness::NAME.as_ptr());
+        }
+        if self.memory_budget {
+            extensions.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         let mut info = vk::DeviceCreateInfo::default()
             .enabled_extension_names(&extensions)
@@ -438,6 +450,8 @@ impl Adapter {
         if self.robust_images {
             info = info.push_next(&mut images);
         }
+        // Until the functions of the device are loaded; a failure below drops the device.
+        let loader = super::loader_lock();
         // SAFETY: negotiated family, queue count, extensions and features. Chain lives through call.
         let raw = unsafe {
             self.runtime
@@ -455,6 +469,7 @@ impl Adapter {
             retired: AtomicU64::new(0),
             _runtime: Arc::clone(&self.runtime),
         });
+        drop(loader);
         let mut d = Device {
             raw,
             adapter: self.clone(),

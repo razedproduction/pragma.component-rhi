@@ -68,6 +68,8 @@ SUITES = {
     "admission": (FACADE, "admission", ALL + ONE, ["expected frame on "]),
     # Arrays of cube maps, by direction, layer and level (DECISIONS.md #87).
     "cube-arrays": (FACADE, "cube_arrays", ALL + ONE, []),
+    # What the device has and what is left of it, printed for a person too (#88, #91).
+    "capabilities": (FACADE, "capabilities", ALL + ONE, ["memory: heap="]),
     "limits": (FACADE, "limits", ALL + ONE, []),
     "empty-groups": (FACADE, "empty_groups", ALL + ONE, []),
     "object-cost": (FACADE, "object_cost", ALL + ONE, ["expected variant=change"]),

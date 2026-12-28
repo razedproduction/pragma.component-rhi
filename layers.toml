@@ -44,6 +44,7 @@ naga = ["pragma_rhi", "pragma_rhi_vk", "pragma_rhi_fuzz"]
 "crates/pragma_rhi_vk/src/transfer/compute.rs" = { count = 5, decisions = [40] }
 "crates/pragma_rhi_vk/src/lib.rs" = { count = 2, decisions = [35] }
 "crates/pragma_rhi_vk/src/transfer.rs" = { count = 28, decisions = [36, 70] }
+"crates/pragma_rhi_vk/src/transfer/memory.rs" = { count = 1, decisions = [88] }
 
 # Deliberately accepted exceptions to the "no C/C++" rule.
 [purity.accepted]

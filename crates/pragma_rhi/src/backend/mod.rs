@@ -872,6 +872,25 @@ impl DeviceBackend {
         }
     }
 
+    /// What is left of the device's memory.
+    pub(crate) fn memory_budget(&self) -> crate::MemoryBudget {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(d) => {
+                let now = d.memory_budget();
+                crate::MemoryBudget {
+                    heap: now.heap,
+                    budget: now.budget,
+                    used: now.used,
+                    measured: now.measured,
+                    limit: now.limit,
+                    allocated: now.allocated,
+                }
+            }
+            Self::Null(d) => d.memory_budget(),
+        }
+    }
+
     /// The device memory allocator's report, where the backend keeps one.
     pub(crate) fn memory_report(&self) -> Option<crate::MemoryReport> {
         match self {

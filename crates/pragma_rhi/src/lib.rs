@@ -352,8 +352,8 @@ pub use surface::{
     SurfaceError, SurfaceFrame,
 };
 pub use timing::{
-    MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryReport, PassKind, PassTime, PassTimes, PassTiming,
-    PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
+    AdapterMemory, MAX_TIMED_PASSES, MAX_TIMING_SLOTS, MemoryBudget, MemoryReport, PassKind,
+    PassTime, PassTimes, PassTiming, PassTimingDescriptor, SubmitCpuTime, TimestampSupport,
 };
 pub use upload::{PendingReadback, PendingUpload, UploadConfig, UploadStats, UploadTarget};
 
