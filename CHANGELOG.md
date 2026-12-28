@@ -6,6 +6,20 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and lists every break.
 
+### Added (arrays of cube maps)
+
+- Shaders may sample an array of cube maps, `TextureCubeArray` in Slang, on every provider: with any
+  kind of level, gathered or compared, and with the query of its size but for the number of cubes
+  (DECISIONS #87).
+- `DeviceFeatures::CUBE_ARRAY_TEXTURES`, the Vulkan feature behind it.
+- Leaf: `Adapter::cube_arrays`.
+
+### Changed (arrays of cube maps)
+
+- A view of dimension `CubeArray`, and on Null a shader with such a texture, needs
+  `DeviceFeatures::CUBE_ARRAY_TEXTURES` and is `UnsupportedFeatures` without it. No admitted shader
+  could read such a view on native before (ledger L-41).
+
 ### Removed (V6 Vulkan only, breaking)
 
 - The wgpu provider and with it Direct3D 12: the feature `wgpu`, `Provider::Wgpu`, `Backend::Dx12`

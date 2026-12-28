@@ -628,3 +628,20 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   | `without-wgpu` | no wgpu in the default graph | The check of point 5; `cargo test --workspace` there covers the default features and stays. |
 - **Verify.** Its CI. The trial against this branch is in the V6 review record of `docs/roadmap.md`.
 - **Status.** open.
+
+## Entries after V6
+
+### L-41 Arrays of cube maps are an optional feature
+
+- **Change.** Shaders may sample a `TextureCubeArray` (DECISIONS #87). The device must be created
+  with `DeviceFeatures::CUBE_ARRAY_TEXTURES`. Without it such a shader, and a view of dimension
+  `CubeArray`, are `RhiError::UnsupportedFeatures` on native and on Null. Until now such a view was
+  created without asking on Null and where the adapter had the feature; no shader could read it on
+  native.
+- **Affects.** Code that creates views of dimension `CubeArray`. The consumers were not searched for them.
+  The renderer's reflection probes will.
+- **Rework.** `adapter.features() & DeviceFeatures::CUBE_ARRAY_TEXTURES` in
+  `request_device_with_features`; where it is missing, choose another way to draw. Pass the number of
+  cubes to the shader: `GetDimensions` cannot give it.
+- **Verify.** `cargo test -p pragma_rhi --test cube_arrays -- --include-ignored`.
+- **Status.** open for renderer.
