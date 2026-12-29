@@ -11,6 +11,7 @@ pub(crate) const NAMES: &[&str] = &[
     "raw-shaders",
     "no-robust-access",
     "no-loop-bound",
+    "every-loop-counted",
     "no-buffer-clamp",
     "no-index-clamp",
     "no-load-guard",

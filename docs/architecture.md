@@ -532,6 +532,13 @@ an image is not written, and reads what the table below says; a shift count is t
 `x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
 or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
 
+**Loops** (#105). A loop that never ends is undefined, so each one that may not gets a counter that
+leaves it after 2^64 turns. It costs time in every turn. `for (uint i = a; i < b; ++i)`
+needs none, if the loop writes neither `i` nor `b`, and `b` is no element of a storage buffer read in the condition.
+With `i <= b` the bound must be a constant, or `min(b, constant)`. A `while` over floats and a condition
+`i < n && other` are counted: write the second test as an `if (!other) break;` in the body. `cargo run -p
+pragma_rhi_vk --example shader_census -- FILES` counts the loops of each entry point, and those with a counter.
+
 **Texel loads outside an image** (#79). The admission writes one of three guards;
 `Adapter::image_load_guard` of the leaf tells which one fits the adapter.
 

@@ -30,15 +30,20 @@
 //!   and a loop whose continuing block reads a value that a `continue` skipped, or discards,
 //!   are refused.
 //!
+//! A loop that [`loops`] does not prove to end gets a counter that ends it.
+//!
 //! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
 //! drop the layout decorations Vulkan refuses there.
 
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal,
-    Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner, VectorSize,
+    LocalVariable, Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner,
+    VectorSize,
 };
 
-use super::{ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, refuse};
+use super::{ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, loops, refuse};
+
+use crate::speed;
 
 const INTERNAL: &str = "the module refers to something it does not contain";
 
@@ -137,8 +142,16 @@ pub(super) fn rewrite(
         }
     }
     let mut whole_workgroup_array = false;
+    // Appended where the module has none, so the handles it knows keep their meaning.
+    let counter = out.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Scalar(naga::Scalar::U32),
+        },
+        Span::UNDEFINED,
+    );
     for (handle, function) in module.functions.iter() {
-        let new = Rewriter::new(module, function, &info[handle], guard, &mut memory)?
+        let new = Rewriter::new(module, function, &info[handle], guard, counter, &mut memory)?
             .run(&mut whole_workgroup_array)?;
         out.functions.append(new, Span::UNDEFINED);
     }
@@ -148,6 +161,7 @@ pub(super) fn rewrite(
             &entry.function,
             info.get_entry_point(index),
             guard,
+            counter,
             &mut memory,
         )?
         .run(&mut whole_workgroup_array)?;
@@ -452,6 +466,9 @@ struct Rewriter<'a> {
     guard: ImageLoadGuard,
     /// For loads whose level or sample the shader has to check, if there are any.
     levels: Option<LevelLiterals>,
+    /// The type of a loop's counter, and the counters: variables the function gets.
+    counter: Handle<Type>,
+    locals: Arena<LocalVariable>,
 }
 
 /// Level zero and a coordinate no image has, signed and unsigned.
@@ -468,6 +485,7 @@ impl<'a> Rewriter<'a> {
         old: &'a Function,
         info: &'a naga::valid::FunctionInfo,
         guard: ImageLoadGuard,
+        counter: Handle<Type>,
         memory: &mut u32,
     ) -> Result<Self, Rejection> {
         for (_, var) in old.local_variables.iter() {
@@ -511,6 +529,8 @@ impl<'a> Rewriter<'a> {
             zero,
             guard,
             levels,
+            counter,
+            locals: old.local_variables.clone(),
         })
     }
 
@@ -527,16 +547,17 @@ impl<'a> Rewriter<'a> {
             self.places.push(Place { first, at });
             self.operands.push(core::mem::take(&mut self.read));
         }
-        let mut locals = self.old.local_variables.clone();
+        let mut locals = core::mem::take(&mut self.locals);
         for (_, var) in locals.iter_mut() {
             var.init = self.option(var.init)?;
         }
+        self.locals = locals;
         let body = self.block(&self.old.body, whole_workgroup_array)?;
         Ok(Function {
             name: self.old.name.clone(),
             arguments: self.old.arguments.clone(),
             result: self.old.result.clone(),
-            local_variables: locals,
+            local_variables: self.locals,
             expressions: self.new,
             named_expressions: Default::default(),
             body,
@@ -1037,6 +1058,52 @@ impl<'a> Rewriter<'a> {
         Ok(out)
     }
 
+    /// What a loop that may not end does first in every turn: it leaves after 2^64 of them. Two
+    /// variables, since there are no integers of 64 bits; downwards from the largest, because a
+    /// driver hung on the other direction (gfx-rs/wgpu#7319). An endless loop is no valid
+    /// SPIR-V, and a compiler that assumes there is none may drop the checks before it.
+    fn count(&mut self) -> Block {
+        let max = self.add(Expression::Literal(Literal::U32(u32::MAX)));
+        let [zero, one] = [0, 1].map(|n| self.add(Expression::Literal(Literal::U32(n))));
+        let [high, low] = [(), ()].map(|()| {
+            let var = LocalVariable {
+                name: None,
+                ty: self.counter,
+                init: Some(max),
+            };
+            let var = self.locals.append(var, Span::UNDEFINED);
+            self.add(Expression::LocalVariable(var))
+        });
+        let before = self.new.len();
+        let [high_now, low_now] = [high, low].map(|pointer| self.add(Expression::Load { pointer }));
+        let high_done = self.binary(BinaryOperator::Equal, high_now, zero);
+        let low_done = self.binary(BinaryOperator::Equal, low_now, zero);
+        let done = self.binary(BinaryOperator::LogicalAnd, high_done, low_done);
+        let borrow = self.add(Expression::Select {
+            condition: low_done,
+            accept: one,
+            reject: zero,
+        });
+        let high_next = self.binary(BinaryOperator::Subtract, high_now, borrow);
+        let low_next = self.binary(BinaryOperator::Subtract, low_now, one);
+        Block::from_vec(vec![
+            Statement::Emit(self.new.range_from(before)),
+            Statement::If {
+                condition: done,
+                accept: Block::from_vec(vec![Statement::Break]),
+                reject: Block::new(),
+            },
+            Statement::Store {
+                pointer: high,
+                value: high_next,
+            },
+            Statement::Store {
+                pointer: low,
+                value: low_next,
+            },
+        ])
+    }
+
     fn statement(
         &mut self,
         statement: &Statement,
@@ -1111,8 +1178,15 @@ impl<'a> Rewriter<'a> {
                         "a discard in the part of a loop that leads back to its start",
                     );
                 }
-                let new = self.block(body, whole)?;
+                let mut new = self.block(body, whole)?;
                 self.mark_skipped(body);
+                let counted = speed::on("every-loop-counted")
+                    || !loops::ends(self.module, self.old, body, continuing);
+                if counted && !speed::on("no-loop-bound") {
+                    let mut all = self.count();
+                    all.append(&mut new);
+                    new = all;
+                }
                 S::Loop {
                     body: new,
                     continuing: self.block(continuing, whole)?,
@@ -1236,7 +1310,7 @@ fn kills(statement: &Statement) -> bool {
 }
 
 /// Whether a statement may continue the loop it is directly in.
-fn continues(statement: &Statement) -> bool {
+pub(super) fn continues(statement: &Statement) -> bool {
     let mut pending = vec![statement];
     while let Some(statement) = pending.pop() {
         match statement {

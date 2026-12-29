@@ -33,6 +33,11 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
   `Adapter::depth_clamp`, `with_memory_limit`, `read_only_depth_is_unwritten`, `without_store_none`,
   `Error::MemoryLimit`, `DepthAttachmentSpec::read_only` and `ViewKind::D2Multisampled`.
 
+### Changed (speed)
+
+- Native: a loop over an integer that provably ends runs without the counter that ends endless loops
+  (DECISIONS #105).
+
 ### Changed (gaps found by the renderer)
 
 - The memory a device may take follows the card, with an account for each heap; it was 512 MiB for

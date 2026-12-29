@@ -31,7 +31,8 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 | `raw-shaders` | the driver gets the SPIR-V of Slang and not ours | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together |
 | `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | yes: `robustBufferAccess` covers it, and native admits no module without it |
 | `no-robust-access` | the device's own check off, ours stays | the same | no: index values and vertex fetches have no other guard. It says which of the two checks costs |
-| `no-loop-bound` | no counter of 64 bits in each loop | `lamps`, scaled views | only for loops that provably end |
+| `no-loop-bound` | no counter of 64 bits in any loop | `lamps`, scaled views | only for loops that provably end |
+| `every-loop-counted` | as it was before #105: also loops that provably end are counted | the same | the comparison for the repair |
 | `no-nan-test` | no test for NaN before a float becomes an integer | `lamps`, scaled views | only where the operand cannot be NaN |
 | `no-load-guard` | no clamp of texel loads by us | scaled views | where the device has `robustImageAccess` there is none already |
 | `no-index-clamp`, `no-shift-mask`, `no-division-test`, `no-depth-clamp` | one rule each; not run without their name | none of these shaders, see 2 | |

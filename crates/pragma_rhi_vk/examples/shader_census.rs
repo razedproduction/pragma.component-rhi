@@ -23,6 +23,8 @@ struct Count {
     wide_loads: usize,
     branches: usize,
     loops: usize,
+    /// Loops with a counter that ends them, seen by the two variables it has.
+    counted: usize,
     /// `UMin`, `SMin`, `UMax`, `SMax` and the clamps of integers.
     clamps: usize,
     array_length: usize,
@@ -35,16 +37,17 @@ struct Count {
     calls: usize,
 }
 
-const HEAD: &str = "body load wide branch loop iclamp len local array dyn size call";
+const HEAD: &str = "body load wide branch loop count iclamp len local array dyn size call";
 
 impl Count {
-    fn row(&self) -> [usize; 12] {
+    fn row(&self) -> [usize; 13] {
         [
             self.body,
             self.loads,
             self.wide_loads,
             self.branches,
             self.loops,
+            self.counted,
             self.clamps,
             self.array_length,
             self.locals,
@@ -62,6 +65,7 @@ fn count(words: &[u32]) -> Count {
     let mut constants = HashMap::new();
     let mut locals = HashMap::new();
     let mut inside = false;
+    let mut halves = 0;
     let mut rest = words.get(5..).unwrap_or(&[]);
     while let Some(first) = rest.first() {
         let length = (first >> 16).max(1) as usize;
@@ -77,7 +81,7 @@ fn count(words: &[u32]) -> Count {
                 types.insert(at(0), (op, a.to_vec()));
             }
             41..=52 => {
-                constants.insert(at(1), ());
+                constants.insert(at(1), at(2));
             }
             54 => inside = true,
             56 => inside = false,
@@ -109,6 +113,10 @@ fn count(words: &[u32]) -> Count {
                 let array = is_array(at(0));
                 c.arrays += usize::from(array);
                 locals.insert(at(1), ());
+                // Nothing else that this crate writes starts at the largest integer.
+                let largest = constants.get(&at(3)) == Some(&u32::MAX);
+                halves += usize::from(largest);
+                c.counted = halves / 2;
             }
             61 => {
                 c.loads += 1;

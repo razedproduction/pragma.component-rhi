@@ -12,6 +12,7 @@
 
 mod finish;
 mod interface;
+mod loops;
 mod rewrite;
 
 use std::ffi::CString;
@@ -279,7 +280,7 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection>
 }
 
 /// How naga writes an admitted module: every index clamped, texel loads guarded as asked, integer
-/// division defined, loops counted, all memory zeroed, and no debug information.
+/// division defined, all memory zeroed, and no debug information.
 fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
@@ -313,7 +314,8 @@ fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
         },
         // By a loop at the start of the entry point: needs no device feature.
         zero_initialize_workgroup_memory: ZeroInitializeWorkgroupMemoryMode::Polyfill,
-        force_loop_bounding: !speed::on("no-loop-bound"),
+        // The rewrite counts those that may not end.
+        force_loop_bounding: false,
         emit_int_div_checks: !speed::on("no-division-test"),
         use_storage_input_output_16: false,
         ..Options::default()
