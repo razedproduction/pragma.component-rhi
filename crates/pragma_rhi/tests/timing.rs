@@ -176,6 +176,323 @@ fn timing_is_opt_in_and_memory_reports_are_backend_specific() -> Result {
     Ok(())
 }
 
+/// Two depth textures and two buffers to copy between.
+struct Copied {
+    depth: [Texture; 2],
+    buffers: [Buffer; 2],
+}
+
+const SIDE: u32 = 256;
+const DATA: BufferUsages = BufferUsages::COPY_SRC.union(BufferUsages::COPY_DST);
+
+impl Copied {
+    fn new(device: &mut Device) -> std::result::Result<Self, RhiError> {
+        let mut depth = |usage| {
+            device.create_texture(&TextureDescriptor {
+                size: Extent3d {
+                    width: SIDE,
+                    height: SIDE,
+                    depth_or_array_layers: 1,
+                },
+                format: TextureFormat::Depth32Float,
+                usage: usage | TextureUsages::RENDER_ATTACHMENT,
+                ..TextureDescriptor::default()
+            })
+        };
+        let depth = [
+            depth(TextureUsages::COPY_SRC)?,
+            depth(TextureUsages::COPY_DST)?,
+        ];
+        let mut buffer = || {
+            device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 1 << 20,
+                usage: DATA,
+            })
+        };
+        let buffers = [buffer()?, buffer()?];
+        Ok(Self { depth, buffers })
+    }
+
+    /// The lower right quarter of one depth texture to the other, then a buffer and a clear.
+    fn copy(&self, copies: &mut CopyPass<'_>) {
+        let at = |texture| TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Origin3d {
+                x: SIDE / 2,
+                y: SIDE / 2,
+                z: 0,
+            },
+        };
+        let size = Extent3d {
+            width: SIDE / 2,
+            height: SIDE / 2,
+            depth_or_array_layers: 1,
+        };
+        copies.copy_texture_to_texture(at(self.depth[0]), at(self.depth[1]), size);
+        copies.copy_buffer_to_buffer(self.buffers[0], 0, self.buffers[1], 0, 1 << 20);
+        copies.clear_buffer(self.buffers[0], 0, None);
+    }
+}
+
+/// Copy passes among the others, and copies in none: render, copies, compute, an empty copy pass.
+fn mixed(view: TextureView, copied: &Copied) -> CommandBuffer {
+    let mut encoder = CommandEncoder::new(Some("mixed"));
+    encoder.clear_buffer(copied.buffers[0], 0, Some(4));
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        color_attachments: &[Some(RenderPassColorAttachment::clear(view, Color::WHITE))],
+        ..RenderPassDescriptor::default()
+    });
+    copied.copy(&mut encoder.begin_copy_pass());
+    encoder.clear_buffer(copied.buffers[0], 0, Some(4));
+    encoder
+        .begin_compute_pass(&ComputePassDescriptor::default())
+        .end();
+    encoder.begin_copy_pass().end();
+    encoder.clear_buffer(copied.buffers[0], 0, Some(4));
+    encoder.finish()
+}
+
+const MIXED: [PassKind; 4] = [
+    PassKind::Render,
+    PassKind::Copy,
+    PassKind::Compute,
+    PassKind::Copy,
+];
+
+fn identities(report: &PassTimes) -> Vec<(u32, u32, PassKind)> {
+    let passes = report.passes().iter();
+    passes.map(|p| (p.buffer, p.pass, p.kind)).collect()
+}
+
+/// The rules every provider keeps: identity in the order of recording, and what finds no room is
+/// counted, whichever kind it is. `check` sees each report.
+fn copy_passes_report(device: &mut Device, check: impl Fn(&PassTimes)) -> Result {
+    let view = target(device)?;
+    let copied = Copied::new(device)?;
+    // Room for all eight, for all but the last, for the first two, and for one.
+    for (room, left) in [(8, 0), (7, 1), (2, 6), (1, 7)] {
+        device.enable_pass_timing(&PassTimingDescriptor::new(room, 2))?;
+        // Uploads go ahead in a buffer of their own, which is no pass.
+        device.upload_buffer(copied.buffers[1], 0, &[7; 16])?;
+        let index = device.submit([mixed(view, &copied), mixed(view, &copied)])?;
+        device.wait(index)?;
+        let mut report = PassTimes::default();
+        assert!(device.poll_pass_times(&mut report)?);
+        let mut expected = Vec::new();
+        for buffer in 0..2 {
+            for (pass, kind) in (0..).zip(MIXED) {
+                expected.push((buffer, pass, kind));
+            }
+        }
+        expected.truncate(room as usize);
+        assert_eq!(identities(&report), expected);
+        assert_eq!(report.untimed_passes(), left);
+        check(&report);
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_passes_have_a_place_among_the_others() -> Result {
+    copy_passes_report(&mut null(0)?, |report| {
+        let unsupported = |p: &PassTiming| p.time == PassTime::Unsupported;
+        assert!(report.passes().iter().all(unsupported));
+    })
+}
+
+/// A copy pass does what the same calls on the encoder do, with their errors.
+fn copy_passes_only_measure(device: &mut Device) -> Result {
+    let size = 16;
+    let mut buffer = || {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage: DATA,
+        })
+    };
+    let (a, b) = (buffer()?, buffer()?);
+    device.write_buffer(a, 0, &[7; 16])?;
+    let mut encoder = CommandEncoder::new(Some("copies"));
+    encoder.clear_buffer(b, 0, None);
+    let mut copies = encoder.begin_copy_pass();
+    copies.copy_buffer_to_buffer(a, 0, b, 0, size);
+    copies.clear_buffer(b, 8, None);
+    // Nothing to move, but still one of the pass.
+    copies.copy_buffer_to_buffer(a, 0, b, 0, 0);
+    copies.end();
+    encoder.copy_buffer_to_buffer(a, 0, b, 12, 4);
+    // Without `end`, the pass holds what was recorded with it.
+    encoder.begin_copy_pass().clear_buffer(b, 0, Some(4));
+    encoder.clear_buffer(a, 0, None);
+    let commands = encoder.finish();
+    assert_eq!(commands.len(), 1 + (1 + 3) + 1 + (1 + 1) + 1);
+    device.submit([commands])?;
+    let expected = [0, 0, 0, 0, 7, 7, 7, 7, 0, 0, 0, 0, 7, 7, 7, 7];
+    assert_eq!(device.read_buffer(b, 0, size)?, expected);
+    assert_eq!(device.read_buffer(a, 0, size)?, [0; 16]);
+
+    let mut encoder = CommandEncoder::new(Some("wrong"));
+    encoder.begin_copy_pass().clear_buffer(a, 0, Some(20));
+    assert!(matches!(
+        device.submit([encoder.finish()]),
+        Err(RhiError::InvalidCommand { command: "clear_buffer", label, .. })
+            if label.as_deref() == Some("wrong")
+    ));
+    Ok(())
+}
+
+#[test]
+fn copy_passes_change_nothing_else() -> Result {
+    copy_passes_only_measure(&mut null(0)?)
+}
+
+/// The report of a lost device never comes; a new one times copies as the first did.
+fn copy_passes_after_a_loss(adapter: &Adapter) -> Result {
+    let desc = DeviceDescriptor::default();
+    let open = || adapter.request_device_with_features(&desc, DeviceFeatures::PASS_TIMESTAMPS);
+    let mut report = PassTimes::default();
+    let mut lost = open()?;
+    lost.enable_pass_timing(&PassTimingDescriptor::default())?;
+    let (view, copied) = (target(&mut lost)?, Copied::new(&mut lost)?);
+    lost.submit([mixed(view, &copied)])?;
+    lost.simulate_device_loss();
+    assert!(matches!(
+        lost.poll_pass_times(&mut report),
+        Err(RhiError::DeviceLost)
+    ));
+    assert!(matches!(
+        lost.submit([mixed(view, &copied)]),
+        Err(RhiError::DeviceLost)
+    ));
+    assert_eq!(report, PassTimes::default());
+    drop(lost);
+
+    let mut device = open()?;
+    let (view, copied) = (target(&mut device)?, Copied::new(&mut device)?);
+    let support = device.enable_pass_timing(&PassTimingDescriptor::default())?;
+    let index = device.submit([mixed(view, &copied)])?;
+    device.wait(index)?;
+    assert!(device.poll_pass_times(&mut report)?);
+    let kinds: Vec<_> = report.passes().iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, MIXED);
+    let measured = matches!(support, TimestampSupport::Measured { .. });
+    let timed = |p: &PassTiming| matches!(p.time, PassTime::Measured(_)) == measured;
+    assert!(report.passes().iter().all(timed), "{report:?}");
+    Ok(())
+}
+
+#[test]
+fn a_new_device_times_copies_after_a_loss() -> Result {
+    let instance = Instance::new(&InstanceDescriptor::null());
+    copy_passes_after_a_loss(&instance.adapters().remove(0))
+}
+
+#[cfg(feature = "native")]
+fn native_adapter() -> std::result::Result<Adapter, Box<dyn std::error::Error>> {
+    let desc = InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..Default::default()
+    };
+    let adapters = Instance::try_new(&desc, Provider::Native)?.try_adapters()?;
+    let timed = |a: &Adapter| a.features().contains(DeviceFeatures::PASS_TIMESTAMPS);
+    let found = adapters.into_iter().find(timed);
+    Ok(found.ok_or("no adapter with timestamp queries")?)
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
+fn native_measures_copy_passes() -> Result {
+    let adapter = native_adapter()?;
+    let desc = DeviceDescriptor::default();
+    let mut device =
+        adapter.request_device_with_features(&desc, DeviceFeatures::PASS_TIMESTAMPS)?;
+    copy_passes_only_measure(&mut device)?;
+    copy_passes_report(&mut device, |report| {
+        eprintln!(
+            "copy passes: {:?}",
+            report.passes().iter().map(|p| p.time).collect::<Vec<_>>()
+        );
+        let measured = |p: &PassTiming| matches!(p.time, PassTime::Measured(_));
+        assert!(report.passes().iter().all(measured));
+    })?;
+    // Copies that move something take time; no provider may call that zero.
+    let copied = Copied::new(&mut device)?;
+    let mut encoder = CommandEncoder::new(None);
+    copied.copy(&mut encoder.begin_copy_pass());
+    let index = device.submit([encoder.finish()])?;
+    device.wait(index)?;
+    let mut report = PassTimes::default();
+    assert!(device.poll_pass_times(&mut report)?);
+    let [copies] = report.passes() else {
+        return Err("one pass was recorded".into());
+    };
+    assert!(matches!(copies.time, PassTime::Measured(t) if !t.is_zero()));
+    copy_passes_after_a_loss(&adapter)?;
+    // Without the feature nothing pretends to measure.
+    let mut plain = adapter.request_device(&desc)?;
+    copy_passes_report(&mut plain, |report| {
+        let unsupported = |p: &PassTiming| p.time == PassTime::Unsupported;
+        assert!(report.passes().iter().all(unsupported));
+    })
+}
+
+/// How many commands a copy pass adds, from the most that one submission holds: none without
+/// timing, and with it two for each pass that is timed.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
+fn native_copy_passes_add_two_commands_when_timed() -> Result {
+    const MOST: usize = pragma_rhi_vk::MAX_COMMANDS;
+    let desc = DeviceDescriptor::default();
+    let mut device =
+        native_adapter()?.request_device_with_features(&desc, DeviceFeatures::PASS_TIMESTAMPS)?;
+    let view = target(&mut device)?;
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: DATA,
+    })?;
+    // Three copy passes, two of them empty, then the cheapest commands there are: `count` in all.
+    let copies = |count: usize| {
+        let mut encoder = CommandEncoder::new(None);
+        encoder.begin_copy_pass().end();
+        encoder.begin_copy_pass().clear_buffer(buffer, 0, None);
+        encoder.begin_copy_pass().end();
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment::clear(view, Color::WHITE))],
+            ..RenderPassDescriptor::default()
+        });
+        // The clear, and the beginning and end of this pass, are the other three.
+        for _ in 3..count {
+            pass.set_stencil_reference(0);
+        }
+        pass.end();
+        encoder.finish()
+    };
+    let mut fits = |count: usize| -> std::result::Result<bool, RhiError> {
+        match device.submit([copies(count)]) {
+            Ok(index) => device.wait(index).map(|()| true),
+            Err(RhiError::Backend { .. }) => Ok(false),
+            Err(other) => Err(other),
+        }
+    };
+    assert!(fits(MOST)?);
+    assert!(!fits(MOST + 1)?);
+    // Room to time two of the four.
+    device.enable_pass_timing(&PassTimingDescriptor::new(2, 2))?;
+    let mut fits = |count: usize| device.submit([copies(count)]);
+    assert!(fits(MOST - 3).is_err());
+    let index = fits(MOST - 4)?;
+    device.wait(index)?;
+    let mut report = PassTimes::default();
+    assert!(device.poll_pass_times(&mut report)?);
+    assert_eq!((report.passes().len(), report.untimed_passes()), (2, 2));
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines and timestamps"]

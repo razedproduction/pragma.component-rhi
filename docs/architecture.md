@@ -789,7 +789,7 @@ Decisions #47 and #62 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
 requests timestamp queries; Null accepts it, and native adapters advertise it
 when their queue writes timestamps. `Device::enable_pass_timing` allocates a fixed ring of report
 slots. Each later submission that finds a free slot records the
-open frame, every render and compute pass by command buffer and position,
+open frame, every render, compute and copy pass by command buffer and position,
 and CPU phases: validation and translation, backend execution, backend
 recording and the queue call alone. The native provider writes a pair of timestamps around each of
 the first `max_passes` passes of the caller's buffers (never uploads) into a ring of query pools
@@ -809,6 +809,22 @@ pair or an interval that is reversed or longer than half the 36-bit range that V
 guarantees where a queue has timestamps at all. Intervals are taken modulo 2^36, so bits above the
 valid ones do not matter. Null never synthesizes a zero. The clock is read only
 while timing is on.
+
+**A copy pass** (#109) gives copies a time: `CommandEncoder::begin_copy_pass` returns a `CopyPass`
+with the five copies and clears of the encoder, and the report lists it as `PassKind::Copy` where it
+was recorded. It counts against `max_passes` as any pass does. It is a measure and not a barrier or a
+rule: Vulkan knows no such pass, and the copies are the same without one. In a command buffer it is
+one entry ahead of its copies with their number, so none can stay open; native
+records two timestamps for it where it is timed and nothing where it is not. Copies outside one are in
+no report. Passes, too, are timed from outside (`vkCmdWriteTimestamp` ahead of the render pass and
+after it), so a queue that times the ones times the others, and `TimestampSupport` answers for both.
+
+**What a time contains.** Both timestamps of any pass are written when all work before them is done
+(#80). Between the two are the work, the barrier before each copy, dispatch and render pass, the
+changes of layout of the textures they use, and the zeroing of what is read or written in part and was
+never written. A copy from a depth texture that was just drawn thus contains the end of that texture's
+compression, where the hardware has one. The change of layout after the copy is made by the next pass
+that uses the texture and counts there, or nowhere if that is not timed.
 
 `Device::memory_report` returns the bytes and number of the device's allocations, one for each
 buffer and texture. It is `None` on Null, which keeps `allocated_bytes`. What the driver allocates

@@ -520,7 +520,7 @@ bitflags::bitflags! {
         const TEXTURE_COMPRESSION_BC = 1;
         /// ASTC low dynamic range block compression.
         const TEXTURE_COMPRESSION_ASTC = 2;
-        /// GPU timestamps around render and compute passes for
+        /// GPU timestamps around render, compute and copy passes for
         /// [`Device::enable_pass_timing`](crate::Device::enable_pass_timing). Null accepts it
         /// for portable tests and reports [`PassTime::Unsupported`](crate::PassTime::Unsupported).
         const PASS_TIMESTAMPS = 16;

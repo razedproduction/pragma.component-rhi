@@ -510,6 +510,8 @@ pub(crate) enum Command {
         dst: TexelCopyTextureInfo,
         size: Extent3d,
     },
+    /// The next so many commands, all copies and clears, are one copy pass.
+    CopyPass(u32),
     RenderPass(RenderPassData),
     ComputePass(ComputePassData),
 }
@@ -522,6 +524,7 @@ impl Command {
             Self::CopyBufferToTexture { .. } => "copy_buffer_to_texture",
             Self::CopyTextureToBuffer { .. } => "copy_texture_to_buffer",
             Self::CopyTextureToTexture { .. } => "copy_texture_to_texture",
+            Self::CopyPass(_) => "begin_copy_pass",
             Self::RenderPass(_) => "begin_render_pass",
             Self::ComputePass(_) => "begin_compute_pass",
         }
@@ -910,6 +913,19 @@ impl CommandEncoder {
         }
     }
 
+    /// Begins a copy pass: copies and clears that are timed as one, beside the render and compute
+    /// passes. It ends when the returned [`CopyPass`] is dropped, and is for measuring only.
+    pub fn begin_copy_pass(&mut self) -> CopyPass<'_> {
+        let header = self.commands.len();
+        if self.reserve() {
+            self.commands.push(Command::CopyPass(0));
+        }
+        CopyPass {
+            encoder: self,
+            header,
+        }
+    }
+
     /// Finishes recording.
     ///
     /// ```
@@ -971,7 +987,8 @@ impl CommandBuffer {
         self.label.as_deref()
     }
 
-    /// The number of commands, a pass counting as one.
+    /// The number of commands, a render or compute pass counting as one. A copy pass counts as one
+    /// beside its copies.
     #[must_use]
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -1319,6 +1336,117 @@ impl Drop for ComputePass<'_> {
         let data = core::mem::take(&mut self.data);
         self.encoder.push(Command::ComputePass(data));
     }
+}
+
+/// Copies and clears that [`Device::enable_pass_timing`](crate::Device::enable_pass_timing) times
+/// as one pass, [`PassKind::Copy`](crate::PassKind::Copy); dropping it (or calling [`Self::end`])
+/// ends it.
+///
+/// It changes nothing about the copies: what they do, their rules, their errors and their order are
+/// those of the same calls on the [`CommandEncoder`]. Without timing it gives the GPU no command.
+/// [`PassTime::Measured`](crate::PassTime::Measured) says what its time contains.
+///
+/// ```
+/// # use pragma_rhi::*;
+/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// # device.enable_pass_timing(&PassTimingDescriptor::default())?;
+/// # let usage = BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+/// # let [from, to] = [0; 2].map(|_| device.create_buffer(&BufferDescriptor { label: None, size: 16, usage }).unwrap());
+/// let mut encoder = CommandEncoder::new(Some("frame"));
+/// let mut copies = encoder.begin_copy_pass();
+/// copies.copy_buffer_to_buffer(from, 0, to, 0, 8);
+/// copies.clear_buffer(to, 8, None);
+/// copies.end();
+/// encoder.begin_compute_pass(&ComputePassDescriptor::default()).end();
+/// let index = device.submit([encoder.finish()])?;
+/// device.wait(index)?;
+///
+/// let mut report = PassTimes::default();
+/// assert!(device.poll_pass_times(&mut report)?);
+/// let kinds: Vec<_> = report.passes().iter().map(|pass| (pass.pass, pass.kind)).collect();
+/// assert_eq!(kinds, [(0, PassKind::Copy), (1, PassKind::Compute)]);
+/// # Ok::<(), RhiError>(())
+/// ```
+///
+/// Passes do not nest: the encoder is borrowed until this one ends.
+///
+/// ```compile_fail,E0499
+/// # use pragma_rhi::*;
+/// let mut encoder = CommandEncoder::new(None);
+/// let copies = encoder.begin_copy_pass();
+/// encoder.begin_compute_pass(&ComputePassDescriptor::default()).end();
+/// copies.end();
+/// ```
+#[derive(Debug)]
+pub struct CopyPass<'e> {
+    encoder: &'e mut CommandEncoder,
+    /// The place of its `Command::CopyPass`.
+    header: usize,
+}
+
+impl CopyPass<'_> {
+    /// Counts what `record` adds. Counting here and not at the end leaves nothing open, whatever
+    /// becomes of the pass.
+    fn record(&mut self, record: impl FnOnce(&mut CommandEncoder)) {
+        let before = self.encoder.commands.len();
+        record(self.encoder);
+        if self.encoder.commands.len() != before
+            && let Some(Command::CopyPass(count)) = self.encoder.commands.get_mut(self.header)
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// [`CommandEncoder::copy_buffer_to_buffer`] in this pass.
+    pub fn copy_buffer_to_buffer(
+        &mut self,
+        src: Buffer,
+        src_offset: u64,
+        dst: Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        self.record(|e| e.copy_buffer_to_buffer(src, src_offset, dst, dst_offset, size));
+    }
+
+    /// [`CommandEncoder::clear_buffer`] in this pass.
+    pub fn clear_buffer(&mut self, buffer: Buffer, offset: u64, size: Option<u64>) {
+        self.record(|e| e.clear_buffer(buffer, offset, size));
+    }
+
+    /// [`CommandEncoder::copy_buffer_to_texture`] in this pass.
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        src: TexelCopyBufferInfo,
+        dst: TexelCopyTextureInfo,
+        size: Extent3d,
+    ) {
+        self.record(|e| e.copy_buffer_to_texture(src, dst, size));
+    }
+
+    /// [`CommandEncoder::copy_texture_to_buffer`] in this pass.
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        src: TexelCopyTextureInfo,
+        dst: TexelCopyBufferInfo,
+        size: Extent3d,
+    ) {
+        self.record(|e| e.copy_texture_to_buffer(src, dst, size));
+    }
+
+    /// [`CommandEncoder::copy_texture_to_texture`] in this pass.
+    pub fn copy_texture_to_texture(
+        &mut self,
+        src: TexelCopyTextureInfo,
+        dst: TexelCopyTextureInfo,
+        size: Extent3d,
+    ) {
+        self.record(|e| e.copy_texture_to_texture(src, dst, size));
+    }
+
+    /// Ends the pass (as dropping it does).
+    pub fn end(self) {}
 }
 
 #[cfg(test)]

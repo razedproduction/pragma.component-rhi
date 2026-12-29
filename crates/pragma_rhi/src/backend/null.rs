@@ -207,8 +207,8 @@ impl NullDevice {
             Op::CopyTextureToBuffer { src, dst, size } => self.texture_to_buffer(src, dst, *size),
             Op::CopyTextureToTexture { src, dst, size } => self.texture_to_texture(src, dst, *size),
             Op::RenderPass(index) => self.render_pass(batch.pass(*index)?),
-            // Shaders do not run on the null backend.
-            Op::ComputePass(_) => Ok(()),
+            // Shaders do not run on the null backend, and it times nothing.
+            Op::CopyPass(_) | Op::ComputePass(_) => Ok(()),
         }
     }
 

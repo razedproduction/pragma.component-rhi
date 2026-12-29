@@ -314,6 +314,8 @@ pub(crate) enum Op<'a> {
         dst: TexRegion<'a>,
         size: Extent3d,
     },
+    /// The next so many commands, all copies and clears, are one copy pass.
+    CopyPass(u32),
     /// The batch's render pass at this index in [`Batch::passes`]. Render passes keep
     /// their inline attachment out of `Op`, so a copy stays small (DECISIONS.md #52).
     RenderPass(u32),
@@ -1072,16 +1074,33 @@ fn native_record(
 ) -> Result<(), RhiError> {
     use pragma_rhi_vk::Command;
     let put = |d: &mut pragma_rhi_vk::Device, command| d.record(command);
+    // The timed copy pass that is open: the copies left in it, and its second timestamp.
+    let mut copies: Option<(u32, Command)> = None;
     for (position, batch, op) in batches
         .iter()
         .enumerate()
         .flat_map(|(position, b)| b.ops.iter().map(move |op| (position, b, op)))
     {
-        let timed = match (&mut timer, op) {
-            (Some(timer), Op::ComputePass(_) | Op::RenderPass(_)) => timer.begin(d, position)?,
+        let mut timed = match (&mut timer, op) {
+            (Some(timer), Op::ComputePass(_) | Op::RenderPass(_) | Op::CopyPass(_)) => {
+                timer.begin(d, position)?
+            }
             _ => None,
         };
+        if let Some((left, end)) = copies {
+            let left = left.saturating_sub(1);
+            copies = (left > 0).then_some((left, end));
+            timed = (left == 0).then_some(end);
+        }
         match op {
+            // Its first timestamp is recorded; the last of its copies is followed by the second.
+            Op::CopyPass(count) => {
+                if *count > 0
+                    && let Some(end) = timed.take()
+                {
+                    copies = Some((*count, end));
+                }
+            }
             Op::CopyBufferToBuffer {
                 src,
                 src_offset,

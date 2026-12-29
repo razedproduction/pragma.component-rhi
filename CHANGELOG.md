@@ -26,6 +26,8 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
   `RhiError::OutOfMemory`, which tells this crate's limit from a refusal of the driver (DECISIONS #100).
 - `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL`: whether a shader may read every texel of a read-only
   depth attachment (DECISIONS #102).
+- `CommandEncoder::begin_copy_pass` with `CopyPass`, and `PassKind::Copy`: the time of copies and
+  clears, beside the passes in `PassTimes` (DECISIONS #109).
 - Shaders: single samples of 2D multisampled textures, color and depth; `SV_DepthLessEqual` and
   `SV_DepthGreaterEqual`; `UnpackHalf2x16` and `PackHalf2x16`; the number of layers or cubes from
   `GetDimensions` (DECISIONS #95 to #98).

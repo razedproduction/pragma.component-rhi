@@ -1,12 +1,16 @@
-//! Per-pass GPU timestamps, submission CPU phases and device memory reports (DECISIONS.md #47).
+//! Per-pass GPU timestamps, copies included, submission CPU phases and device memory reports (DECISIONS.md #47).
 //!
 //! Pass timing is opt-in per device with [`Device::enable_pass_timing`]. Every later submission
-//! that finds a free report slot records the identity of each render and compute pass (its
+//! that finds a free report slot records the identity of each render, compute and copy pass (its
 //! command buffer and position), the CPU time of the submission's phases and, where the device
 //! measures timestamps, the GPU time between the pass's beginning and end. Reports are
 //! delivered without blocking, in submission order, by [`Device::poll_pass_times`] once the GPU
 //! has finished the submission. All storage is allocated when timing is enabled; a full ring
 //! skips a submission instead of growing.
+//!
+//! Copies and clears recorded straight into a [`CommandEncoder`](crate::CommandEncoder) are in no
+//! pass and in no report. [`CommandEncoder::begin_copy_pass`](crate::CommandEncoder::begin_copy_pass)
+//! gives those that matter a time (DECISIONS.md #109).
 //!
 //! A pass time is never an ambiguous zero: [`PassTime::Measured`] is a real measurement (zero
 //! included), [`PassTime::Unsupported`] says the device has no timestamps (Null and
@@ -73,7 +77,10 @@ pub enum TimestampSupport {
     /// No GPU timestamps: the Null device, adapters without timestamp
     /// queries, or a device created without [`DeviceFeatures::PASS_TIMESTAMPS`](crate::DeviceFeatures::PASS_TIMESTAMPS).
     Unsupported,
-    /// Timestamps are written at the beginning and end of every timed pass.
+    /// Timestamps are written at the beginning and end of every timed pass, copy passes among
+    /// them. There is no device that times some kinds of passes and not others: Vulkan lets a
+    /// queue write timestamps anywhere outside a render pass or nowhere, and that is where all of
+    /// them are written.
     Measured {
         /// Nanoseconds per timestamp tick, as the queue reports it.
         period_ns: f32,
@@ -88,6 +95,8 @@ pub enum PassKind {
     Render,
     /// A compute pass.
     Compute,
+    /// A [`CopyPass`](crate::CopyPass).
+    Copy,
 }
 
 /// The GPU time of one pass.
@@ -96,6 +105,15 @@ pub enum PassKind {
 pub enum PassTime {
     /// The time between the timestamps written at the pass's beginning and end. Zero is a valid
     /// measurement of a pass shorter than one tick.
+    ///
+    /// Both are written when all work before them is done. So the time holds no end of an earlier
+    /// pass, but it holds the barriers recorded between the two: the one before each copy, and
+    /// ahead of each render pass, dispatch or copy the changes of layout of the textures it uses,
+    /// with what they cost the hardware, such as decompressing depth. What was never written and
+    /// is read, or written in part, is zeroed first, and that counts too, once. The change back,
+    /// say from the target of a copy to a texture that a shader reads, belongs to the next pass
+    /// that uses the texture; if nothing in the submission does, or it is not in a timed pass, it
+    /// is in no time. For the whole price of a copy, compare the passes after it as well.
     Measured(Duration),
     /// The device has no timestamps ([`TimestampSupport::Unsupported`]); nothing was measured.
     /// The Null device always reports this, never a synthetic zero.
@@ -114,9 +132,10 @@ pub enum PassTime {
 pub struct PassTiming {
     /// The position of the pass's command buffer in the submitted slice, from 0.
     pub buffer: u32,
-    /// The position of the pass among the passes of its command buffer, from 0.
+    /// The position of the pass among the passes of its command buffer, copy passes included,
+    /// from 0.
     pub pass: u32,
-    /// Render or compute.
+    /// Render, compute or copy.
     pub kind: PassKind,
     /// The measured time, or why there is none.
     pub time: PassTime,
@@ -430,6 +449,7 @@ impl Timing {
                 let kind = match op {
                     Op::RenderPass(_) => PassKind::Render,
                     Op::ComputePass(_) => PassKind::Compute,
+                    Op::CopyPass(_) => PassKind::Copy,
                     _ => continue,
                 };
                 if room && report.passes.len() < max {

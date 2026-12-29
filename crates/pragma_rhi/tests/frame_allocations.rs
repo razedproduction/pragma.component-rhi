@@ -89,6 +89,43 @@ fn warm_frame_allocations(draws: u32) -> Result<usize, pragma_rhi::RhiError> {
     Ok(calls / 64)
 }
 
+/// Heap calls per warm Null frame of eight copies, all in one copy pass or none of them.
+fn warm_copy_allocations(in_a_pass: bool, timed: bool) -> Result<usize, pragma_rhi::RhiError> {
+    use pragma_rhi::{BufferDescriptor, BufferUsages, CommandEncoder, PassTimes};
+    let mut device = common::null_device();
+    if timed {
+        device.enable_pass_timing(&pragma_rhi::PassTimingDescriptor::default())?;
+    }
+    let usage = BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+    let mut buffer = || {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage,
+        })
+    };
+    let (from, to) = (buffer()?, buffer()?);
+    let mut encoder = CommandEncoder::new(None);
+    if in_a_pass {
+        let mut copies = encoder.begin_copy_pass();
+        (0..8).for_each(|_| copies.copy_buffer_to_buffer(from, 0, to, 0, 16));
+    } else {
+        (0..8).for_each(|_| encoder.copy_buffer_to_buffer(from, 0, to, 0, 16));
+    }
+    let buffers = [encoder.finish()];
+    let mut report = PassTimes::default();
+    let mut frame = || -> Result<(), pragma_rhi::RhiError> {
+        let index = device.submit_ref(&buffers)?;
+        device.wait(index)?;
+        device.poll_pass_times(&mut report).map(drop)
+    };
+    // Every slot of the ring trades its storage with the report once.
+    (0..16).try_for_each(|_| frame())?;
+    let (result, calls, _) = measure(|| (0..64).try_for_each(|_| frame()));
+    result?;
+    Ok(calls)
+}
+
 /// One test: another test thread releasing memory or allocating during a window would
 /// disturb the global meter.
 #[test]
@@ -102,5 +139,10 @@ fn a_warm_frame_allocates_nothing() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("warm Null frame heap calls: clear pass {clear}, 1000 draws {draws}");
     assert_eq!(clear, 0);
     assert!(draws <= 13, "{draws} heap calls per frame of 1000 draws");
+    // A copy pass takes none, timed or not.
+    let plain = warm_copy_allocations(false, false)?;
+    for timed in [false, true] {
+        assert_eq!(warm_copy_allocations(true, timed)?, plain, "timed: {timed}");
+    }
     Ok(())
 }

@@ -311,7 +311,7 @@ pub use binding::{
 };
 pub use commands::{
     COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT, Color, CommandBuffer, CommandEncoder,
-    ComputePass, ComputePassDescriptor, LoadOp, Operations, Origin3d, RenderPass,
+    ComputePass, ComputePassDescriptor, CopyPass, LoadOp, Operations, Origin3d, RenderPass,
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp,
     TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
 };

@@ -3112,6 +3112,43 @@ python tools/native_tests.py --driver "" --jobs 1
 cargo test -p pragma_rhi_vk --lib -- --ignored --nocapture no_guard_reads
 ```
 
+### Times of copies: review — 2026-12-29
+
+Asked for by the renderer, which begins to copy parts of depth textures in each frame.
+
+- [x] `CommandEncoder::begin_copy_pass`, `CopyPass`, `PassKind::Copy` (#109). Additive.
+- [x] Null and native run the same checks in `tests/timing.rs`: kinds and positions among render and
+  compute passes in two command buffers after an upload; room for 8, 7, 2 and 1 of 8 passes; equal
+  results and errors with and without a copy pass, with and without `end`; loss of the device with a report
+  outstanding, then a new device.
+- [x] Native, with synchronization validation silent: every timed pass is `Measured`, copies that move
+  something are not zero, and nothing is measured without the feature.
+- [x] `native_copy_passes_add_two_commands_when_timed`: at the 262,144 commands that a submission
+  holds, three copy passes add none without timing, and four, no less and no more, where two of them
+  are timed.
+- [x] `frame_allocations`: a copy pass allocates nothing in a warm frame, timed or not.
+
+**Gaps.** lavapipe runs on the processor: its times prove that the queries are written and read, not
+what a copy or a change of layout costs on a card. Whether the driver of the GTX 650 writes the second
+timestamp only after the copy is what the last command below shows by its numbers.
+
+**What the renderer does.** Copies go through `encoder.begin_copy_pass()` instead of the encoder. The
+pass shows up in `PassTimes::passes` and moves the positions of the passes after it by one, and
+`max_passes` has to have room for it. Code that matches `PassKind` already has an arm for others.
+
+**Acceptance on the GTX 650**, in PowerShell:
+
+```powershell
+$env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
+cargo test -p pragma_rhi --all-features --test timing -- --include-ignored --test-threads=1
+Remove-Item Env:VK_INSTANCE_LAYERS
+cargo test --release -p pragma_rhi --all-features --test timing -- --ignored --nocapture native_measures_copy_passes
+```
+
+The second prints the times of render, copy (a quarter of a 256² depth texture, 1 MiB from buffer to
+buffer and a clear of 1 MiB), compute (empty) and copy (empty), for each number of passes with room.
+The copy should stand out from the empty ones.
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
