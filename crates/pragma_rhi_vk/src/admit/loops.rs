@@ -438,6 +438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
     fn loops_that_count_end() {
         for body in [
             "for (; i < 4u; i++) { w[i] = 1u; }",
@@ -465,6 +466,7 @@ mod tests {
 
     /// Each breaks one condition of the proof.
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
     fn what_may_not_end_is_counted() {
         for (body, broken) in [
             // The counter.

@@ -1132,6 +1132,7 @@ fn guarded_loads_of_samples_are_valid() {
 /// Where the device checks ranges, only an index into a runtime-sized array of a read-only
 /// storage buffer goes bare. The device does not see the end of anything else (DECISIONS.md #106).
 #[test]
+#[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
 fn a_device_that_checks_ranges_gets_bare_arrays() {
     let globals = "struct S { v: vec4u, m: mat4x4f, a: array<vec4u, 4> }
          struct T { head: u32, tail: array<S> }
