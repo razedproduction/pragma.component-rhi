@@ -482,6 +482,10 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
     let words = stripped.as_deref().unwrap_or(words);
     let compared = screen::ordered_comparisons(words);
     let words = compared.as_deref().unwrap_or(words);
+    let loads = screen::texel_loads(words)?;
+    let words = loads.as_deref().unwrap_or(words);
+    let depths = screen::depth_reads(words)?;
+    let words = depths.as_deref().unwrap_or(words);
     let mut module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
         .parse()
         .map_err(|err| match err {
@@ -493,6 +497,7 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
             },
         })?;
     name_layer_counts(&mut module);
+    keep_gathered_depths(&mut module);
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         // A bound on the written depth and `UnpackHalf2x16` need no feature of a device.
@@ -510,6 +515,43 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
     }
     let entries = reflect(&module, &info)?;
     Ok(Read { module, entries })
+}
+
+/// Takes four gathered depths for what they are.
+///
+/// Every other read of a depth texture is one number in naga, which its reader (30.0.1) makes a
+/// vector of four. It does so with the four of a gather, too, which is no valid expression.
+fn keep_gathered_depths(module: &mut naga::Module) {
+    use naga::SwizzleComponent as C;
+    let functions = module.functions.iter_mut().map(|(_, function)| function);
+    let entries = module.entry_points.iter_mut().map(|e| &mut e.function);
+    for function in functions.chain(entries) {
+        let gathered: Vec<_> = function
+            .expressions
+            .iter()
+            .filter_map(|(at, expression)| {
+                let naga::Expression::Splat { value, .. } = *expression else {
+                    return None;
+                };
+                matches!(
+                    function.expressions.try_get(value),
+                    Ok(naga::Expression::ImageSample {
+                        gather: Some(_),
+                        ..
+                    })
+                )
+                .then_some((at, value))
+            })
+            .collect();
+        for (at, vector) in gathered {
+            // The handle comes from this arena, which keeps its length.
+            *function.expressions.get_mut(at) = naga::Expression::Swizzle {
+                size: naga::VectorSize::Quad,
+                vector,
+                pattern: [C::X, C::Y, C::Z, C::W],
+            };
+        }
+    }
 }
 
 /// Names the number of layers in the size of an array of textures.

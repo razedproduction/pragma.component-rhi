@@ -1,5 +1,6 @@
 //! What shaders may do since the renderer asked for it: read single samples (DECISIONS.md #95),
-//! bound the depth they write (#96), unpack halves (#97) and ask an array for its layers (#98).
+//! bound the depth they write (#96), unpack halves (#97), ask an array for its layers (#98), and read
+//! a depth texture that they also compare with (#110).
 //! The shaders are Slang's. Null runs the same programs without executing a shader.
 #![forbid(unsafe_code)]
 #![allow(
@@ -21,6 +22,12 @@ macro_rules! shader {
         (
             $name,
             include_bytes!(concat!("shaders/reads/", $name, ".spv")) as &[u8],
+        )
+    };
+    (shadows $name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("shaders/shadows/", $name, ".spv")) as &[u8],
         )
     };
 }
@@ -650,6 +657,385 @@ fn counts_layers(provider: Provider) -> Result {
     Ok(())
 }
 
+/// The width and height of the shadow map and of what it is drawn to.
+const MAP: usize = 8;
+/// The depth of a texel of its first level, in an order that is no slope.
+fn map_depth(x: usize, y: usize) -> f32 {
+    ((x * 5 + y * 11) % 64) as f32 / 64.0
+}
+/// The depth of its other levels, 1 to 3.
+fn level_depth(level: usize) -> f32 {
+    level as f32 / 16.0
+}
+fn map_color(x: usize, y: usize) -> [u8; 4] {
+    [0, (x * 30) as u8, (y * 30) as u8, 255]
+}
+
+struct Shadows {
+    map: TextureView,
+    color: TextureView,
+    compare: Sampler,
+    point: Sampler,
+}
+
+impl Shadows {
+    /// A shadow map drawn by a pass, and a texture of colors.
+    fn new(b: &mut Bench) -> Result<Self> {
+        let side = MAP as u32;
+        let size = Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        };
+        let texture = b.device.create_texture(&TextureDescriptor {
+            size,
+            mip_level_count: 4,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            ..TextureDescriptor::default()
+        })?;
+        let writer = b.module(&wgsl::spirv(
+            "@fragment fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {
+                let p = vec2u(at.xy);
+                return f32((p.x * 5 + p.y * 11) % 64) / 64.0;
+            }",
+        ))?;
+        let cover = b.slang(shader!(shadows "cover"))?;
+        let pipeline = b.device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: b.empty,
+            vertex: VertexState {
+                module: cover.0,
+                entry_point: Some(cover.1),
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::Always,
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: writer,
+                entry_point: Some("fs"),
+                targets: &[],
+            }),
+        })?;
+        let mut e = CommandEncoder::new(None);
+        for level in 0..4 {
+            let view = b.device.create_texture_view(
+                texture,
+                &TextureViewDescriptor {
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..TextureViewDescriptor::default()
+                },
+            )?;
+            let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(Operations::clear(level_depth(level as usize))),
+                    stencil_ops: None,
+                }),
+                ..RenderPassDescriptor::default()
+            });
+            if level == 0 {
+                pass.set_pipeline(pipeline);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        b.device.submit([e.finish()])?;
+
+        let colors = b.device.create_texture(&TextureDescriptor {
+            size,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            ..TextureDescriptor::default()
+        })?;
+        let texels: Vec<_> = (0..MAP * MAP)
+            .flat_map(|i| map_color(i % MAP, i / MAP))
+            .collect();
+        b.device.upload_texture(
+            TexelCopyTextureInfo::new(colors),
+            &texels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(MAP as u32 * 4),
+                rows_per_image: None,
+            },
+            size,
+        )?;
+        let whole = TextureViewDescriptor::default();
+        Ok(Self {
+            map: b.device.create_texture_view(texture, &whole)?,
+            color: b.device.create_texture_view(colors, &whole)?,
+            compare: b.device.create_sampler(&SamplerDescriptor {
+                compare: Some(CompareFunction::LessEqual),
+                ..SamplerDescriptor::default()
+            })?,
+            point: b.device.create_sampler(&SamplerDescriptor::default())?,
+        })
+    }
+
+    /// What `soft` and `ways` read. `map` is one depth texture for reading and comparing.
+    fn entries(&self) -> Vec<(u32, BindingType, BindingResource)> {
+        let sampler = |ty, sampler| (BindingType::Sampler(ty), BindingResource::Sampler(sampler));
+        let compare = sampler(SamplerBindingType::Comparison, self.compare);
+        let point = sampler(SamplerBindingType::NonFiltering, self.point);
+        vec![
+            (
+                0,
+                depth_of(TextureViewDimension::D2),
+                BindingResource::TextureView(self.map),
+            ),
+            (1, compare.0, compare.1),
+            (2, point.0, point.1),
+            (3, samples(false), BindingResource::TextureView(self.color)),
+        ]
+    }
+}
+
+const fn depth_of(view_dimension: TextureViewDimension) -> BindingType {
+    BindingType::Texture {
+        sample_type: TextureSampleType::Depth,
+        view_dimension,
+        multisampled: false,
+    }
+}
+
+/// A picture of a shadow whose shader searches the map for casters and compares with it.
+fn draws_soft_shadows(provider: Provider) -> Result {
+    let mut b = Bench::new(provider)?;
+    let shadows = Shadows::new(&mut b)?;
+    let (layout, group) = b.bind(ShaderStages::FRAGMENT, &shadows.entries())?;
+    let format = TextureFormat::Rgba32Float;
+    let size = Extent3d {
+        width: MAP as u32,
+        height: MAP as u32,
+        depth_or_array_layers: 1,
+    };
+    let target = b.device.create_texture(&TextureDescriptor {
+        size,
+        format,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ..TextureDescriptor::default()
+    })?;
+    let view = b
+        .device
+        .create_texture_view(target, &TextureViewDescriptor::default())?;
+    let (vs, fs) = (
+        b.slang(shader!(shadows "cover"))?,
+        b.slang(shader!(shadows "soft"))?,
+    );
+    let single = MultisampleState::default();
+    let pipeline = b.pipeline(layout, vs, fs, format, None, single)?;
+    let mut e = CommandEncoder::new(None);
+    {
+        let clear = RenderPassColorAttachment::clear(view, Color::default());
+        let mut pass = e.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(clear)],
+            ..RenderPassDescriptor::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    b.device.submit([e.finish()])?;
+    let bytes = b
+        .device
+        .read_texture(TexelCopyTextureInfo::new(target), size)?;
+    if b.native {
+        let numbers = bytes.as_chunks().0.iter().map(|w| f32::from_le_bytes(*w));
+        let numbers: Vec<_> = numbers.collect();
+        for (i, texel) in numbers.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % MAP, i / MAP);
+            let around = |v: usize| v.saturating_sub(1)..=(v + 1).min(MAP - 1);
+            let casters = around(y).flat_map(|y| around(x).map(move |x| map_depth(x, y)));
+            let nearest = casters.fold(1.0, f32::min);
+            let lit = if 0.5 <= map_depth(x, y) { 1.0 } else { 0.0 };
+            let green = f32::from(map_color(x, y)[1]) / 255.0;
+            let want = [lit, nearest, map_depth(x, y), green];
+            assert!(near(*texel, want), "{x} {y}: {texel:?} not {want:?}");
+        }
+    }
+
+    // The layout has to say depth: another texture cannot be compared with.
+    let mut entries = shadows.entries();
+    entries[0].1 = samples(false);
+    let (layout, _) = b.bind(ShaderStages::FRAGMENT, &entries)?;
+    let result = b.pipeline(layout, vs, fs, format, None, single);
+    assert!(
+        matches!(result, Err(RhiError::ShaderInterface { .. })),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// Every way to read a texture that the same shader compares with.
+fn reads_what_it_compares(provider: Provider) -> Result {
+    let mut b = Bench::new(provider)?;
+    let shadows = Shadows::new(&mut b)?;
+    let output = b.buffer(&[0; MAP * 64])?;
+    let mut entries = shadows.entries();
+    entries.push((4, storage(false), whole(output)));
+    b.compute(shader!(shadows "ways"), &entries, 1)?;
+    let is = b.floats(output, MAP * 4)?;
+    if !b.native {
+        return Ok(());
+    }
+    let y = 3;
+    for (x, rows) in is.as_chunks::<4>().0.iter().enumerate() {
+        let here = map_depth(x, y);
+        let level = x % 4;
+        let of_level = if level == 0 { here } else { level_depth(level) };
+        assert!(
+            near(rows[0], [here, here, of_level, here]),
+            "{x}: {:?} not {here} and {of_level}",
+            rows[0]
+        );
+        // Which of the four a texel's center gathers is a matter of rounding: some 2 by 2 texels
+        // with this one, in the order of the API.
+        let found = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+            .into_iter()
+            .any(|(right, below)| {
+                let at = |x: usize, y: usize| {
+                    map_depth(x.saturating_sub(1).min(MAP - 1), y.saturating_sub(1))
+                };
+                let (left, above) = (right, below);
+                let four = [
+                    at(left, above + 1),
+                    at(left + 1, above + 1),
+                    at(left + 1, above),
+                    at(left, above),
+                ];
+                let lit = four.map(|depth| if 0.5 <= depth { 1.0 } else { 0.0 });
+                near(rows[1], four) && near(rows[2], lit)
+            });
+        assert!(found, "{x}: {:?} {:?}", rows[1], rows[2]);
+        let lit = if 0.5 <= here { 1.0 } else { 0.0 };
+        let blue = f32::from(map_color(x, y)[2]) / 255.0;
+        // The last is the texel to the left, which the first column has not.
+        let left = x.checked_sub(1).map_or(rows[3][3], |x| map_depth(x, y));
+        assert!(near(rows[3], [lit, blue, 4.0, left]), "{x}: {:?}", rows[3]);
+    }
+    Ok(())
+}
+
+/// Arrays and cubes, and all four components of a read: a depth is `(d, 0, 0, 1)`.
+fn reads_shapes_it_compares(provider: Provider) -> Result {
+    let mut b = Bench::new(provider)?;
+    let shadows = Shadows::new(&mut b)?;
+    let texture = b.device.create_texture(&TextureDescriptor {
+        size: Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 6,
+        },
+        format: TextureFormat::Depth32Float,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        ..TextureDescriptor::default()
+    })?;
+    let mut e = CommandEncoder::new(None);
+    for layer in 0..6u32 {
+        let view = b.device.create_texture_view(
+            texture,
+            &TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..TextureViewDescriptor::default()
+            },
+        )?;
+        e.begin_render_pass(&RenderPassDescriptor {
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(Operations::clear((layer + 5) as f32 / 16.0)),
+                stencil_ops: None,
+            }),
+            ..RenderPassDescriptor::default()
+        });
+    }
+    b.device.submit([e.finish()])?;
+    let mut view = |dimension| {
+        b.device.create_texture_view(
+            texture,
+            &TextureViewDescriptor {
+                dimension: Some(dimension),
+                ..TextureViewDescriptor::default()
+            },
+        )
+    };
+    let (array, cube) = (TextureViewDimension::D2Array, TextureViewDimension::Cube);
+    let (layers, faces) = (view(array)?, view(cube)?);
+    let output = b.buffer(&[0; 48])?;
+    let samplers = &shadows.entries()[1..3];
+    let entries = [
+        samplers[0],
+        samplers[1],
+        (4, storage(false), whole(output)),
+        (5, depth_of(array), BindingResource::TextureView(layers)),
+        (6, depth_of(cube), BindingResource::TextureView(faces)),
+    ];
+    b.compute(shader!(shadows "shapes"), &entries, 1)?;
+    let is = b.floats(output, 3)?;
+    if b.native {
+        let second = [6.0 / 16.0, 0.0, 0.0, 1.0];
+        // The first face is at 5/16 and the second at 6/16, both nearer than one half.
+        let want = [second, second, [0.0, 0.0, 5.0 / 16.0, 6.0 / 16.0]];
+        for (is, want) in is.iter().zip(want) {
+            assert!(near(*is, want), "{is:?} not {want:?}");
+        }
+    }
+
+    // Loads with an offset, of a texture that is only read, of a layer, and of the map.
+    let mut entries = shadows.entries();
+    entries.push((4, storage(false), whole(output)));
+    let mut only_read = depth_of(array);
+    if let BindingType::Texture { sample_type, .. } = &mut only_read {
+        *sample_type = TextureSampleType::Float { filterable: false };
+    }
+    entries.push((5, only_read, BindingResource::TextureView(layers)));
+    b.compute(shader!(shadows "beside"), &entries, 1)?;
+    let is = b.floats(output, 3)?;
+    if b.native {
+        let color = map_color(5, 2).map(|v| f32::from(v) / 255.0);
+        let map = [map_depth(0, 7); 4];
+        let want = [color, [9.0 / 16.0, 0.0, 0.0, 1.0], map];
+        for (is, want) in is.iter().zip(want) {
+            assert!(near(*is, want), "{is:?} not {want:?}");
+        }
+    }
+    Ok(())
+}
+
+/// What the translation cannot say of such a texture is refused by name, not guessed.
+fn refuses_what_it_cannot_say(provider: Provider) -> Result {
+    let mut b = Bench::new(provider)?;
+    for entry in [
+        shader!(shadows "between"),
+        shader!(shadows "alpha"),
+        shader!(shadows "bias"),
+        shader!(shadows "level"),
+    ] {
+        let error = b.slang(entry).err().ok_or("accepted")?;
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(RhiError::ShaderRejected {
+                    rule: "depth-texture",
+                    ..
+                })
+            ),
+            "{}: {error}",
+            entry.0
+        );
+    }
+    Ok(())
+}
+
 macro_rules! providers {
     ($($null:ident, $native:ident: $program:ident;)*) => {$(
         #[test]
@@ -669,4 +1055,8 @@ providers! {
     depth_null, depth_native: bounds_depth;
     halves_null, halves_native: unpacks_halves;
     layers_null, layers_native: counts_layers;
+    soft_null, soft_native: draws_soft_shadows;
+    ways_null, ways_native: reads_what_it_compares;
+    shapes_null, shapes_native: reads_shapes_it_compares;
+    unsaid_null, unsaid_native: refuses_what_it_cannot_say;
 }

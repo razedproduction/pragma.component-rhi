@@ -30,7 +30,8 @@ void compare_layers()
     output[1] = depth_layers.SampleCmpLevelZero(compare, float3(0.5, 0.5, 1), 0.6);
 }
 
-// naga types a compared texture as depth, whose texels are scalars, and then reads a vector.
+// naga types a compared texture as depth, whose texels are scalars, and then reads a vector:
+// the facade declares it as depth first (#110).
 [shader("compute")] [numthreads(1, 1, 1)]
 void compare_and_read()
 {
@@ -52,7 +53,8 @@ void read_layers(uint3 id : SV_DispatchThreadID)
     output[1] = layers.Load(int4(int2(id.xy), 2, 0)).x;
 }
 
-// naga expects the module to have the type int2, which constant coordinates do not give it.
+// naga expects the module to have the type int2, which constant coordinates do not give it:
+// the facade adds the type (#111).
 [shader("compute")] [numthreads(1, 1, 1)]
 void read_layers_constant()
 {

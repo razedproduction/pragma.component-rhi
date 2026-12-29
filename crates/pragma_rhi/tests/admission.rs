@@ -763,21 +763,11 @@ fn small(d: &mut Device, format: TextureFormat, layers: u32) -> Result<Texture> 
     Ok(texture)
 }
 
-/// Depth textures, comparison samplers, cube and array textures: which are accepted, and what
-/// they read. The two that are not are refused by naga's front end, on every provider.
+/// Depth textures, comparison samplers, cube and array textures: what they read.
 #[allow(clippy::too_many_lines)]
 fn texture_kinds(provider: Provider) -> Result {
     use TextureViewDimension as V;
     let mut d = device(provider)?;
-    let blocked = shaders!("kinds":
-        "compare_and_read" "Invalid access into expression",
-        "read_layers_constant" "translator-panic",
-    );
-    for (name, bytes, expected) in blocked {
-        let found = rule(spirv(&mut d, &words(bytes)));
-        assert!(found.contains(expected), "{name}: {found}");
-    }
-
     let depth = small(&mut d, TextureFormat::Depth32Float, 2)?;
     let color = small(&mut d, TextureFormat::Rgba8Unorm, 6)?;
     let nearest = d.create_sampler(&SamplerDescriptor::default())?;
@@ -802,14 +792,18 @@ fn texture_kinds(provider: Provider) -> Result {
         (6, V::D2Array, depth, 2),
     ];
     let float = TextureSampleType::Float { filterable: false };
+    // What a shader does not write stays as the buffer was made.
+    let kept = f32::from_bits(0xcdcd_cdcd);
     // The red of layer `n` is `n / 255`.
     let red = |n: f32| n / 255.0;
     let cases = shaders!("kinds":
         "read_depth" (3, float, false, [0.5, 0.5]),
         "compare_depth" (3, TextureSampleType::Depth, true, [1.0, 0.0]),
         "compare_layers" (6, TextureSampleType::Depth, true, [0.0, 1.0]),
+        "compare_and_read" (3, TextureSampleType::Depth, true, [1.0, 0.5]),
         "read_cube" (4, float, false, [red(0.0), red(5.0)]),
         "read_layers" (5, float, false, [red(1.0), red(2.0)]),
+        "read_layers_constant" (5, float, false, [red(2.0), kept]),
     );
     for (name, bytes, (binding, sample_type, compares, expected)) in cases {
         let output = buffer(&mut d, BufferUsages::STORAGE, &[0xcd; 8])?;
