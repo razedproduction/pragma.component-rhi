@@ -410,7 +410,7 @@ impl Adapter {
     /// The cheapest guard for read-only storage buffers that is safe on this adapter, like
     /// [`Self::image_load_guard`].
     pub fn buffer_guard(&self) -> crate::BufferGuard {
-        if self.checks_ranges() && !crate::speed::on("buffers-clamped") {
+        if self.robust_buffers {
             crate::BufferGuard::Device
         } else {
             crate::BufferGuard::Clamp
@@ -419,17 +419,6 @@ impl Adapter {
     /// Both guards, for [`AdmittedModule::with_guards`](crate::AdmittedModule::with_guards).
     pub fn guards(&self) -> crate::Guards {
         crate::Guards::new(self.image_load_guard(), self.buffer_guard())
-    }
-    /// The switch measures the weaker feature, which every device has, in place of the other.
-    fn checks_ranges(&self) -> bool {
-        self.robust_buffers || crate::speed::on("robust-access-1")
-    }
-    /// Whether the device is made with `robustBufferAccess2`.
-    fn takes_robust_buffers(&self) -> bool {
-        self.robust_buffers
-            && !["robust-access-1", "buffers-clamped", "no-robust-access"]
-                .into_iter()
-                .any(crate::speed::on)
     }
     /// The block-compressed families this adapter can enable for textures.
     pub fn compression(&self) -> texture::Compression {
@@ -516,7 +505,7 @@ impl Adapter {
             .independent_blend(self.independent_blend)
             .depth_bias_clamp(self.bias_clamp)
             // Defense in depth for the reviewed kernels' own bounds guards (#53).
-            .robust_buffer_access(self.robust && !crate::speed::on("no-robust-access"));
+            .robust_buffer_access(self.robust);
         let mut images =
             vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
         let mut extensions = Vec::with_capacity(5);
@@ -528,7 +517,7 @@ impl Adapter {
         }
         let mut buffers =
             vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
-        if self.takes_robust_buffers() {
+        if self.robust_buffers {
             extensions.push(ash::ext::robustness2::NAME.as_ptr());
         }
         if let Some(name) = self.store_none {
@@ -546,7 +535,7 @@ impl Adapter {
         if self.robust_images {
             info = info.push_next(&mut images);
         }
-        if self.takes_robust_buffers() {
+        if self.robust_buffers {
             info = info.push_next(&mut buffers);
         }
         // Until the functions of the device are loaded; a failure below drops the device.
@@ -605,23 +594,16 @@ impl Adapter {
             d.slots.push(Slot {
                 pool,
                 cmd: vk::CommandBuffer::null(),
-                #[cfg(pragma_speed)]
-                late: vk::CommandBuffer::null(),
                 until: 0,
             });
             #[cfg(test)]
             fault(Fault::Pool)?;
             let alloc = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
-                .command_buffer_count(if cfg!(pragma_speed) { 2 } else { 1 });
-            // SAFETY: exclusive new pool, its primary buffers, freed with it.
+                .command_buffer_count(1);
+            // SAFETY: exclusive new pool, one primary buffer, freed with its pool.
             let cmds = unsafe { d.raw.allocate_command_buffers(&alloc) }?;
             d.slots.last_mut().ok_or(Error::Invalid)?.cmd = *cmds.first().ok_or(Error::Invalid)?;
-            #[cfg(pragma_speed)]
-            {
-                d.slots.last_mut().ok_or(Error::Invalid)?.late =
-                    *cmds.last().ok_or(Error::Invalid)?;
-            }
         }
         Ok(d)
     }
@@ -630,9 +612,6 @@ impl Adapter {
 struct Slot {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
-    /// What a stream records from its first use of a swapchain image on, for `late-wait`.
-    #[cfg(pragma_speed)]
-    late: vk::CommandBuffer,
     until: u64,
 }
 struct Buffer {
@@ -647,9 +626,6 @@ struct Buffer {
     usage: vk::BufferUsageFlags,
     home: staging::Home,
     waiting: staging::Waiting,
-    /// Where the memory is mapped, once it is: for the switch `stay-mapped` alone.
-    #[cfg(pragma_speed)]
-    mapped: std::sync::atomic::AtomicUsize,
 }
 
 /// A four-byte aligned copy or zero fill. IDs come from [Device::allocate].
@@ -893,21 +869,8 @@ impl Buffer {
         let ranges = [self.mapped_range()];
         // SAFETY: dedicated host-visible allocation. Caller holds exclusive device
         // access after its last GPU use. No other mapping or outstanding CPU slice.
-        let map =
-            || unsafe { d.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
-        #[cfg(not(pragma_speed))]
-        let mut p = map()?;
-        #[cfg(pragma_speed)]
-        let mut p = match self.mapped.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => map()?,
-            address => std::ptr::with_exposed_provenance_mut(address),
-        };
-        #[cfg(pragma_speed)]
-        if crate::speed::on("stay-mapped") {
-            // Freeing the memory unmaps it.
-            self.mapped
-                .store(p.expose_provenance(), std::sync::atomic::Ordering::Relaxed);
-        }
+        let mut p =
+            unsafe { d.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         let result = synchronize(
             &mut p,
             mode,
@@ -940,10 +903,8 @@ impl Buffer {
                 })
             },
         );
-        if !crate::speed::on("stay-mapped") {
-            // SAFETY: successful map paired on both success and driver error, no escaped slices.
-            unsafe { d.unmap_memory(self.memory) };
-        }
+        // SAFETY: successful map paired on both success and driver error, no escaped slices.
+        unsafe { d.unmap_memory(self.memory) };
         result
     }
 }
@@ -1084,8 +1045,6 @@ impl Device {
                 cached: false,
             },
             waiting: Default::default(),
-            #[cfg(pragma_speed)]
-            mapped: Default::default(),
         };
         let init = (|| {
             // SAFETY: newly created unbound buffer from this device.
@@ -1650,8 +1609,6 @@ mod tests {
                 cached: false,
             },
             waiting: Default::default(),
-            #[cfg(pragma_speed)]
-            mapped: Default::default(),
         };
         // Even a partial access uses whole atoms, including the final short one.
         let range = b.mapped_range();

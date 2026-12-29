@@ -1,42 +1,12 @@
 //! Switches for measurements, one thing at a time (`docs/speed.md`, `tools/speed.py`).
 //!
 //! They exist only in a build with `--cfg pragma_speed`, which no user makes. There the variable
-//! `PRAGMA_SPEED` names those that are on, with commas between them. Some take a protection
-//! away: such a build is for shaders and programs one trusts. In every other build each switch
-//! is a constant `false`.
+//! `PRAGMA_SPEED` names those that are on, with commas between them. In every other
+//! build each switch is a constant `false`.
 
 /// Every switch.
 #[cfg(pragma_speed)]
-pub(crate) const NAMES: &[&str] = &[
-    "raw-split",
-    "no-convert-clamp",
-    "n-clamp",
-    "s-clamp",
-    "plain-switch",
-    "matrix-rows",
-    "one-function",
-    "phis",
-    "no-robust-access",
-    "no-loop-bound",
-    "every-loop-counted",
-    "every-conversion-guarded",
-    "proofs-without-nclamp",
-    "no-buffer-clamp",
-    "buffers-clamped",
-    "robust-access-1",
-    "no-index-clamp",
-    "no-load-guard",
-    "no-nan-test",
-    "no-shift-mask",
-    "no-division-test",
-    "no-depth-clamp",
-    "merged-barriers",
-    "typed-barriers",
-    "dedicated-targets",
-    "late-wait",
-    "clears-forget",
-    "stay-mapped",
-];
+pub(crate) const NAMES: &[&str] = &["every-conversion-guarded", "proofs-without-nclamp"];
 
 /// Whether the switch `name` is on.
 #[cfg(pragma_speed)]

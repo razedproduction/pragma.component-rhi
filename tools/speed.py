@@ -7,7 +7,7 @@ Builds the renderer's `frame_budget` against this checkout with `--cfg pragma_sp
 directory of its own, and puts the renderer's Cargo.lock back. Then runs each scene without a
 switch and with each one, forwards and then backwards, and prints the medians of both runs, the
 change against the mean of the plain runs, and whether the last picture is the same. Without
-names all switches but the idle ones are run; `a+b` runs two at once. What follows `--` goes to the
+names all switches are run; `a+b` runs two at once. What follows `--` goes to the
 program; with `--passes` there, the times of each pass are printed too.
 """
 
@@ -20,15 +20,13 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = "https://github.com/razedproduction/pragma.component-rhi"
-# They leave the renderer's shaders as they are after optimization, so they run only by name.
-IDLE = {"no-convert-clamp", "n-clamp", "s-clamp", "plain-switch", "matrix-rows", "one-function", "phis",
-        "no-index-clamp", "no-shift-mask", "no-division-test", "no-depth-clamp"}
 WANTED = ("GPU passes", "of it record", "frame to frame")
 
 
 def switches():
     text = (ROOT / "crates/pragma_rhi_vk/src/speed.rs").read_text(encoding="utf-8")
-    return re.findall(r'^    "([a-z0-9-]+)",$', text, re.M)
+    names = re.search(r"NAMES: &\[&str\] = &\[(.*?)\];", text, re.S)
+    return re.findall(r'"([a-z0-9-]+)"', names[1])
 
 
 def build(renderer):
@@ -93,11 +91,11 @@ def main():
         if name and name not in known:
             options.error(f"no switch {name}; there are {', '.join(known)}")
     program = build(args.renderer.resolve())
-    order = [""] + (args.switches or [n for n in known if n not in IDLE]) + [""]
+    order = [""] + (args.switches or known) + [""]
     failed = False
     for scene in args.scene or ["relief"]:
         results = {}
-        plain = raw = None
+        plain = None
         for switch in order + order[::-1]:
             out = ROOT / "target/speed-pictures" / (switch or "plain")
             times, picture = run(program, scene, switch, args.size, extra, out)
@@ -106,12 +104,7 @@ def main():
                 failed = True
                 continue
             plain = plain or picture
-            raw = picture if switch == "raw-split" else raw
-            found = difference(plain, picture)
-            # What makes our words draw as Slang's do is found where this says "same".
-            if raw and switch not in ("", "raw-split"):
-                found += f"; to raw-split: {difference(raw, picture)}"
-            results.setdefault(switch, []).append((times, found))
+            results.setdefault(switch, []).append((times, difference(plain, picture)))
         if "" not in results:
             continue
         mean = lambda rows, name: sum(t[name] for t, _ in rows) / len(rows)

@@ -14,48 +14,34 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief
 
 This builds the renderer's `frame_budget` against this checkout with `--cfg pragma_speed` and runs the scene
 without a switch, with each one, and all of it again backwards. More `--scene NAME`, other switches by name,
-two at once as `a+b`. A single run by hand, after that build:
+two at once as `a+b`; what follows `--` goes to the program.
 
-```powershell
-$env:PRAGMA_SPEED="typed-barriers"; ./target/speed-renderer/release/examples/frame_budget.exe --adapter any --scene lamps --size 1920x1080
-```
+| Switch in the code | What it does |
+|---|---|
+| `every-conversion-guarded` | as it was before #108: a clamp and a test for NaN before every float that becomes an integer |
+| `proofs-without-nclamp` | #108 without the proofs that need an `NClamp` for an `FClamp` of the shader |
 
-Many passes, which the barriers need:
+Both are safe, and go when #108 is measured. The switches that are decided are gone from the code. They are in it at `7d070f5`, where the
+commands of this file with their names still run:
 
-```powershell
-python tools/speed.py --renderer ../pragma.component-renderer --scene relief merged-barriers typed-barriers dedicated-targets no-load-guard -- --scale 0.5
-```
+| Switch | What it did | Decided |
+|---|---|---|
+| `raw-split` (first `raw-shaders`) | the driver got the SPIR-V of Slang and not ours | only to compare: no guard, and a wrong picture on the GTX 650, see "Pictures" |
+| `every-loop-counted`, `buffers-clamped` | as it was before #105 and before #106 | repaired |
+| `no-loop-bound`, `no-buffer-clamp`, `robust-access-1` | no counter in any loop; no clamp of any index into a buffer; bare indices with `robustBufferAccess` alone | the part of them that is safe is #105 and #106 |
+| `no-robust-access` | the device's own check off | 0: stays on |
+| `no-nan-test`, `no-convert-clamp` | no test for NaN, no clamp before a float becomes an integer | the part of them that is safe is #108 |
+| `n-clamp` | one `NClamp` for both | slower in the opaque pass |
+| `no-load-guard`, `no-index-clamp`, `no-shift-mask`, `no-division-test`, `no-depth-clamp` | one rule each | 0: they stay |
+| `s-clamp`, `plain-switch`, `matrix-rows`, `one-function`, `phis` | our words in the form of Slang's | no gain, see "Form" |
+| `merged-barriers`, `typed-barriers` | one barrier for each command; a pass waits only for the images it uses | 0 to 0.3%, not worth the code |
+| `dedicated-targets` | `VkMemoryDedicatedAllocateInfo` for every attachment | 0 |
+| `clears-forget` | an attachment that is cleared changes its layout from "undefined" | slower |
+| `stay-mapped` | staging memory stays mapped after a write | not worth memory that stays mapped |
+| `late-wait` | what a stream does before it touches the window's image is submitted without waiting for it | never timed: it needs a window, and the renderer's `window` example prints no time for it |
 
-| Switch | What it does | Shows best in | Safe as a repair? |
-|---|---|---|---|
-| `raw-split` | the driver gets the SPIR-V of Slang and not ours, one entry point in each module | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together, and a wrong picture on the GTX 650, see "Pictures" |
-| `no-convert-clamp`, `n-clamp`, `s-clamp`, `plain-switch`, `matrix-rows`, `one-function`, `phis` | our words, one difference closer to Slang's | passes over the whole screen | see "Form" |
-| `buffers-clamped` | as it was before #106: every index into a buffer is clamped, `robustBufferAccess2` is off | `statues`, `relief` | the comparison for the repair |
-| `robust-access-1` | the bare indices of #106 with `robustBufferAccess` alone | the same | no: see #106. Says what the weaker feature would bring, if the card has only that |
-| `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | no: undefined for arrays of fixed length, see #106 |
-| `no-robust-access` | the device's own check off, ours stays | the same | no: index values and vertex fetches have no other guard. It says which of the two checks costs |
-| `no-loop-bound` | no counter of 64 bits in any loop | `lamps`, scaled views | only for loops that provably end |
-| `every-loop-counted` | as it was before #105: also loops that provably end are counted | the same | the comparison for the repair |
-| `no-nan-test` | no test for NaN before a float becomes an integer | `lamps`, scaled views | only where the operand cannot be NaN |
-| `every-conversion-guarded` | as it was before #108: a clamp and a test for NaN before every float that becomes an integer | the same | the comparison for the repair |
-| `proofs-without-nclamp` | #108 without the proofs that need an `NClamp` for an `FClamp` of the shader | `relief`, opaque | says what those bring |
-| `no-load-guard` | no clamp of texel loads by us | scaled views | where the device has `robustImageAccess` there is none already |
-| `no-index-clamp`, `no-shift-mask`, `no-division-test`, `no-depth-clamp` | one rule each; not run without their name | none of these shaders, see 2 | |
-| `merged-barriers` | one barrier for each command, with its layout changes, in place of one before it, one for each image and one after | scaled views | yes, the same dependencies |
-| `typed-barriers` | the same, and a pass after a pass waits only for the images it uses, in the stages that use them | scaled views | yes, once the sampling stage comes from the shader; the switch takes it to be the fragment stage |
-| `dedicated-targets` | `VkMemoryDedicatedAllocateInfo` for every attachment | all, `-- --samples 4` most | yes |
-| `clears-forget` | an attachment that is cleared changes its layout from "undefined" | all | yes |
-| `stay-mapped` | staging memory stays mapped after a write | CPU, many writes: `court` | yes |
-| `late-wait` | what a stream does before it touches the window's image is submitted without waiting for it | a window; offscreen it does nothing | yes |
-
-`late-wait` has no time yet: `frame_budget` has no window, and the renderer's `window` example prints none for this.
-
-On lavapipe each picture that was compared is equal byte for byte: `lamps` with twelve switches,
-`relief` at half scale with `late-wait`, the barriers, `dedicated-targets`, `raw-shaders` and `no-load-guard`, `statues`
-with `no-buffer-clamp`, `no-loop-bound`, `no-nan-test` and `raw-shaders`. `tools/native_tests.py` under
-synchronization validation gives the same result with `merged-barriers`, `typed-barriers`, `dedicated-targets` and
-`late-wait,typed-barriers` as without: `textures` and `depth-stored` fail either way with the layer 1.3.275 of
-this container.
+On lavapipe every picture that was compared was equal byte for byte with each of them, and `tools/native_tests.py` gave the same result
+with the switches of barriers, memory and submission as without.
 
 ## Times on the GTX 650
 
@@ -115,13 +101,10 @@ renderer `if (!(t < end)) break;` as the first line of the body, and `i < steps 
 effects only arrays of fixed length in constant buffers keep a clamp, a minimum with a constant: up to 30 in an entry
 point of `lit_maps`, none in `ambient_occlusion`, `temporal` and `develop`, whose integer clamps are the renderer's own.
 
-**NaN test: left.** What it guards are floats from interpolation, textures and divisions. To prove one no NaN takes
-an analysis of ranges through all of these, for about 1%.
-
 **Conversions, #108.** To be measured:
 
 ```powershell
-python tools/speed.py --renderer ../pragma.component-renderer --scene relief --scene court --scene lamps every-conversion-guarded proofs-without-nclamp no-convert-clamp -- --quality high --passes
+python tools/speed.py --renderer ../pragma.component-renderer --scene relief --scene court --scene lamps every-conversion-guarded proofs-without-nclamp -- --quality high --passes
 ```
 
 Of the 3,122 conversions in 1,775 entry points of the renderer, its examples and tests:
@@ -158,7 +141,7 @@ before the 255, which is one clamp in place of clamp and test.
 | depth prepass | 0.97 | -0.13 | -0.05 |
 | court | 60.94 | -2.3 | -1.05 |
 
-1 to 1.7% together, so they stay. `opaque` is no goal: Slang's words draw one material there, see "Pictures".
+1 to 1.7% together, so those that are not proven idle stay. `opaque` is no goal: Slang's words draw one material there, see "Pictures".
 
 ## Form
 
@@ -190,7 +173,7 @@ On the GTX 650 at `b574b94`, `--quality high`, 1920x1080, difference in ms, ever
 | `s-clamp`, `plain-switch`, `one-function`, `no-division-test` | 0 | 0 | | | | | |
 | all without `no-convert-clamp` | -0.5 | -0.45 | | | | | |
 
-So the clamp before a float becomes an integer is the whole difference in blur, spread and prepass. The rest is dropped.
+So the clamp before a float becomes an integer is the whole difference in blur, spread and prepass. What of it is proven idle goes (#108). The rest is dropped.
 
 ## Pictures
 
@@ -217,8 +200,7 @@ times decide. "Sure" is about the cost being there, not about its size.
    each image that changes its layout then gets a call of its own with the same masks; a pass gets one more after
    them. A pass that reads two textures and draws into a third can record five. The vertices of a pass never
    overlap with the fragments of the one before it. Transitions that change nothing are left out already.
-   *Remedy:* `merged-barriers` first, then `typed-barriers`. *Risk:* low; a missed hazard, which synchronization
-   validation finds.
+   *Tried:* `merged-barriers` and `typed-barriers`, 0 to 0.3%. Left.
 2. **Buffer indices are checked twice, loops are counted, floats are tested for NaN.** GPU, sure.
    `options` in `admit.rs`, `without_nan` in `admit/rewrite.rs`. Instructions of the entry point after
    `spirv-opt -O`, on a device with `robustImageAccess`:
@@ -240,8 +222,8 @@ times decide. "Sure" is about the cost being there, not about its size.
    does not change. *Risk:* the proof has to be ours and tested with mutants.
 3. **Attachments have no dedicated allocation.** GPU, not sure. `create_texture`, `transfer/texture.rs`. Each has
    an allocation of its own, but the driver is neither asked whether it prefers a dedicated one nor told that it is.
-   NVIDIA recommends it for targets; whether driver 475.14 compresses less without it only the card can say. *Remedy:* ask
-   and tell. *Risk:* none known.
+   NVIDIA recommends it for targets; whether driver 475.14 compresses less without it only the card can say. *Tried:* `dedicated-targets`, no
+   difference. Left.
 4. **The whole frame waits for the window's image.** GPU, sure that it can; how often it does is open.
    `ACQUIRED` in `transfer/present.rs`: the semaphore holds back `COLOR_ATTACHMENT_OUTPUT`, and the first barrier of
    the stream makes every later stage wait for that one. Shadows and scene wait for an image that only the last
@@ -290,12 +272,18 @@ Found:
 1. **Hash of passes**, 5 above: repaired. The keys of passes and framebuffers use the hash of the ids. `submit` in `batches` took
    0.115 ms before and 0.104 ms after, the middle of three runs each (lavapipe).
 2. **The layout an attachment is cleared from.** The barrier names the old layout, so the driver has to keep contents that the
-   clear replaces: 10 images a frame in `court`. Switch `clears-forget`. No loss is known on this card; not measured there.
-3. **Each write maps the memory, invalidates, flushes and unmaps it**: four calls for each of the 32 writes in `court`. Switch
-   `stay-mapped`. On lavapipe the difference is lost in the noise; the driver of the card may differ. It shows in `CPU render()`, not in the GPU passes.
-4. **Two barriers a pass more than needed**: known, 0.1 to 0.3% on the card.
+   clear replaces: 10 images a frame in `court`. `clears-forget` is **slower** on the card: `court` +1.1%, `batches` +0.6%, `lamps`
+   +0.4%. Keeping the layout is right there. Dropped.
+3. **Each write maps the memory, invalidates, flushes and unmaps it**: four calls for each of the 32 writes in `court`. With
+   `stay-mapped` the CPU records `court` in 0.279 ms for 0.288 on the card, `batches` and `lamps` in the same time, the GPU works as long. Not
+   worth memory that stays mapped. Dropped.
+4. **Two barriers a pass more than needed**: `merged-barriers` gives `court` -0.2% on the GPU and 0.274 ms for 0.288 on the CPU. It adds
+   code and takes none away. Dropped.
 5. **No `LoadOp` says "I overwrite everything".** A pass over the whole screen loads what it replaces. It costs GPUs that draw in tiles, not
    this one. A consumer can say `Clear`. An addition to the API, so only if someone needs it.
+
+Measured by the coordinator session at `1325690`, driver 475.14, 1920x1080, `court` with `--quality high`; every picture the same. All three
+together: +0.8%.
 
 In order:
 

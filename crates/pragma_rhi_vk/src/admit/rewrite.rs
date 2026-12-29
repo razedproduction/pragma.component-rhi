@@ -50,8 +50,6 @@ use super::{
     loops, refuse,
 };
 
-use crate::speed;
-
 const INTERNAL: &str = "the module refers to something it does not contain";
 
 /// The rules that need no validated module; run before validation, because naga's own words
@@ -665,9 +663,6 @@ impl<'a> Rewriter<'a> {
 
     /// `value`, with every NaN component replaced by zero.
     fn without_nan(&mut self, value: Expr, size: Option<VectorSize>) -> Expr {
-        if crate::speed::on("no-nan-test") {
-            return value;
-        }
         let bits = self.add(Expression::As {
             expr: value,
             kind: ScalarKind::Uint,
@@ -711,7 +706,7 @@ impl<'a> Rewriter<'a> {
     /// the range of the descriptor, so not the end of an array of fixed length, nor of a vector
     /// or a matrix; and an atomic outside of the range returns poison, so nothing writable.
     fn unguarded(&self, base: Expr) -> Option<ArraySize> {
-        if self.guards.buffers != BufferGuard::Device || speed::on("no-buffer-clamp") {
+        if self.guards.buffers != BufferGuard::Device {
             return None;
         }
         let fixed = |n: u32| core::num::NonZeroU32::new(n).map(ArraySize::Constant);
@@ -1112,9 +1107,7 @@ impl<'a> Rewriter<'a> {
             },
             E::Binary { op, left, right } => {
                 let (value, mut count) = (self.at(left)?, self.at(right)?);
-                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight)
-                    && !crate::speed::on("no-shift-mask")
-                {
+                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
                     let size = vector_size(self.type_of(right));
                     let mask = self.splat(self.shift_mask, size);
                     count = self.binary(BinaryOperator::And, count, mask);
@@ -1321,9 +1314,7 @@ impl<'a> Rewriter<'a> {
                 }
                 let mut new = self.block(body, whole)?;
                 self.mark_skipped(body);
-                let counted = speed::on("every-loop-counted")
-                    || !loops::ends(self.module, self.old, body, continuing);
-                if counted && !speed::on("no-loop-bound") {
+                if !loops::ends(self.module, self.old, body, continuing) {
                     let mut all = self.count();
                     all.append(&mut new);
                     new = all;

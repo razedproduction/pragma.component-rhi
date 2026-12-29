@@ -596,10 +596,6 @@ pub(super) struct State {
 }
 
 impl State {
-    #[cfg(pragma_speed)]
-    pub(super) fn pass_spec(&self, at: u32) -> Result<&PassSpec, Error> {
-        self.specs.get(at as usize).ok_or(ABSENT)
-    }
     /// Live pipelines, the retiring included.
     pub(super) fn pipeline_count(&self) -> usize {
         self.pipelines.len()
@@ -2137,16 +2133,15 @@ impl Device {
         let planned = work.plan.passes.get(work.index).ok_or(ABSENT)?;
         if !planned.draws.is_empty() {
             let clamp = work.clamp.ok_or(ABSENT)?;
-            recorder.ready();
             // SAFETY: as the function's contract; the draws were validated.
             unsafe { self.record_draw_clamp(recorder, work, planned, clamp)? };
         }
         // Layouts first: a render pass cannot move them.
-        let stores = self.prepare_sampled(recorder, textures, zero, work)?;
+        self.prepare_sampled(recorder, textures, zero, work)?;
         let mut clears = [vk::ClearValue::default(); MAX_COLOR * 2 + 1];
         let count =
             Self::prepare_attachments(recorder, textures, zero, &planned.spec, &mut clears)?;
-        recorder.enter_pass(stores);
+        recorder.sync();
         let render = &self.dispatch.render;
         let render_pass = render.passes.get(&planned.pass).ok_or(ABSENT)?;
         let frame = render.frames.get(&planned.frame).ok_or(ABSENT)?;
@@ -2184,16 +2179,14 @@ impl Device {
         self.discard_attachments(recorder, textures, cmd, &planned.spec)
     }
 
-    /// Moves every texture the pass's draws read into its layout. Says whether they may write
-    /// to memory of their own.
+    /// Moves every texture the pass's draws read into its layout.
     fn prepare_sampled(
         &self,
         recorder: &Recorder<'_>,
         textures: &mut texture::State,
         zero: Option<vk::Buffer>,
         work: &PassRecording<'_>,
-    ) -> Result<bool, Error> {
-        let mut stores = false;
+    ) -> Result<(), Error> {
         let mut bound = Bound::default();
         let mut pipeline = None;
         // Nothing in a pass moves a layout back, so a draw with the bindings of the last one
@@ -2229,12 +2222,6 @@ impl Device {
                     let modules = [Some(&pipeline.key.vertex), pipeline.key.fragment.as_ref()];
                     for module in modules.iter().flatten() {
                         for slot in module.view().slots {
-                            stores |= matches!(
-                                slot.access,
-                                Access::ReadWrite
-                                    | Access::StorageImage
-                                    | Access::StorageTexture { .. }
-                            );
                             if !matches!(slot.access, Access::Sampled | Access::Texture { .. }) {
                                 continue;
                             }
@@ -2251,7 +2238,7 @@ impl Device {
                 _ => {}
             }
         }
-        Ok(stores)
+        Ok(())
     }
 
     /// Moves the attachments into their layouts, zeroing what is loaded and was never
@@ -2568,7 +2555,6 @@ impl Device {
             base_array_layer: target.layers.start,
             layer_count: 1,
         };
-        recorder.ready();
         // SAFETY: a live depth image in TRANSFER_DST with TRANSFER_DST usage; the range names
         // aspects and a subresource it has.
         unsafe {

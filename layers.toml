@@ -38,7 +38,7 @@ naga = ["pragma_rhi", "pragma_rhi_vk", "pragma_rhi_fuzz"]
 "crates/pragma_rhi_vk/src/transfer/dispatch.rs" = { count = 9, decisions = [53, 55, 60, 72, 76, 77] }
 "crates/pragma_rhi_vk/src/transfer/pools.rs" = { count = 1, decisions = [76] }
 "crates/pragma_rhi_vk/src/transfer/render.rs" = { count = 20, decisions = [60, 77] }
-"crates/pragma_rhi_vk/src/transfer/texture.rs" = { count = 16, decisions = [57, 58, 104] }
+"crates/pragma_rhi_vk/src/transfer/texture.rs" = { count = 15, decisions = [57, 58] }
 "crates/pragma_rhi_vk/src/transfer/staging.rs" = { count = 9, decisions = [68] }
 "crates/pragma_rhi_vk/src/transfer/timestamps.rs" = { count = 7, decisions = [62] }
 "crates/pragma_rhi_vk/src/transfer/compute.rs" = { count = 5, decisions = [40] }

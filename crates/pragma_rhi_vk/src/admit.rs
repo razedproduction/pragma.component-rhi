@@ -12,8 +12,6 @@
 
 mod finish;
 mod fits;
-#[cfg(pragma_speed)]
-mod form;
 mod interface;
 mod loops;
 mod rewrite;
@@ -23,7 +21,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::registry::{ModuleStage, Sampling, Scalar, Slot, TrustedModule, View};
-use crate::speed;
 
 /// The largest variable a shader may keep in function or private memory, in bytes.
 const MAX_VARIABLE: u32 = 65_536;
@@ -134,7 +131,6 @@ impl Guards {
 /// and NVIDIA 475.14 (GTX 650) passed zero instead of a flat integer between two stages created
 /// from one module, whose SPIR-V was valid.
 #[derive(Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(pragma_speed, derive(Clone))]
 struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
@@ -211,35 +207,12 @@ impl AdmittedModule {
             let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
             fits::apply(&mut entry.words);
-            #[cfg(pragma_speed)]
-            form::apply(&mut entry.words);
             entry.draw_parameters = emitted.draw_parameters;
             entry.cube_arrays = emitted.cube_arrays;
             entry.robust_images = guards.loads == ImageLoadGuard::Device;
             entry.robust_buffers = guards.buffers == BufferGuard::Device;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
-    }
-
-    /// The words as they came in place of what this crate wrote: the lower bound of what
-    /// admission costs. Nothing guards the shader any more.
-    #[cfg(pragma_speed)]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn measured_with(self, words: &[u32]) -> Self {
-        if !speed::on("raw-split") {
-            return self;
-        }
-        Self(
-            self.0
-                .into_iter()
-                .map(|entry| {
-                    let mut entry = Entry::clone(&entry);
-                    entry.words = form::alone(words, entry.stage, &entry.name);
-                    Arc::new(entry)
-                })
-                .collect(),
-        )
     }
 
     /// The SPIR-V this crate wrote: one module per entry point, in source order.
@@ -348,31 +321,19 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection>
 fn options(guards: Guards) -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
-    let unless = |switch| {
-        if speed::on(switch) {
-            BoundsCheckPolicy::Unchecked
-        } else {
-            BoundsCheckPolicy::Restrict
-        }
-    };
     Options {
         // naga lays out every array and structure, and later versions forbid that in function
         // and private memory (VUID-StandaloneSpirv-None-10684).
         lang_version: (1, 4),
-        flags: if speed::on("no-depth-clamp") {
-            WriterFlags::empty()
-        } else {
-            WriterFlags::CLAMP_FRAG_DEPTH
-        },
+        flags: WriterFlags::CLAMP_FRAG_DEPTH,
         bounds_check_policies: BoundsCheckPolicies {
-            index: unless("no-index-clamp"),
+            index: BoundsCheckPolicy::Restrict,
             buffer: match guards.buffers {
                 // The rewrite clamps what the device does not check.
                 BufferGuard::Device => BoundsCheckPolicy::Unchecked,
-                BufferGuard::Clamp => unless("no-buffer-clamp"),
+                BufferGuard::Clamp => BoundsCheckPolicy::Restrict,
             },
             image_load: match guards.loads {
-                _ if speed::on("no-load-guard") => BoundsCheckPolicy::Unchecked,
                 // The device checks, and the rewrite made the level exist.
                 ImageLoadGuard::Device => BoundsCheckPolicy::Unchecked,
                 ImageLoadGuard::Clamp => BoundsCheckPolicy::Restrict,
@@ -384,7 +345,7 @@ fn options(guards: Guards) -> naga::back::spv::Options<'static> {
         zero_initialize_workgroup_memory: ZeroInitializeWorkgroupMemoryMode::Polyfill,
         // The rewrite counts those that may not end.
         force_loop_bounding: false,
-        emit_int_div_checks: !speed::on("no-division-test"),
+        emit_int_div_checks: true,
         use_storage_input_output_16: false,
         ..Options::default()
     }
