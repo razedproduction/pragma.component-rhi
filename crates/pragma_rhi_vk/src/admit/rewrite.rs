@@ -28,7 +28,9 @@
 //!   subtracts a signed one from the size, whatever the coordinates are;
 //! - an array whose elements overlap, a constant vector that would need the same decomposition,
 //!   and a loop whose continuing block reads a value that a `continue` skipped, or discards,
-//!   are refused.
+//!   are refused;
+//! - `a != b` of floats, which is true for a NaN, becomes `!(a == b)`: naga writes the
+//!   ordered comparison, which is false for one (DECISIONS.md #107).
 //!
 //! A loop that [`loops`] does not prove to end gets a counter that ends it.
 //!
@@ -40,7 +42,7 @@ use std::collections::BTreeMap;
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal,
     LocalVariable, Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner,
-    VectorSize,
+    UnaryOperator, VectorSize,
 };
 
 use super::{
@@ -1116,6 +1118,13 @@ impl<'a> Rewriter<'a> {
                     let size = vector_size(self.type_of(right));
                     let mask = self.splat(self.shift_mask, size);
                     count = self.binary(BinaryOperator::And, count, mask);
+                }
+                let float = self.type_of(left).scalar_kind() == Some(ScalarKind::Float);
+                if op == BinaryOperator::NotEqual && float {
+                    return Ok(E::Unary {
+                        op: UnaryOperator::LogicalNot,
+                        expr: self.binary(BinaryOperator::Equal, value, count),
+                    });
                 }
                 E::Binary {
                     op,

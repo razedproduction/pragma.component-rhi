@@ -11,10 +11,10 @@
 //! `docs/architecture.md`, "Shader admission".
 
 mod finish;
+#[cfg(pragma_speed)]
+mod form;
 mod interface;
 mod loops;
-#[cfg(pragma_speed)]
-mod measure;
 mod rewrite;
 
 use std::ffi::CString;
@@ -210,7 +210,7 @@ impl AdmittedModule {
             let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
             #[cfg(pragma_speed)]
-            measure::ours(&mut entry.words);
+            form::apply(&mut entry.words);
             entry.draw_parameters = emitted.draw_parameters;
             entry.cube_arrays = emitted.cube_arrays;
             entry.robust_images = guards.loads == ImageLoadGuard::Device;
@@ -225,20 +225,15 @@ impl AdmittedModule {
     #[doc(hidden)]
     #[must_use]
     pub fn measured_with(self, words: &[u32]) -> Self {
-        let whole = speed::on("raw-shaders");
+        if !speed::on("raw-split") {
+            return self;
+        }
         Self(
             self.0
                 .into_iter()
                 .map(|entry| {
-                    if !whole && !measure::wants_raw(entry.stage) {
-                        return entry;
-                    }
                     let mut entry = Entry::clone(&entry);
-                    entry.words = if whole {
-                        words.to_vec()
-                    } else {
-                        measure::raw(words, entry.stage, &entry.name)
-                    };
+                    entry.words = form::alone(words, entry.stage, &entry.name);
                     Arc::new(entry)
                 })
                 .collect(),

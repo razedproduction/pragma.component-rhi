@@ -28,11 +28,8 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 
 | Switch | What it does | Shows best in | Safe as a repair? |
 |---|---|---|---|
-| `raw-shaders` | the driver gets the SPIR-V of Slang and not ours | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together |
-| `raw-split` | as `raw-shaders`, but each stage gets a module with its entry point alone | `lamps`, `statues` | no. Same picture and times as `raw-shaders` |
-| `raw-vertex`, `raw-fragment`, `raw-compute` | `raw-split` for one kind of stage; the others keep our words | the same | no: they find what changes the pictures, see "Pictures" |
-| `rows-kept`, `times-columns`, `n-minmax`, `plain-round` | our words with all guards, one step closer to Slang's | the same | the same |
-| `raw-version`, `raw-f-minmax`, `raw-round-even` | with one of the raw switches: Slang's words, one step closer to ours | the same | the same |
+| `raw-split` | the driver gets the SPIR-V of Slang and not ours, one entry point in each module | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together, and a wrong picture on the GTX 650, see "Pictures" |
+| `no-convert-clamp`, `n-clamp`, `s-clamp`, `plain-switch`, `matrix-rows`, `one-function`, `phis` | our words, one difference closer to Slang's | passes over the whole screen | see "Form" |
 | `buffers-clamped` | as it was before #106: every index into a buffer is clamped, `robustBufferAccess2` is off | `statues`, `relief` | the comparison for the repair |
 | `robust-access-1` | the bare indices of #106 with `robustBufferAccess` alone | the same | no: see #106. Says what the weaker feature would bring, if the card has only that |
 | `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | no: undefined for arrays of fixed length, see #106 |
@@ -49,7 +46,7 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 
 `late-wait` has no time yet: `frame_budget` has no window, and the renderer's `window` example prints none for this.
 
-On lavapipe each picture that was compared is equal byte for byte: `lamps` with the first twelve switches,
+On lavapipe each picture that was compared is equal byte for byte: `lamps` with twelve switches,
 `relief` at half scale with `late-wait`, the barriers, `dedicated-targets`, `raw-shaders` and `no-load-guard`, `statues`
 with `no-buffer-clamp`, `no-loop-bound`, `no-nan-test` and `raw-shaders`. `tools/native_tests.py` under
 synchronization validation gives the same result with `merged-barriers`, `typed-barriers`, `dedicated-targets` and
@@ -88,8 +85,9 @@ fragments of the one before. None is among the supported cards; measure again wh
 ## Repairs
 
 On the GTX 650, driver 475.14, at `7d3879c`; all pictures equal byte for byte. The card has `robustBufferAccess2`.
+The 27 suites of `tools/native_tests.py` passed on it at that commit under synchronization validation: 311 tests, no message.
 
-| Scene | before (`every-loop-counted+buffers-clamped`) | now | of it loops back | buffers back | `raw-split` below now |
+| Scene | before (`every-loop-counted+buffers-clamped`) | now | of it loops back | buffers back | what `raw-split` was below now |
 |---|---:|---:|---:|---:|---:|
 | relief | 20.75 ms | 17.67 ms | +9.4% | +6.8% | 1.1% |
 | lamps | 5.10 ms | 4.42 ms | +6.4% | +6.6% | 2.7% |
@@ -116,38 +114,57 @@ point of `lit_maps`, none in `ambient_occlusion`, `temporal` and `develop`, whos
 **NaN test: left.** What it guards are floats from interpolation, textures and divisions. To prove one no NaN takes
 an analysis of ranges through all of these, for about 1%.
 
+**What the guards that are left cost.** `--quality high`, 1920x1080, at `57e4701`, in ms:
+
+| | now | `raw-split` | all seven `no-*` of ours |
+|---|---:|---:|---:|
+| relief | 60.65 | -4.3 | -0.6 |
+| of it ambient occlusion | 6.98 | -0.89 | -0.34 |
+| its blur | 1.40 | -0.56 | -0.21 |
+| its spread | 2.05 | -0.54 | -0.06 |
+| opaque | 41.6 | -2.0 | +0.05 |
+| depth prepass | 0.97 | -0.13 | -0.05 |
+| court | 60.94 | -2.3 | -1.05 |
+
+1 to 1.7% together, so they stay. `opaque` is no goal: Slang's words draw one material there, see "Pictures".
+
+## Form
+
+`ambient_occlusion` and its two filters read no material, and Slang's words are still 2 ms faster in them, most of it not from the
+guards. Its words and ours, as the driver gets them, counted without optimizing:
+
+| | `fs_horizons` | `fs_blur` | `fs_spread` | `depth` vs | Switch that takes it to Slang's form |
+|---|---:|---:|---:|---:|---|
+| instructions, Slang / ours | 1040 / 1222 | 385 / 542 | 346 / 502 | 75 / 94 | |
+| `FClamp` before a float becomes an integer | 14 | 13 | 9 | 0 | `no-convert-clamp`; with `n-clamp` one `NClamp` does it and the NaN test |
+| variables where Slang has `OpPhi` | 35 | 21 | 30 | 0 | `phis` |
+| whole matrices loaded and transposed, for one row or number | 13 | 2 | 2 | 0 | `matrix-rows` |
+| a function called by the entry point, with private variables for inputs and outputs | 1 | 1 | 1 | 1 | `one-function` |
+| `SMax` and `SMin` for one `SClamp` | 7 | 6 | 6 | 0 | `s-clamp` |
+| integer division through a function that tests the divisor | 0 | 6 | 2 | 0 | `no-division-test` |
+| a constant cast in front of a `switch` | 1 | 1 | 1 | 0 | `plain-switch` |
+
+The same in both: loops and what they say about unrolling (nothing), texel fetches, `struct` copies (none), loads of a whole vector
+for one component. With all of these on, what is left over in ours is dead code, the shift masks, the NaN test and a few names of operations.
+`no-convert-clamp` had no switch before, so "all seven guards" kept it: it is the first suspect. `phis` with `one-function` is the second.
+All switches but two keep the meaning. `no-convert-clamp` leaves a number an integer lacks undefined, so it is no repair; `n-clamp` is one, but
+a NaN becomes the least integer and not zero (for unsigned ones the same). For all seven the 1,775 modules of the renderer pass `spirv-val`,
+and `relief` with `--quality high` gives the same picture on lavapipe.
+
 ## Pictures
 
-`raw-shaders` changes pictures of the 3D scenes on the GTX 650, while each `no-*` alone does not. On lavapipe all are
-equal, so only the card can say why.
+Slang's words draw another picture on the GTX 650 in every 3D scene, and it is **theirs that is wrong**: all objects have one material, grey and of
+one roughness, and the lamps are not white. So the index of the material, a flat integer input, or what is read with it, arrives as zero.
+Seen and narrowed down, not explained:
 
-**Refuted:** that the driver mixes up entry points of one module. `raw-split`, one entry point in each, gives the
-picture of `raw-shaders` to the byte count.
+- `raw-vertex` drew our picture and `raw-fragment` the wrong one, byte for byte: it is the fragment stage. One entry point in each module changes nothing.
+- Our words with rows of matrices as Slang has them, with `NMin`, `NMax` and `Round`: our picture, times within 0.1%. Slang's with
+  SPIR-V 1.4, `FMin`, `FMax` or `RoundEven`: the wrong one.
+- On lavapipe all are equal. The driver or Slang's words: not decided, since nobody ships them. It may be the fault of flat integers that `Entry` in
+  `admit.rs` tells of, in another form.
 
-**What differs.** Slang's words and ours without guards, both optimized by `spirv-opt -O` and their instructions
-counted, for all 1,018 entry points of the renderer:
-
-| Slang | ours | Meaning | Switch |
-|---|---|---|---|
-| matrix in a buffer `RowMajor`, `v * M` | `ColMajor`, `OpTranspose`, `v * M` | same sums; the driver may add or fuse them in another order | `rows-kept`, `times-columns` |
-| `NMin`, `NMax` | `FMin`, `FMax` | differ for a NaN alone | `n-minmax`, `raw-f-minmax` |
-| `Round` | `RoundEven` | differ at exactly one half, where `Round` is open | `plain-round`, `raw-round-even` |
-| `SClamp` | `SMax`, `SMin` | the same | none |
-| `OpFUnordNotEqual` | `OpFOrdNotEqual` | **ours is wrong for a NaN**, see below | none |
-| `OpSRem` (`outline` alone) | division, product, difference | the same | none |
-| SPIR-V 1.5 | 1.4 | | `raw-version` |
-
-Inputs and outputs of every entry point have the same types, locations, `Flat` and `Invariant`; `NoContraction` is in
-neither; matrix layouts, strides and offsets agree. Slang's words read no variable before it is written: the one
-undefined value in `lit`, the fourth component of a color, is dropped unread, in ours too.
-So nothing found makes our picture wrong for numbers. What fits best is the order of the sums in the position
-of a vertex: allowed to differ, and it moves edges and which of two close surfaces wins. That is a guess until the card says so.
-The count of instructions does not see their order or operands; the equal pictures on lavapipe cover those.
-
-**`!=` of a NaN.** naga writes `a != b` of floats as `OpFOrdNotEqual`, false when one is a NaN; Slang means true. So
-`x != x` never finds one. `isnan` of Slang is not concerned. In the renderer: `tangent.w != 0.0`, `weight != 0.0`,
-`any(turn != 0.0)` and the like, wrong only if the data hold a NaN. The repair is small (`!(a == b)`), but it could change
-a picture, so it waits for a decision.
+A comparison of the instructions of all 1,018 entry points of the renderer after `spirv-opt -O` found one place where ours meant something else:
+`!=` of a NaN, repaired by #107. Inputs, outputs, `Flat`, `Invariant` and matrix layouts agree.
 
 ## Findings
 

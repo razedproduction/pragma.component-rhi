@@ -21,8 +21,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = "https://github.com/razedproduction/pragma.component-rhi"
 # They leave the renderer's shaders as they are after optimization, so they run only by name.
-IDLE = {"raw-vertex", "raw-fragment", "raw-compute", "raw-version",
-        "raw-f-minmax", "raw-round-even", "n-minmax", "plain-round", "rows-kept", "times-columns",
+IDLE = {"no-convert-clamp", "n-clamp", "s-clamp", "plain-switch", "matrix-rows", "one-function", "phis",
         "no-index-clamp", "no-shift-mask", "no-division-test", "no-depth-clamp"}
 WANTED = ("GPU passes", "of it record", "frame to frame")
 

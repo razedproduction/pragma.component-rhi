@@ -531,7 +531,8 @@ cubes of an array of cubes, of the view and not of the texture.
 but for read-only storage buffers (below); a texel outside
 an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
 `x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
-or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
+or smallest integer a float holds exactly, and a NaN becomes 0; a comparison with a NaN is
+false, and `!=` and a negated comparison are true (#107); workgroup memory starts as zero.
 
 **Loops** (#105). A loop that never ends is undefined, so each one that may not gets a counter that
 leaves it after 2^64 turns. It costs time in every turn. `for (uint i = a; i < b; ++i)`

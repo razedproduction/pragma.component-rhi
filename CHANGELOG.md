@@ -59,6 +59,8 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 
 ### Fixed (gaps found by the renderer)
 
+- Native: `a != b` of floats is true if one is a NaN, and so is `!(a > b)` and its kind where the compiler
+  wrote it as one comparison; both were false (DECISIONS #107).
 - Native: a machine without a Vulkan driver gets an error that says so, no longer `Vulkan error -3`
   (DECISIONS #103).
 - Native: threads that make or drop instances, devices and surfaces take turns in the Vulkan loader,
