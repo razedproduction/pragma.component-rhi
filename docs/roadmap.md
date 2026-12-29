@@ -3079,7 +3079,10 @@ right (#107).
 - `native_tests.py` on lavapipe under synchronization validation, also `--staged`: silent but for `textures` and `depth-stored`, as before, with the
   layer 1.3.275 of this container.
 - Pictures of `relief`, `court`, `lamps`, `statues`, `moonlight` are equal byte for byte to those from before #107.
-- Bench gate and hosted CI: see below.
+- Bench gate against `f9954b7`, three rounds: all within the limits.
+- Hosted CI: green on the last code, `4032fad` (run 52461883097); what follows it changes this document and removes the trigger for this branch.
+  The longest job is still Miri, 567 s. It does not grow: it runs the same 68 tests as on `f9954b7`, and the hosted runners differ by a factor
+  of two (307 s there, 539 s for the same tests the hour before). Three new tests of safe code run in every other job but not in it.
 
 #### Gaps
 
