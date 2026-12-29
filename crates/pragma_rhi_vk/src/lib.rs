@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 mod admit;
 mod registry;
 mod slang;
+mod speed;
 mod transfer;
 #[cfg(test)]
 #[path = "../../pragma_rhi/tests/common/window.rs"]

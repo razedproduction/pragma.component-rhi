@@ -2417,7 +2417,17 @@ impl Device {
                         command,
                         Command::Pipeline(_) | Command::Group { .. } | Command::Timestamp { .. }
                     );
-                    if moves {
+                    // With the switch these have their dependency after their layouts.
+                    let later = Recorder::merges()
+                        && matches!(
+                            command,
+                            Command::Dispatch(_)
+                                | Command::BeginPass(_)
+                                | Command::ToTexture { .. }
+                                | Command::FromTexture { .. }
+                                | Command::CopyTexture { .. }
+                        );
+                    if moves && !later {
                         recorder.sync();
                     }
                     match *command {
@@ -2485,6 +2495,7 @@ impl Device {
                                     textures, zero, texture, mips, layers, target, false,
                                 )?;
                             }
+                            recorder.ready();
                             let mut args = None;
                             if let (Command::DispatchIndirect(buffer, offset), Some(clamp)) =
                                 (*command, clamp)
@@ -2614,6 +2625,7 @@ impl Device {
                     let present = vk::ImageLayout::PRESENT_SRC_KHR;
                     recorder.prepare(textures, zero, id, 0..1, 0..1, present, false)?;
                 }
+                recorder.ready();
                 self.raw.cmd_pipeline_barrier(
                     cmd,
                     stages,

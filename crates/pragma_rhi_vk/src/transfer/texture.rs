@@ -11,6 +11,7 @@ use super::present::{Gates, Queue, Swapped};
 use super::staging::Place;
 use super::{Adapter, Core, Device, Error, IdMap, NEXT, next_id, select_memory};
 use crate::Scalar;
+use crate::speed;
 use ash::vk;
 use std::{ops::Range, sync::atomic::Ordering};
 
@@ -952,6 +953,18 @@ pub(super) struct Recorder<'a> {
     raw: &'a ash::Device,
     cmd: vk::CommandBuffer,
     stages: vk::PipelineStageFlags,
+    /// For the switches of `crate::speed` alone.
+    waiting: std::cell::RefCell<Waiting>,
+}
+
+/// Layout changes that wait to be recorded in one call, and what the next one has to cover.
+#[derive(Default)]
+struct Waiting {
+    from: vk::PipelineStageFlags,
+    to: vk::PipelineStageFlags,
+    images: Vec<vk::ImageMemoryBarrier<'static>>,
+    /// Since the last global dependency there were only passes that write attachments alone.
+    passes: bool,
 }
 
 impl<'a> Recorder<'a> {
@@ -966,7 +979,12 @@ impl<'a> Recorder<'a> {
         cmd: vk::CommandBuffer,
         stages: vk::PipelineStageFlags,
     ) -> Self {
-        Self { raw, cmd, stages }
+        Self {
+            raw,
+            cmd,
+            stages,
+            waiting: Default::default(),
+        }
     }
 
     /// Every write and every access the stream's stages can make.
@@ -993,6 +1011,14 @@ impl<'a> Recorder<'a> {
     pub(super) fn sync(&self) {
         use vk::AccessFlags as A;
         let (write, any) = self.accesses();
+        if Self::merges() {
+            let mut waiting = self.waiting.borrow_mut();
+            waiting.passes = false;
+            waiting.from |= self.stages;
+            waiting.to |= self.stages;
+            self.record_waiting(&mut waiting, true);
+            return;
+        }
         let barrier = [vk::MemoryBarrier::default()
             .src_access_mask(write)
             .dst_access_mask(any | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ)];
@@ -1008,6 +1034,128 @@ impl<'a> Recorder<'a> {
                 &[],
             );
         }
+    }
+
+    /// Whether the layout changes of a command are recorded in one call with its dependency.
+    pub(super) fn merges() -> bool {
+        speed::on("merged-barriers") || speed::on("typed-barriers")
+    }
+
+    /// Whether passes wait for what they read and write in place of everything.
+    fn typed() -> bool {
+        speed::on("typed-barriers")
+    }
+
+    /// The dependency of a command whose layouts are asked for. Without the switches it was
+    /// recorded before them.
+    pub(super) fn ready(&self) {
+        if Self::merges() {
+            self.sync();
+        }
+    }
+
+    /// The dependency of a pass, after its layouts. `stores` says that its shaders write.
+    pub(super) fn enter_pass(&self, stores: bool) {
+        if Self::typed() && self.waiting.borrow().passes && !stores {
+            self.record_waiting(&mut self.waiting.borrow_mut(), false);
+        } else {
+            self.sync();
+        }
+        self.waiting.borrow_mut().passes = !stores;
+    }
+
+    /// One call for everything that waits, and with `global` for all memory.
+    #[allow(unsafe_code)]
+    fn record_waiting(&self, waiting: &mut Waiting, global: bool) {
+        use vk::AccessFlags as A;
+        if !global && waiting.images.is_empty() {
+            return;
+        }
+        let (write, any) = self.accesses();
+        let memory = [vk::MemoryBarrier::default()
+            .src_access_mask(write)
+            .dst_access_mask(any | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ)];
+        // SAFETY: as in `sync` and `layout_change`, whose barriers these are; no two of them
+        // name the same subresource.
+        unsafe {
+            self.raw.cmd_pipeline_barrier(
+                self.cmd,
+                waiting.from,
+                waiting.to,
+                vk::DependencyFlags::empty(),
+                if global { &memory } else { &[] },
+                &[],
+                &waiting.images,
+            );
+        }
+        waiting.images.clear();
+        waiting.from = vk::PipelineStageFlags::empty();
+        waiting.to = vk::PipelineStageFlags::empty();
+    }
+
+    /// The stages and accesses that use an image in `layout`, for `typed-barriers`: a texture is
+    /// taken to be read by fragments alone.
+    fn users(&self, layout: vk::ImageLayout) -> (vk::PipelineStageFlags, [vk::AccessFlags; 2]) {
+        use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as P};
+        let depth = P::EARLY_FRAGMENT_TESTS | P::LATE_FRAGMENT_TESTS;
+        let (color, tests) = (A::COLOR_ATTACHMENT_WRITE, A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+        match layout {
+            L::COLOR_ATTACHMENT_OPTIMAL => (
+                P::COLOR_ATTACHMENT_OUTPUT,
+                [color, color | A::COLOR_ATTACHMENT_READ],
+            ),
+            L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+                (depth, [tests, tests | A::DEPTH_STENCIL_ATTACHMENT_READ])
+            }
+            L::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+                depth | P::FRAGMENT_SHADER,
+                [tests, A::DEPTH_STENCIL_ATTACHMENT_READ | A::SHADER_READ],
+            ),
+            L::SHADER_READ_ONLY_OPTIMAL => (P::FRAGMENT_SHADER, [A::empty(), A::SHADER_READ]),
+            _ => (self.stages, self.accesses().into()),
+        }
+    }
+
+    /// Keeps a layout change for the next dependency.
+    fn wait(
+        &self,
+        barrier: vk::ImageMemoryBarrier<'static>,
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+    ) {
+        let mut waiting = self.waiting.borrow_mut();
+        let range = barrier.subresource_range;
+        let end = |r: vk::ImageSubresourceRange| r.base_array_layer.saturating_add(r.layer_count);
+        if waiting.images.iter().any(|b| {
+            let other = b.subresource_range;
+            b.image == barrier.image
+                && other.base_mip_level == range.base_mip_level
+                && other.base_array_layer < end(range)
+                && range.base_array_layer < end(other)
+        }) {
+            self.record_waiting(&mut waiting, false);
+        }
+        let (barrier, from, to) = if Self::typed() {
+            let ((from, [before, _]), (to, [_, after])) = (self.users(old), self.users(new));
+            let barrier = barrier.src_access_mask(before).dst_access_mask(after);
+            (barrier, from, to)
+        } else {
+            (barrier, self.stages, self.stages)
+        };
+        waiting.from |= from;
+        waiting.to |= to;
+        waiting.images.push(barrier);
+    }
+
+    /// Whether subresources in `before` need a barrier for their use in `layout`.
+    fn moves(before: vk::ImageLayout, layout: vk::ImageLayout) -> bool {
+        use vk::ImageLayout as L;
+        before != layout
+            || (Self::typed()
+                && matches!(
+                    layout,
+                    L::COLOR_ATTACHMENT_OPTIMAL | L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                ))
     }
 
     #[allow(unsafe_code)]
@@ -1035,6 +1183,11 @@ impl<'a> Recorder<'a> {
                 base_array_layer: layers.start,
                 layer_count: layers.end.saturating_sub(layers.start),
             })];
+        if Self::merges() {
+            let [barrier] = barrier;
+            self.wait(barrier, old, new);
+            return;
+        }
         // SAFETY: a live image of this device and a subresource range inside it. `old` is the
         // tracked layout. The source and destination stages chain with the global
         // dependencies of the stream, so earlier reads and writes finish first.
@@ -1072,7 +1225,7 @@ impl<'a> Recorder<'a> {
                 if let Some((first, before)) = run
                     && before != old
                 {
-                    if before != layout {
+                    if Self::moves(before, layout) {
                         self.layout_change(image, mip, first..layer, before, layout);
                     }
                     run = None;
@@ -1080,7 +1233,7 @@ impl<'a> Recorder<'a> {
                 run.get_or_insert((layer, old));
             }
             if let Some((first, before)) = run
-                && before != layout
+                && Self::moves(before, layout)
             {
                 self.layout_change(image, mip, first..layers.end, before, layout);
             }
@@ -1097,6 +1250,7 @@ impl<'a> Recorder<'a> {
         mip: u32,
         layer: u32,
     ) -> Result<(), Error> {
+        self.ready();
         let target = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         let format = image.spec.format;
         let range = vk::ImageSubresourceRange {
@@ -1232,6 +1386,7 @@ impl<'a> Recorder<'a> {
                 let whole = covers(&spec, to, size);
                 let target = L::TRANSFER_DST_OPTIMAL;
                 self.prepare(state, zero, to.texture, one(to.mip), layers, target, whole)?;
+                self.ready();
                 let image = state.images.get(&to.texture).ok_or(Error::ForeignOwner)?;
                 // SAFETY: validated buffer span and image region; the image is in
                 // TRANSFER_DST and both are live on this device.
@@ -1258,6 +1413,7 @@ impl<'a> Recorder<'a> {
                     source,
                     false,
                 )?;
+                self.ready();
                 let image = state.images.get(&from.texture).ok_or(Error::ForeignOwner)?;
                 // SAFETY: as above, with the image in TRANSFER_SRC.
                 unsafe {
@@ -1287,6 +1443,7 @@ impl<'a> Recorder<'a> {
                 let layers = layer_range(&dst, to, size);
                 let whole = covers(&dst, to, size);
                 self.prepare(state, zero, to.texture, one(to.mip), layers, target, whole)?;
+                self.ready();
                 let first = state.images.get(&from.texture).ok_or(Error::ForeignOwner)?;
                 let second = state.images.get(&to.texture).ok_or(Error::ForeignOwner)?;
                 // SAFETY: validated regions of two live images of one format, in the transfer
@@ -1801,12 +1958,14 @@ impl Device {
                         .or_else(|_| select_memory(memory, req, false, false))?;
                     let heap = super::memory::heap_of(memory, index);
                     accounts.check(heap, req.size)?;
-                    let allocation = device.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(req.size)
-                            .memory_type_index(index),
-                        None,
-                    )?;
+                    let mut only = vk::MemoryDedicatedAllocateInfo::default().image(raw);
+                    let mut info = vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(index);
+                    if spec.usage.attachment && speed::on("dedicated-targets") {
+                        info = info.push_next(&mut only);
+                    }
+                    let allocation = device.allocate_memory(&info, None)?;
                     if let Err(e) = device.bind_image_memory(raw, allocation, 0) {
                         device.free_memory(allocation, None);
                         return Err(Error::from(e));

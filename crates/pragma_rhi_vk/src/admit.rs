@@ -19,6 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::registry::{ModuleStage, Sampling, Scalar, Slot, TrustedModule, View};
+use crate::speed;
 
 /// The largest variable a shader may keep in function or private memory, in bytes.
 const MAX_VARIABLE: u32 = 65_536;
@@ -82,6 +83,7 @@ pub enum ImageLoadGuard {
 /// and NVIDIA 475.14 (GTX 650) passed zero instead of a flat integer between two stages created
 /// from one module, whose SPIR-V was valid.
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(pragma_speed, derive(Clone))]
 struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
@@ -153,6 +155,27 @@ impl AdmittedModule {
             entry.robust_images = guard == ImageLoadGuard::Device;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
+    }
+
+    /// The words as they came in place of what this crate wrote: the lower bound of what
+    /// admission costs. Nothing guards the shader any more.
+    #[cfg(pragma_speed)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn measured_with(self, words: &[u32]) -> Self {
+        if !speed::on("raw-shaders") {
+            return self;
+        }
+        Self(
+            self.0
+                .into_iter()
+                .map(|entry| {
+                    let mut entry = Entry::clone(&entry);
+                    entry.words = words.to_vec();
+                    Arc::new(entry)
+                })
+                .collect(),
+        )
     }
 
     /// The SPIR-V this crate wrote: one module per entry point, in source order.
@@ -260,15 +283,27 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection>
 fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
+    let unless = |switch| {
+        if speed::on(switch) {
+            BoundsCheckPolicy::Unchecked
+        } else {
+            BoundsCheckPolicy::Restrict
+        }
+    };
     Options {
         // naga lays out every array and structure, and later versions forbid that in function
         // and private memory (VUID-StandaloneSpirv-None-10684).
         lang_version: (1, 4),
-        flags: WriterFlags::CLAMP_FRAG_DEPTH,
+        flags: if speed::on("no-depth-clamp") {
+            WriterFlags::empty()
+        } else {
+            WriterFlags::CLAMP_FRAG_DEPTH
+        },
         bounds_check_policies: BoundsCheckPolicies {
-            index: BoundsCheckPolicy::Restrict,
-            buffer: BoundsCheckPolicy::Restrict,
+            index: unless("no-index-clamp"),
+            buffer: unless("no-buffer-clamp"),
             image_load: match guard {
+                _ if speed::on("no-load-guard") => BoundsCheckPolicy::Unchecked,
                 // The device checks, and the rewrite made the level exist.
                 ImageLoadGuard::Device => BoundsCheckPolicy::Unchecked,
                 ImageLoadGuard::Clamp => BoundsCheckPolicy::Restrict,
@@ -278,8 +313,8 @@ fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
         },
         // By a loop at the start of the entry point: needs no device feature.
         zero_initialize_workgroup_memory: ZeroInitializeWorkgroupMemoryMode::Polyfill,
-        force_loop_bounding: true,
-        emit_int_div_checks: true,
+        force_loop_bounding: !speed::on("no-loop-bound"),
+        emit_int_div_checks: !speed::on("no-division-test"),
         use_storage_input_output_16: false,
         ..Options::default()
     }

@@ -169,7 +169,10 @@ fn native_shader(
         return Ok(NativeShader::Trusted(trusted));
     }
     let module = module.ok_or_else(|| RhiError::backend("only a registry binary is unread"))?;
-    pragma_rhi_vk::AdmittedModule::with_guard(module, guard)
+    let admitted = pragma_rhi_vk::AdmittedModule::with_guard(module, guard);
+    #[cfg(pragma_speed)]
+    let admitted = admitted.map(|module| module.measured_with(words));
+    admitted
         .map(NativeShader::Admitted)
         .map_err(|refused| crate::screen::rejected(refused.rule, refused.message))
 }

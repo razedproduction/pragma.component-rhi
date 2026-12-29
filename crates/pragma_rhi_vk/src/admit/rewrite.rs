@@ -626,6 +626,9 @@ impl<'a> Rewriter<'a> {
 
     /// `value`, with every NaN component replaced by zero.
     fn without_nan(&mut self, value: Expr, size: Option<VectorSize>) -> Expr {
+        if crate::speed::on("no-nan-test") {
+            return value;
+        }
         let bits = self.add(Expression::As {
             expr: value,
             kind: ScalarKind::Uint,
@@ -954,7 +957,9 @@ impl<'a> Rewriter<'a> {
             },
             E::Binary { op, left, right } => {
                 let (value, mut count) = (self.at(left)?, self.at(right)?);
-                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) {
+                if matches!(op, BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight)
+                    && !crate::speed::on("no-shift-mask")
+                {
                     let size = vector_size(self.type_of(right));
                     let mask = self.splat(self.shift_mask, size);
                     count = self.binary(BinaryOperator::And, count, mask);

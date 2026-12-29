@@ -41,7 +41,7 @@ criterion = "0.8.2"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(pragma_staging)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(pragma_staging)", "cfg(pragma_speed)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
