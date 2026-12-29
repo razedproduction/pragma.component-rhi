@@ -7,7 +7,8 @@ Builds the renderer's `frame_budget` against this checkout with `--cfg pragma_sp
 directory of its own, and puts the renderer's Cargo.lock back. Then runs each scene without a
 switch and with each one, forwards and then backwards, and prints the medians of both runs, the
 change against the mean of the plain runs, and whether the last picture is the same. Without
-names all switches but the idle ones are run; `a+b` runs two at once. What follows `--` goes to the program.
+names all switches but the idle ones are run; `a+b` runs two at once. What follows `--` goes to the
+program; with `--passes` there, the times of each pass are printed too.
 """
 
 import argparse
@@ -20,7 +21,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = "https://github.com/razedproduction/pragma.component-rhi"
 # They leave the renderer's shaders as they are after optimization, so they run only by name.
-IDLE = {"no-index-clamp", "no-shift-mask", "no-division-test", "no-depth-clamp"}
+IDLE = {"raw-vertex", "raw-fragment", "raw-compute", "raw-version",
+        "raw-f-minmax", "raw-round-even", "n-minmax", "plain-round", "rows-kept", "times-columns",
+        "no-index-clamp", "no-shift-mask", "no-division-test", "no-depth-clamp"}
 WANTED = ("GPU passes", "of it record", "frame to frame")
 
 
@@ -59,6 +62,8 @@ def run(program, scene, switch, size, extra, out):
     for name in WANTED:
         found = re.search(re.escape(name) + r"\s+median\s+([\d.]+) ms", done.stdout)
         times[name] = float(found[1]) if found else float("nan")
+    for name, time in re.findall(r"^\S+ {9}(\S+/.+?)\s+median\s+([\d.]+) ms", done.stdout, re.M):
+        times[name] = float(time)
     picture = b"".join(p.read_bytes() for p in sorted(out.glob("*.rgba8")))
     return times, picture
 
@@ -71,7 +76,8 @@ def difference(a, b):
     if len(a) != len(b):
         return "another size"
     steps = [abs(x - y) for x, y in zip(a, b) if x != y]
-    return f"{len(steps)} bytes, at most {max(steps)}"
+    more = lambda n: sum(s > n for s in steps)
+    return f"{len(steps)} bytes, {more(1)} by over 1, {more(8)} by over 8, at most {max(steps)}"
 
 
 def main():
@@ -92,7 +98,7 @@ def main():
     failed = False
     for scene in args.scene or ["relief"]:
         results = {}
-        plain = None
+        plain = raw = None
         for switch in order + order[::-1]:
             out = ROOT / "target/speed-pictures" / (switch or "plain")
             times, picture = run(program, scene, switch, args.size, extra, out)
@@ -101,7 +107,12 @@ def main():
                 failed = True
                 continue
             plain = plain or picture
-            results.setdefault(switch, []).append((times, difference(plain, picture)))
+            raw = picture if switch == "raw-split" else raw
+            found = difference(plain, picture)
+            # What makes our words draw as Slang's do is found where this says "same".
+            if raw and switch not in ("", "raw-split"):
+                found += f"; to raw-split: {difference(raw, picture)}"
+            results.setdefault(switch, []).append((times, found))
         if "" not in results:
             continue
         mean = lambda rows, name: sum(t[name] for t, _ in rows) / len(rows)
@@ -113,6 +124,15 @@ def main():
             pictures = " / ".join(sorted({d for _, d in rows}))
             print(f"{switch or 'plain':<34}{change:+7.1f} %  {each:<36}"
                   f"{mean(rows, WANTED[1]):7.3f}  {pictures}", flush=True)
+        passes = [name for name in results[""][0][0] if name not in WANTED]
+        if passes:
+            print(f"\n{scene}: each pass, ms of plain, then the difference in ms\n{'':<34}{'plain':>9}"
+                  + "".join(f" {s:>{max(9, len(s))}}" for s in results if s))
+        for name in passes:
+            of = lambda rows: sum(t.get(name, 0.0) for t, _ in rows) / len(rows)
+            plain_ms = of(results[""])
+            print(f"{name:<34}{plain_ms:9.3f}" + "".join(
+                f" {of(rows) - plain_ms:>+{max(9, len(s))}.3f}" for s, rows in results.items() if s))
     return failed
 
 

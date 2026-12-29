@@ -29,7 +29,10 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 | Switch | What it does | Shows best in | Safe as a repair? |
 |---|---|---|---|
 | `raw-shaders` | the driver gets the SPIR-V of Slang and not ours | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together |
-| `raw-split` | as `raw-shaders`, but each stage gets a module with its entry point alone | `lamps`, `statues` | no: tells whether pictures differ because stages share a module, see "Pictures" |
+| `raw-split` | as `raw-shaders`, but each stage gets a module with its entry point alone | `lamps`, `statues` | no. Same picture and times as `raw-shaders` |
+| `raw-vertex`, `raw-fragment`, `raw-compute` | `raw-split` for one kind of stage; the others keep our words | the same | no: they find what changes the pictures, see "Pictures" |
+| `rows-kept`, `times-columns`, `n-minmax`, `plain-round` | our words with all guards, one step closer to Slang's | the same | the same |
+| `raw-version`, `raw-f-minmax`, `raw-round-even` | with one of the raw switches: Slang's words, one step closer to ours | the same | the same |
 | `buffers-clamped` | as it was before #106: every index into a buffer is clamped, `robustBufferAccess2` is off | `statues`, `relief` | the comparison for the repair |
 | `robust-access-1` | the bare indices of #106 with `robustBufferAccess` alone | the same | no: see #106. Says what the weaker feature would bring, if the card has only that |
 | `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | no: undefined for arrays of fixed length, see #106 |
@@ -78,7 +81,21 @@ With 27 to 29 passes (`--quality high`: shadows, sky, bloom, local exposure), an
 So shaders are the whole gain. `dedicated-targets` and `late-wait` get no repair now. (`late-wait` offscreen does
 nothing by design: its zero says nothing about a window.)
 
+`typed-barriers` gets no repair either: 0 to 0.3% with 27 to 29 passes is below what the work is worth. The case that
+would change that is a tile based GPU, where a wait for all stages keeps the vertex work of one pass from overlapping the
+fragments of the one before. None is among the supported cards; measure again when one is.
+
 ## Repairs
+
+On the GTX 650, driver 475.14, at `7d3879c`; all pictures equal byte for byte. The card has `robustBufferAccess2`.
+
+| Scene | before (`every-loop-counted+buffers-clamped`) | now | of it loops back | buffers back | `raw-split` below now |
+|---|---:|---:|---:|---:|---:|
+| relief | 20.75 ms | 17.67 ms | +9.4% | +6.8% | 1.1% |
+| lamps | 5.10 ms | 4.42 ms | +6.4% | +6.6% | 2.7% |
+| statues | 18.67 ms | 16.03 ms | +8.9% | +4.3% | 2.1% |
+| relief, all effects | 72.52 ms | 60.50 ms | | | 7.0% |
+| court, all effects | 68.71 ms | 61.00 ms | | | 3.8% |
 
 **Loops, #105.** 25 of 1,120 loops in the renderer's entry points keep a counter, none of them in `lit`, `lit_maps`,
 `ambient_occlusion`, `temporal`, `develop` or `upscale`:
@@ -101,13 +118,36 @@ an analysis of ranges through all of these, for about 1%.
 
 ## Pictures
 
-`raw-shaders` changes pictures of the 3D scenes on the GTX 650, while each `no-*` alone does not, and on lavapipe all are
-equal. Not explained yet. The suspect: this driver passed zero in place of a flat integer between two stages made from
-one module whose SPIR-V was valid (`Entry` in `admit.rs`; that is why admission writes a module for each entry
-point), and `raw-shaders` hands over Slang's module with all its entry points. `lit` passes the
-number of the material and of the object that way. `raw-split` decides: if its picture is that of `plain`, it is the
-driver, and the times of `raw-shaders` in 3D are of a wrong picture. The 2D shaders pass flat integers
-too and are equal; their modules have one vertex entry point, those of `lit` four.
+`raw-shaders` changes pictures of the 3D scenes on the GTX 650, while each `no-*` alone does not. On lavapipe all are
+equal, so only the card can say why.
+
+**Refuted:** that the driver mixes up entry points of one module. `raw-split`, one entry point in each, gives the
+picture of `raw-shaders` to the byte count.
+
+**What differs.** Slang's words and ours without guards, both optimized by `spirv-opt -O` and their instructions
+counted, for all 1,018 entry points of the renderer:
+
+| Slang | ours | Meaning | Switch |
+|---|---|---|---|
+| matrix in a buffer `RowMajor`, `v * M` | `ColMajor`, `OpTranspose`, `v * M` | same sums; the driver may add or fuse them in another order | `rows-kept`, `times-columns` |
+| `NMin`, `NMax` | `FMin`, `FMax` | differ for a NaN alone | `n-minmax`, `raw-f-minmax` |
+| `Round` | `RoundEven` | differ at exactly one half, where `Round` is open | `plain-round`, `raw-round-even` |
+| `SClamp` | `SMax`, `SMin` | the same | none |
+| `OpFUnordNotEqual` | `OpFOrdNotEqual` | **ours is wrong for a NaN**, see below | none |
+| `OpSRem` (`outline` alone) | division, product, difference | the same | none |
+| SPIR-V 1.5 | 1.4 | | `raw-version` |
+
+Inputs and outputs of every entry point have the same types, locations, `Flat` and `Invariant`; `NoContraction` is in
+neither; matrix layouts, strides and offsets agree. Slang's words read no variable before it is written: the one
+undefined value in `lit`, the fourth component of a color, is dropped unread, in ours too.
+So nothing found makes our picture wrong for numbers. What fits best is the order of the sums in the position
+of a vertex: allowed to differ, and it moves edges and which of two close surfaces wins. That is a guess until the card says so.
+The count of instructions does not see their order or operands; the equal pictures on lavapipe cover those.
+
+**`!=` of a NaN.** naga writes `a != b` of floats as `OpFOrdNotEqual`, false when one is a NaN; Slang means true. So
+`x != x` never finds one. `isnan` of Slang is not concerned. In the renderer: `tangent.w != 0.0`, `weight != 0.0`,
+`any(turn != 0.0)` and the like, wrong only if the data hold a NaN. The repair is small (`!(a == b)`), but it could change
+a picture, so it waits for a decision.
 
 ## Findings
 

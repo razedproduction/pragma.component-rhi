@@ -13,6 +13,8 @@
 mod finish;
 mod interface;
 mod loops;
+#[cfg(pragma_speed)]
+mod measure;
 mod rewrite;
 
 use std::ffi::CString;
@@ -207,6 +209,8 @@ impl AdmittedModule {
         for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
             let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
+            #[cfg(pragma_speed)]
+            measure::ours(&mut entry.words);
             entry.draw_parameters = emitted.draw_parameters;
             entry.cube_arrays = emitted.cube_arrays;
             entry.robust_images = guards.loads == ImageLoadGuard::Device;
@@ -221,19 +225,19 @@ impl AdmittedModule {
     #[doc(hidden)]
     #[must_use]
     pub fn measured_with(self, words: &[u32]) -> Self {
-        let split = speed::on("raw-split");
-        if !split && !speed::on("raw-shaders") {
-            return self;
-        }
+        let whole = speed::on("raw-shaders");
         Self(
             self.0
                 .into_iter()
                 .map(|entry| {
+                    if !whole && !measure::wants_raw(entry.stage) {
+                        return entry;
+                    }
                     let mut entry = Entry::clone(&entry);
-                    entry.words = if split {
-                        alone(words, entry.stage, &entry.name)
-                    } else {
+                    entry.words = if whole {
                         words.to_vec()
+                    } else {
+                        measure::raw(words, entry.stage, &entry.name)
                     };
                     Arc::new(entry)
                 })
@@ -317,52 +321,6 @@ impl StageModule {
             Source::Admitted(entry) => &entry.name,
         }
     }
-}
-
-/// A module with one of its entry points: the declarations of the others left out, and nothing
-/// else touched. Their functions stay, called by nobody.
-#[cfg(pragma_speed)]
-fn alone(words: &[u32], stage: ModuleStage, name: &std::ffi::CStr) -> Vec<u32> {
-    let model = match stage {
-        ModuleStage::Vertex => 0,
-        ModuleStage::Fragment => 4,
-        ModuleStage::Compute => 5,
-    };
-    let mut wanted = name.to_bytes_with_nul().to_vec();
-    wanted.resize(wanted.len().next_multiple_of(4), 0);
-    let wanted: Vec<u32> = wanted
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| u32::from_le_bytes(*w))
-        .collect();
-    let (header, mut rest) = words.split_at_checked(5).unwrap_or((words, &[]));
-    let mut out = header.to_vec();
-    let mut dropped = Vec::new();
-    while let Some(first) = rest.first() {
-        let length = (first >> 16).max(1) as usize;
-        let Some((whole, tail)) = rest.split_at_checked(length) else {
-            break;
-        };
-        rest = tail;
-        let keep = match (first & 0xffff, whole) {
-            // OpEntryPoint: model, function, name, interface.
-            (15, [_, its, function, text @ ..]) => {
-                let keep = *its == model && text.starts_with(&wanted);
-                if !keep {
-                    dropped.push(*function);
-                }
-                keep
-            }
-            // OpExecutionMode and OpExecutionModeId, which come after all entry points.
-            (16 | 331, [_, function, ..]) => !dropped.contains(function),
-            _ => true,
-        };
-        if keep {
-            out.extend_from_slice(whole);
-        }
-    }
-    out
 }
 
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
