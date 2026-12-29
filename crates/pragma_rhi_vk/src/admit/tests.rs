@@ -21,11 +21,19 @@ fn admit_module(module: &naga::Module) -> AdmittedModule {
     for guard in [ImageLoadGuard::Device, ImageLoadGuard::Zero] {
         admit_guarded(module, guard);
     }
+    admit_with(
+        module,
+        Guards::new(ImageLoadGuard::Clamp, BufferGuard::Device),
+    );
     admit_guarded(module, ImageLoadGuard::Clamp)
 }
 
 fn admit_guarded(module: &naga::Module, guard: ImageLoadGuard) -> AdmittedModule {
-    let admitted = AdmittedModule::with_guard(module, guard).unwrap_or_else(|e| panic!("{e}"));
+    admit_with(module, Guards::new(guard, BufferGuard::Clamp))
+}
+
+fn admit_with(module: &naga::Module, guards: Guards) -> AdmittedModule {
+    let admitted = AdmittedModule::with_guards(module, guards).unwrap_or_else(|e| panic!("{e}"));
     if let Some(validator) = std::env::var_os("PRAGMA_SPIRV_VAL") {
         for words in admitted.modules() {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -755,7 +763,7 @@ fn naga_still_needs_the_corrections() {
             &module,
             &validate(&module).unwrap(),
             &module.entry_points[0],
-            ImageLoadGuard::default(),
+            Guards::default(),
         )
         .unwrap()
     };
@@ -775,7 +783,7 @@ fn naga_still_needs_the_corrections() {
         &module,
         &validate(&module).unwrap(),
         &module.entry_points[0],
-        ImageLoadGuard::default(),
+        Guards::default(),
     )
     .unwrap();
     assert!(
@@ -1118,5 +1126,55 @@ fn guarded_loads_of_samples_are_valid() {
         ] {
             assert_eq!(load(guard, texture, arguments)(FETCH), 1, "{texture}");
         }
+    }
+}
+
+/// Where the device checks ranges, only an index into a runtime-sized array of a read-only
+/// storage buffer goes bare. The device does not see the end of anything else (DECISIONS.md #106).
+#[test]
+fn a_device_that_checks_ranges_gets_bare_arrays() {
+    let globals = "struct S { v: vec4u, m: mat4x4f, a: array<vec4u, 4> }
+         struct T { head: u32, tail: array<S> }
+         @group(0) @binding(0) var<storage, read> r: array<u32>;
+         @group(0) @binding(1) var<storage, read> t: T;
+         @group(0) @binding(2) var<storage, read_write> w: array<u32>;
+         @group(0) @binding(3) var<uniform> u: S;
+         @group(0) @binding(4) var<storage, read_write> o: array<atomic<u32>>;
+         var<workgroup> g: array<u32, 4>;";
+    // `UMin` of GLSL.std.450, and `OpArrayLength`.
+    let count = |body: &str, buffers| {
+        let module = wgsl(&compute(globals, &format!("var i = w[0]; {body}")));
+        let module = admit_with(&module, Guards::new(ImageLoadGuard::Clamp, buffers));
+        let words = words(&module);
+        let clamps = words
+            .windows(5)
+            .filter(|w| w[0] == ((7 << 16) | 12) && w[4] == 38);
+        let lengths = words.iter().filter(|w| **w == ((5 << 16) | 68));
+        (clamps.count(), lengths.count())
+    };
+    // The first and the last access to `w` are in every line: both constants.
+    let base = count("w[0] = 1u;", BufferGuard::Device);
+    assert_eq!(base, count("w[0] = 1u;", BufferGuard::Clamp));
+    for (body, clamped, bare) in [
+        ("w[0] = r[i];", (1, 1), (0, 0)),
+        ("w[0] = r[7];", (1, 1), (0, 0)),
+        ("w[0] = t.tail[i].v.x;", (1, 1), (0, 0)),
+        // What lies inside of an element is clamped, the element is not.
+        ("w[0] = t.tail[i].v[i];", (2, 1), (1, 0)),
+        ("w[0] = t.tail[i].a[i].x;", (2, 1), (1, 0)),
+        ("w[0] = u32(t.tail[i].m[i].x);", (2, 1), (1, 0)),
+        ("w[0] = u32(t.tail[i].m[1][i]);", (2, 1), (1, 0)),
+        // Nothing else changes.
+        ("w[0] = u.a[i].x;", (1, 0), (1, 0)),
+        ("w[0] = u.v[i];", (1, 0), (1, 0)),
+        ("w[0] = w[i];", (1, 1), (1, 1)),
+        ("w[0] = w[i32(i)];", (1, 1), (1, 1)),
+        ("w[i] = 1u; w[0] = 1u;", (1, 1), (1, 1)),
+        ("w[0] = atomicAdd(&o[i], 1u);", (1, 1), (1, 1)),
+        ("w[0] = g[i];", (1, 0), (1, 0)),
+    ] {
+        let plus = |n: (usize, usize)| (base.0 + n.0, base.1 + n.1);
+        assert_eq!(count(body, BufferGuard::Clamp), plus(clamped), "{body}");
+        assert_eq!(count(body, BufferGuard::Device), plus(bare), "{body}");
     }
 }

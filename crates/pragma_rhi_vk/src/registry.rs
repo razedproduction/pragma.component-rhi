@@ -61,6 +61,7 @@ pub(crate) struct View<'a> {
     pub(crate) draw_parameters: bool,
     /// The code relies on the device to check texel loads.
     pub(crate) robust_images: bool,
+    pub(crate) robust_buffers: bool,
     /// The code declares the capability SampledCubeArray.
     pub(crate) cube_arrays: bool,
     /// Whether the module is an application's.
@@ -395,6 +396,7 @@ impl TrustedModule {
             shared: 0,
             draw_parameters: matches!(self.name(), "quadVS"),
             robust_images: false,
+            robust_buffers: false,
             cube_arrays: false,
             admitted: false,
         }

@@ -527,7 +527,8 @@ and `f32tof16`, which need 16-bit types. lavapipe on a processor without F16C
 crashes on the former (#99). `GetDimensions` gives the layers of a 2D array and the
 cubes of an array of cubes, of the view and not of the texture.
 
-**What becomes defined.** An index out of range is clamped to the last element; a texel outside
+**What becomes defined.** An index out of range is clamped to the last element,
+but for read-only storage buffers (below); a texel outside
 an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
 `x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
 or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
@@ -538,6 +539,11 @@ needs none, if the loop writes neither `i` nor `b`, and `b` is no element of a s
 With `i <= b` the bound must be a constant, or `min(b, constant)`. A `while` over floats and a condition
 `i < n && other` are counted: write the second test as an `if (!other) break;` in the body. `cargo run -p
 pragma_rhi_vk --example shader_census -- FILES` counts the loops of each entry point, and those with a counter.
+
+**Reads outside a read-only storage buffer** (#106). Where the adapter has `robustBufferAccess2`, the
+device checks an index into a runtime-sized array (`StructuredBuffer`), and the read gives zero or a
+value of the bound range. Elsewhere the shader clamps it to the last element. A range of the same buffer that
+the group does not name is never read. `Adapter::buffer_guard` of the leaf tells which one it is.
 
 **Texel loads outside an image** (#79). The admission writes one of three guards;
 `Adapter::image_load_guard` of the leaf tells which one fits the adapter.

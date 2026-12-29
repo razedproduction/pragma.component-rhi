@@ -1,7 +1,7 @@
 //! What admission does to shaders: for each SPIR-V file named, its instructions as they came and
 //! as the driver gets them. `--dump DIR` also writes the emitted modules.
 //!
-//! `cargo run -p pragma_rhi_vk --example shader_census -- [--guard clamp|device|zero] FILES`
+//! `cargo run -p pragma_rhi_vk --example shader_census -- [--guard clamp|device|zero] [--clamp-buffers] FILES`
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::print_stderr,
@@ -11,7 +11,7 @@
 
 use std::{collections::HashMap, error::Error, path::PathBuf};
 
-use pragma_rhi_vk::{AdmittedModule, ImageLoadGuard};
+use pragma_rhi_vk::{AdmittedModule, BufferGuard, Guards, ImageLoadGuard};
 
 /// What the table counts, all over the whole module.
 #[derive(Default, Clone, Copy)]
@@ -141,6 +141,7 @@ fn count(words: &[u32]) -> Count {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut guard = ImageLoadGuard::Device;
+    let mut buffers = BufferGuard::Device;
     let mut dump = None;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -153,6 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     _ => ImageLoadGuard::Device,
                 }
             }
+            "--clamp-buffers" => buffers = BufferGuard::Clamp,
             "--dump" => dump = args.next().map(PathBuf::from),
             _ => files.push(PathBuf::from(arg)),
         }
@@ -181,7 +183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
         };
-        let admitted = AdmittedModule::with_guard(&module, guard)?;
+        let admitted = AdmittedModule::with_guards(&module, Guards::new(guard, buffers))?;
         for (entry, words) in module.entry_points.iter().zip(admitted.modules()) {
             print(&format!("  {} emitted", entry.name), count(words));
             if let Some(dir) = &dump {

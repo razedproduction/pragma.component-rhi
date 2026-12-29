@@ -479,7 +479,10 @@ mod tests {
                 "it steps over the end",
             ),
             ("for (; i < 4u; i *= 2u) { w[0] = 1u; }", "it is not a sum"),
-            ("for (; i < 4u; i = 1u * i) { w[0] = 1u; }", "it is not a sum"),
+            (
+                "for (; i < 4u; i = 1u * i) { w[0] = 1u; }",
+                "it is not a sum",
+            ),
             (
                 "for (; i < 4u; i = n + 1u) { w[0] = 1u; }",
                 "another variable moves",

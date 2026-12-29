@@ -173,6 +173,8 @@ pub struct Adapter {
     robust: bool,
     /// Texel loads outside an image read zero by themselves (`robustImageAccess`).
     robust_images: bool,
+    /// Buffers are checked against the range of the descriptor (`robustBufferAccess2`).
+    robust_buffers: bool,
     bits: u32,
     family: u32,
     /// The device extension for swapchains exists.
@@ -265,13 +267,17 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
         let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
         let mut draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
         let mut images = vk::PhysicalDeviceImageRobustnessFeaturesEXT::default();
+        let mut buffers = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut draw)
             .push_next(&mut timeline);
         if has(ash::ext::image_robustness::NAME) {
             features = features.push_next(&mut images);
         }
-        // SAFETY: core 1.2 queries and one of a listed extension, unique output chain and live device as above.
+        if has(ash::ext::robustness2::NAME) {
+            features = features.push_next(&mut buffers);
+        }
+        // SAFETY: core 1.2 queries and those of listed extensions, unique output chain and live device as above.
         let (families, memory) = unsafe {
             i.get_physical_device_features2(physical, &mut features);
             (
@@ -316,6 +322,7 @@ fn enumerate(runtime: &Arc<Runtime>) -> Result<Vec<Adapter>, Error> {
                 .find(|name| has(name)),
                 robust,
                 robust_images: images.robust_image_access != 0,
+                robust_buffers: robust && buffers.robust_buffer_access2 != 0,
                 wave: subgroup
                     .supported_stages
                     .contains(vk::ShaderStageFlags::COMPUTE)
@@ -376,6 +383,30 @@ impl Adapter {
         } else {
             crate::ImageLoadGuard::Clamp
         }
+    }
+    /// The cheapest guard for read-only storage buffers that is safe on this adapter, like
+    /// [`Self::image_load_guard`].
+    pub fn buffer_guard(&self) -> crate::BufferGuard {
+        if self.checks_ranges() && !crate::speed::on("buffers-clamped") {
+            crate::BufferGuard::Device
+        } else {
+            crate::BufferGuard::Clamp
+        }
+    }
+    /// Both guards, for [`AdmittedModule::with_guards`](crate::AdmittedModule::with_guards).
+    pub fn guards(&self) -> crate::Guards {
+        crate::Guards::new(self.image_load_guard(), self.buffer_guard())
+    }
+    /// The switch measures the weaker feature, which every device has, in place of the other.
+    fn checks_ranges(&self) -> bool {
+        self.robust_buffers || crate::speed::on("robust-access-1")
+    }
+    /// Whether the device is made with `robustBufferAccess2`.
+    fn takes_robust_buffers(&self) -> bool {
+        self.robust_buffers
+            && !["robust-access-1", "buffers-clamped", "no-robust-access"]
+                .into_iter()
+                .any(crate::speed::on)
     }
     /// The block-compressed families this adapter can enable for textures.
     pub fn compression(&self) -> texture::Compression {
@@ -465,12 +496,17 @@ impl Adapter {
             .robust_buffer_access(self.robust && !crate::speed::on("no-robust-access"));
         let mut images =
             vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
-        let mut extensions = Vec::with_capacity(3);
+        let mut extensions = Vec::with_capacity(5);
         if self.swapchain {
             extensions.push(ash::khr::swapchain::NAME.as_ptr());
         }
         if self.robust_images {
             extensions.push(ash::ext::image_robustness::NAME.as_ptr());
+        }
+        let mut buffers =
+            vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
+        if self.takes_robust_buffers() {
+            extensions.push(ash::ext::robustness2::NAME.as_ptr());
         }
         if let Some(name) = self.store_none {
             extensions.push(name.as_ptr());
@@ -486,6 +522,9 @@ impl Adapter {
             .push_next(&mut timeline);
         if self.robust_images {
             info = info.push_next(&mut images);
+        }
+        if self.takes_robust_buffers() {
+            info = info.push_next(&mut buffers);
         }
         // Until the functions of the device are loaded; a failure below drops the device.
         let loader = super::loader_lock();
@@ -876,6 +915,10 @@ impl Device {
     /// See [`Adapter::image_load_guard`].
     pub fn image_load_guard(&self) -> crate::ImageLoadGuard {
         self.adapter.image_load_guard()
+    }
+    /// See [`Adapter::guards`].
+    pub fn guards(&self) -> crate::Guards {
+        self.adapter.guards()
     }
     /// End this device epoch for recovery tests.
     pub fn lose(&mut self) {

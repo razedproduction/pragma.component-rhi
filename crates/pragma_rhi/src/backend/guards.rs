@@ -51,14 +51,16 @@ fn open(provider: Provider, features: DeviceFeatures) -> T<Device> {
 /// The guard the device takes by itself.
 fn own_guard(d: &Device) -> Option<ImageLoadGuard> {
     match &d.backend {
-        DeviceBackend::Native(d) => Some(d.image_load_guard()),
+        DeviceBackend::Native(d) => Some(d.guards().loads),
         _ => None,
     }
 }
 
 fn set_guard(d: &mut Device, guard: ImageLoadGuard) {
     if let DeviceBackend::Native(d) = &mut d.backend {
-        d.guard = Some(guard);
+        let mut guards = d.guards();
+        guards.loads = guard;
+        d.guard = Some(guards);
     }
 }
 

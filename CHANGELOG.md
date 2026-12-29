@@ -37,6 +37,10 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 
 - Native: a loop over an integer that provably ends runs without the counter that ends endless loops
   (DECISIONS #105).
+- Native, on a device with `robustBufferAccess2`: no clamp of indices into a `StructuredBuffer`. A
+  read outside gives zero or a value of the bound range; it gave the last element (DECISIONS #106).
+- Leaf: `BufferGuard`, `Guards`, `AdmittedModule::with_guards`, `Adapter::buffer_guard`,
+  `Adapter::guards` and `Device::guards`.
 
 ### Changed (gaps found by the renderer)
 

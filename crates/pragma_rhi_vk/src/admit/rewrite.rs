@@ -35,13 +35,18 @@
 //! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
 //! drop the layout decorations Vulkan refuses there.
 
+use std::collections::BTreeMap;
+
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal,
     LocalVariable, Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner,
     VectorSize,
 };
 
-use super::{ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, loops, refuse};
+use super::{
+    BufferGuard, Guards, ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection,
+    loops, refuse,
+};
 
 use crate::speed;
 
@@ -130,7 +135,7 @@ fn check_depth_mode(module: &Module, entry: &naga::EntryPoint) -> Result<(), Rej
 pub(super) fn rewrite(
     module: &Module,
     info: &naga::valid::ModuleInfo,
-    guard: ImageLoadGuard,
+    guards: Guards,
 ) -> Result<Module, Rejection> {
     check_expansion(module)?;
     let mut memory = 0u32;
@@ -151,8 +156,15 @@ pub(super) fn rewrite(
         Span::UNDEFINED,
     );
     for (handle, function) in module.functions.iter() {
-        let new = Rewriter::new(module, function, &info[handle], guard, counter, &mut memory)?
-            .run(&mut whole_workgroup_array)?;
+        let new = Rewriter::new(
+            module,
+            function,
+            &info[handle],
+            guards,
+            counter,
+            &mut memory,
+        )?
+        .run(&mut whole_workgroup_array)?;
         out.functions.append(new, Span::UNDEFINED);
     }
     for (index, entry) in out.entry_points.iter_mut().enumerate() {
@@ -160,7 +172,7 @@ pub(super) fn rewrite(
             module,
             &entry.function,
             info.get_entry_point(index),
-            guard,
+            guards,
             counter,
             &mut memory,
         )?
@@ -463,12 +475,15 @@ struct Rewriter<'a> {
     magnitude: Handle<Expression>,
     infinity: Handle<Expression>,
     zero: Handle<Expression>,
-    guard: ImageLoadGuard,
+    guards: Guards,
     /// For loads whose level or sample the shader has to check, if there are any.
     levels: Option<LevelLiterals>,
     /// The type of a loop's counter, and the counters: variables the function gets.
     counter: Handle<Type>,
     locals: Arena<LocalVariable>,
+    /// The numbers that clamps of buffer indices need. A literal may not be a part of what a
+    /// statement evaluates, so all stand before the first expression.
+    numbers: BTreeMap<u32, Expr>,
 }
 
 /// Level zero and a coordinate no image has, signed and unsigned.
@@ -484,7 +499,7 @@ impl<'a> Rewriter<'a> {
         module: &'a Module,
         old: &'a Function,
         info: &'a naga::valid::FunctionInfo,
-        guard: ImageLoadGuard,
+        guards: Guards,
         counter: Handle<Type>,
         memory: &mut u32,
     ) -> Result<Self, Rejection> {
@@ -504,16 +519,15 @@ impl<'a> Rewriter<'a> {
                 | Expression::ImageLoad { sample: Some(index), .. }
                 if !is_zero(module, old, *index))
         };
-        let levels =
-            (guard == ImageLoadGuard::Device && old.expressions.iter().any(unknown)).then(|| {
-                LevelLiterals {
-                    zero: [literal(Literal::I32(0)), literal(Literal::U32(0))],
-                    outside: [
-                        literal(Literal::I32(i32::MAX)),
-                        literal(Literal::U32(i32::MAX.unsigned_abs())),
-                    ],
-                }
-            });
+        let levels = (guards.loads == ImageLoadGuard::Device
+            && old.expressions.iter().any(unknown))
+        .then(|| LevelLiterals {
+            zero: [literal(Literal::I32(0)), literal(Literal::U32(0))],
+            outside: [
+                literal(Literal::I32(i32::MAX)),
+                literal(Literal::U32(i32::MAX.unsigned_abs())),
+            ],
+        });
         Ok(Self {
             module,
             old,
@@ -527,14 +541,16 @@ impl<'a> Rewriter<'a> {
             magnitude,
             infinity,
             zero,
-            guard,
+            guards,
             levels,
             counter,
             locals: old.local_variables.clone(),
+            numbers: BTreeMap::new(),
         })
     }
 
     fn run(mut self, whole_workgroup_array: &mut bool) -> Result<Function, Rejection> {
+        self.add_numbers();
         for (_, expr) in self.old.expressions.iter() {
             let before = self.new.len();
             let expr = self.expression(expr, whole_workgroup_array)?;
@@ -677,6 +693,99 @@ impl<'a> Rewriter<'a> {
             kind: ScalarKind::Sint,
             convert: None,
         })
+    }
+
+    /// The same bits as an unsigned integer.
+    fn unsigned(&mut self, expr: Expr) -> Expr {
+        self.add(Expression::As {
+            expr,
+            kind: ScalarKind::Uint,
+            convert: None,
+        })
+    }
+
+    /// The number of elements behind a pointer into a buffer, if an index has to be clamped
+    /// here: naga's writer clamps none where the device checks some. What the device checks is
+    /// the range of the descriptor, so not the end of an array of fixed length, nor of a vector
+    /// or a matrix; and an atomic outside of the range returns poison, so nothing writable.
+    fn unguarded(&self, base: Expr) -> Option<ArraySize> {
+        if self.guards.buffers != BufferGuard::Device || speed::on("no-buffer-clamp") {
+            return None;
+        }
+        let fixed = |n: u32| core::num::NonZeroU32::new(n).map(ArraySize::Constant);
+        let (space, length) = match *self.type_of(base) {
+            TypeInner::Pointer { base, space } => {
+                let length = match self.module.types.get_handle(base).ok()?.inner {
+                    TypeInner::Array { size, .. } => Some(size),
+                    TypeInner::Vector { size, .. } => fixed(size as u32),
+                    TypeInner::Matrix { columns, .. } => fixed(columns as u32),
+                    _ => None,
+                };
+                (space, length?)
+            }
+            TypeInner::ValuePointer {
+                size: Some(size),
+                space,
+                ..
+            } => (space, fixed(size as u32)?),
+            _ => return None,
+        };
+        let read_only = AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD,
+        };
+        match (space, length) {
+            (space, ArraySize::Dynamic) if space == read_only => None,
+            (AddressSpace::Storage { .. } | AddressSpace::Uniform, length) => Some(length),
+            _ => None,
+        }
+    }
+
+    /// `index` or the last one. No array is empty: a bound range holds an element.
+    fn within(&mut self, base: Expr, index: Expr, length: ArraySize) -> Result<Expr, Rejection> {
+        let last = match length {
+            ArraySize::Constant(length) => self.number(length.get().saturating_sub(1))?,
+            _ => {
+                let length = self.add(Expression::ArrayLength(base));
+                let one = self.number(1)?;
+                self.binary(BinaryOperator::Subtract, length, one)
+            }
+        };
+        Ok(self.add(Expression::Math {
+            fun: naga::MathFunction::Min,
+            arg: index,
+            arg1: Some(last),
+            arg2: None,
+            arg3: None,
+        }))
+    }
+
+    /// Adds every number [`Self::within`] and its callers will ask for.
+    fn add_numbers(&mut self) {
+        for (_, expr) in self.old.expressions.iter() {
+            let (base, index) = match *expr {
+                Expression::Access { base, .. } => (base, None),
+                Expression::AccessIndex { base, index } => (base, Some(index)),
+                _ => continue,
+            };
+            let numbers = match (self.unguarded(base), index) {
+                (Some(ArraySize::Constant(length)), None) => {
+                    [Some(length.get().saturating_sub(1)), None]
+                }
+                (Some(ArraySize::Dynamic), index) => [Some(1), index],
+                _ => continue,
+            };
+            for number in numbers.into_iter().flatten() {
+                if !self.numbers.contains_key(&number) {
+                    let literal = self.add(Expression::Literal(Literal::U32(number)));
+                    self.numbers.insert(number, literal);
+                }
+            }
+        }
+    }
+
+    fn number(&self, number: u32) -> Result<Expr, Rejection> {
+        let found = self.numbers.get(&number).copied();
+        found.map_or_else(|| refuse("validation", INTERNAL), Ok)
     }
 
     /// The coordinate and the level or sample of a load where the device checks the coordinate
@@ -829,14 +938,37 @@ impl<'a> Rewriter<'a> {
                     components: parts,
                 }
             }
-            E::Access { base, index } => E::Access {
-                base: self.at(base)?,
-                index: self.at(index)?,
-            },
-            E::AccessIndex { base, index } => E::AccessIndex {
-                base: self.at(base)?,
-                index,
-            },
+            E::Access { base, index } => {
+                let length = self.unguarded(base);
+                let (base, new) = (self.at(base)?, self.at(index)?);
+                E::Access {
+                    base,
+                    index: match length {
+                        Some(length) => {
+                            // A negative index is a large unsigned one.
+                            let sint = self.type_of(index).scalar_kind() == Some(ScalarKind::Sint);
+                            let new = if sint { self.unsigned(new) } else { new };
+                            self.within(base, new, length)?
+                        }
+                        None => new,
+                    },
+                }
+            }
+            E::AccessIndex { base, index } => {
+                let length = self.unguarded(base);
+                let base = self.at(base)?;
+                match length {
+                    // The validator checked it against every fixed length.
+                    Some(length @ ArraySize::Dynamic) => {
+                        let index = self.number(index)?;
+                        E::Access {
+                            base,
+                            index: self.within(base, index, length)?,
+                        }
+                    }
+                    _ => E::AccessIndex { base, index },
+                }
+            }
             E::Splat { size, value } => E::Splat {
                 size,
                 value: self.at(value)?,
@@ -928,7 +1060,7 @@ impl<'a> Rewriter<'a> {
                     new_coordinate = at;
                     new_sample = Some(sample);
                 }
-                if self.guard == ImageLoadGuard::Clamp {
+                if self.guards.loads == ImageLoadGuard::Clamp {
                     new_coordinate = self.signed(coordinate, new_coordinate);
                     if let (Some(old), Some(new)) = (level, new_level) {
                         new_level = Some(self.signed(old, new));

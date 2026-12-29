@@ -29,7 +29,10 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 | Switch | What it does | Shows best in | Safe as a repair? |
 |---|---|---|---|
 | `raw-shaders` | the driver gets the SPIR-V of Slang and not ours | `relief`, `lamps`, `statues` | no: the most that the shader rows can bring together |
-| `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | yes: `robustBufferAccess` covers it, and native admits no module without it |
+| `raw-split` | as `raw-shaders`, but each stage gets a module with its entry point alone | `lamps`, `statues` | no: tells whether pictures differ because stages share a module, see "Pictures" |
+| `buffers-clamped` | as it was before #106: every index into a buffer is clamped, `robustBufferAccess2` is off | `statues`, `relief` | the comparison for the repair |
+| `robust-access-1` | the bare indices of #106 with `robustBufferAccess` alone | the same | no: see #106. Says what the weaker feature would bring, if the card has only that |
+| `no-buffer-clamp` | no `OpArrayLength` and `UMin` for an index into a storage buffer | `statues` (vertices), `lamps` (lights) | no: undefined for arrays of fixed length, see #106 |
 | `no-robust-access` | the device's own check off, ours stays | the same | no: index values and vertex fetches have no other guard. It says which of the two checks costs |
 | `no-loop-bound` | no counter of 64 bits in any loop | `lamps`, scaled views | only for loops that provably end |
 | `every-loop-counted` | as it was before #105: also loops that provably end are counted | the same | the comparison for the repair |
@@ -49,6 +52,62 @@ with `no-buffer-clamp`, `no-loop-bound`, `no-nan-test` and `raw-shaders`. `tools
 synchronization validation gives the same result with `merged-barriers`, `typed-barriers`, `dedicated-targets` and
 `late-wait,typed-barriers` as without: `textures` and `depth-stored` fail either way with the layer 1.3.275 of
 this container.
+
+## Times on the GTX 650
+
+By the coordinator session, driver 475.14, 1920x1080, change of the GPU passes, runs within 0.01 ms.
+
+| Switch | relief 20.62 ms | lamps 4.98 ms | statues 18.16 ms |
+|---|---:|---:|---:|
+| `raw-shaders` | -15.2% | -13.8% | -13.6% |
+| `no-loop-bound` | -8.5% | -5.4% | -8.0% |
+| `no-buffer-clamp` | -7.0% | -6.6% | -5.4% |
+| `no-nan-test` | -0.7% | -1.3% | -1.3% |
+| `merged-barriers` / `typed-barriers` | -0.1% / -0.1% | -0.3% / -0.5% | -0.1% / -0.2% |
+| `no-robust-access`, `no-load-guard`, `dedicated-targets`, `late-wait` | 0 | 0 | 0 |
+
+With 27 to 29 passes (`--quality high`: shadows, sky, bloom, local exposure), and sprites:
+
+| Switch | relief 72.0 ms | court 67.9 ms | lamps400 14.49 ms | sprites10k 1.86 ms |
+|---|---:|---:|---:|---:|
+| `raw-shaders` | -21.7% | -13.6% | -13.9% | +3.2% |
+| `merged-barriers` | -0.1% | -0.2% | | |
+| `typed-barriers` | -0.2% | -0.3% | -0.1% | -1.0% |
+| `dedicated-targets` | 0 | 0 | 0 | 0 |
+
+So shaders are the whole gain. `dedicated-targets` and `late-wait` get no repair now. (`late-wait` offscreen does
+nothing by design: its zero says nothing about a window.)
+
+## Repairs
+
+**Loops, #105.** 25 of 1,120 loops in the renderer's entry points keep a counter, none of them in `lit`, `lit_maps`,
+`ambient_occlusion`, `temporal`, `develop` or `upscale`:
+
+| Loops | Entry points | Why |
+|---|---|---|
+| `mask2d.slang:173`, `209`, `228`, `318` | `fs_hits`, `fs_soft`, `fs_mask` | floats; `n < 64 && aside < most` |
+| `sky_tables.slang:84`, `115`, `158` | `make_through`, `make_around`, `make_sky` | `i <= steps`, where `steps` might be the last integer |
+| `sdf_geometry/shape.slang:109` | all of `sdf.shape` | `step < 96u && t < end` |
+
+`&&` in a condition becomes a variable that two branches write, which the proof does not follow. In the
+renderer `if (!(t < end)) break;` as the first line of the body, and `i < steps + 1u`, would free the integer ones.
+
+**Buffer indices, #106.** 61 of 39,916 lengths stay, in `environment_maps`, `morph`, `mips` and test shaders: writable buffers. Of the
+effects only arrays of fixed length in constant buffers keep a clamp, a minimum with a constant: up to 30 in an entry
+point of `lit_maps`, none in `ambient_occlusion`, `temporal` and `develop`, whose integer clamps are the renderer's own.
+
+**NaN test: left.** What it guards are floats from interpolation, textures and divisions. To prove one no NaN takes
+an analysis of ranges through all of these, for about 1%.
+
+## Pictures
+
+`raw-shaders` changes pictures of the 3D scenes on the GTX 650, while each `no-*` alone does not, and on lavapipe all are
+equal. Not explained yet. The suspect: this driver passed zero in place of a flat integer between two stages made from
+one module whose SPIR-V was valid (`Entry` in `admit.rs`; that is why admission writes a module for each entry
+point), and `raw-shaders` hands over Slang's module with all its entry points. `lit` passes the
+number of the material and of the object that way. `raw-split` decides: if its picture is that of `plain`, it is the
+driver, and the times of `raw-shaders` in 3D are of a wrong picture. The 2D shaders pass flat integers
+too and are equal; their modules have one vertex entry point, those of `lit` four.
 
 ## Findings
 

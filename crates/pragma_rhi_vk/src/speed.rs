@@ -9,10 +9,13 @@
 #[cfg(pragma_speed)]
 pub(crate) const NAMES: &[&str] = &[
     "raw-shaders",
+    "raw-split",
     "no-robust-access",
     "no-loop-bound",
     "every-loop-counted",
     "no-buffer-clamp",
+    "buffers-clamped",
+    "robust-access-1",
     "no-index-clamp",
     "no-load-guard",
     "no-nan-test",

@@ -78,6 +78,53 @@ pub enum ImageLoadGuard {
     Zero,
 }
 
+/// What an admitted shader does with an index outside a runtime-sized array of a read-only storage
+/// buffer (DECISIONS.md #106).
+///
+/// Every other index into a buffer is clamped by the shader: into a writable buffer, whose
+/// atomics would return poison, and into an array of fixed length, which no feature of a device
+/// checks.
+///
+/// ```
+/// use pragma_rhi_vk::BufferGuard;
+/// // What works on every device.
+/// assert_eq!(BufferGuard::default(), BufferGuard::Clamp);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BufferGuard {
+    /// The device checks the access against the bound range: it reads zero, or, if its address
+    /// wraps, another value of the range. Pipelines need a device whose [`Adapter::buffer_guard`](crate::Adapter::buffer_guard) says so.
+    Device,
+    /// The shader clamps the index: the access reads the last element of the bound range.
+    #[default]
+    Clamp,
+}
+
+/// Who checks what an admitted shader reads: the device, or code in the shader.
+///
+/// ```
+/// use pragma_rhi_vk::{BufferGuard, Guards, ImageLoadGuard};
+/// let guards = Guards::new(ImageLoadGuard::Zero, BufferGuard::Clamp);
+/// assert_eq!(guards.loads, ImageLoadGuard::Zero);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Guards {
+    /// For texel loads.
+    pub loads: ImageLoadGuard,
+    /// For runtime-sized arrays of read-only storage buffers.
+    pub buffers: BufferGuard,
+}
+
+impl Guards {
+    /// Both guards.
+    #[must_use]
+    pub const fn new(loads: ImageLoadGuard, buffers: BufferGuard) -> Self {
+        Self { loads, buffers }
+    }
+}
+
 /// One admitted entry point: its own SPIR-V module and its reflected host interface.
 ///
 /// Entry points do not share a module: a capability then belongs to the stage that needs it,
@@ -89,6 +136,7 @@ struct Entry {
     words: Vec<u32>,
     draw_parameters: bool,
     robust_images: bool,
+    robust_buffers: bool,
     cube_arrays: bool,
     name: CString,
     stage: ModuleStage,
@@ -121,6 +169,14 @@ impl AdmittedModule {
         Self::with_guard(module, ImageLoadGuard::default())
     }
 
+    /// [`Self::with_guards`] with this guard for texel loads and [`BufferGuard::Clamp`].
+    ///
+    /// # Errors
+    /// [`Rejection`] with the rule that refused the module.
+    pub fn with_guard(module: &naga::Module, guard: ImageLoadGuard) -> Result<Self, Rejection> {
+        Self::with_guards(module, Guards::new(guard, BufferGuard::Clamp))
+    }
+
     /// Validates, guards and re-emits a module.
     ///
     /// A panic inside naga is caught and refused as `translator-panic`; the process's panic
@@ -129,8 +185,8 @@ impl AdmittedModule {
     ///
     /// # Errors
     /// [`Rejection`] with the rule that refused the module.
-    pub fn with_guard(module: &naga::Module, guard: ImageLoadGuard) -> Result<Self, Rejection> {
-        catch_unwind(AssertUnwindSafe(|| Self::build(module, guard))).unwrap_or_else(|_| {
+    pub fn with_guards(module: &naga::Module, guards: Guards) -> Result<Self, Rejection> {
+        catch_unwind(AssertUnwindSafe(|| Self::build(module, guards))).unwrap_or_else(|_| {
             refuse(
                 "translator-panic",
                 "the shader translator panicked on this module",
@@ -138,22 +194,23 @@ impl AdmittedModule {
         })
     }
 
-    fn build(module: &naga::Module, guard: ImageLoadGuard) -> Result<Self, Rejection> {
+    fn build(module: &naga::Module, guards: Guards) -> Result<Self, Rejection> {
         rewrite::subset(module)?;
         let info = validate(module)?;
         if module.entry_points.is_empty() {
             return refuse("no-entry-point", "the module has no entry point");
         }
-        let guarded = rewrite::rewrite(module, &info, guard)?;
+        let guarded = rewrite::rewrite(module, &info, guards)?;
         // The rewrite is ours, so its result is checked like any other input.
         let info = validate(&guarded)?;
         let mut entries = interface::reflect(&guarded, &info)?;
         for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
-            let emitted = finish::finish(&emit(&guarded, &info, source, guard)?)?;
+            let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
             entry.draw_parameters = emitted.draw_parameters;
             entry.cube_arrays = emitted.cube_arrays;
-            entry.robust_images = guard == ImageLoadGuard::Device;
+            entry.robust_images = guards.loads == ImageLoadGuard::Device;
+            entry.robust_buffers = guards.buffers == BufferGuard::Device;
         }
         Ok(Self(entries.into_iter().map(Arc::new).collect()))
     }
@@ -164,7 +221,8 @@ impl AdmittedModule {
     #[doc(hidden)]
     #[must_use]
     pub fn measured_with(self, words: &[u32]) -> Self {
-        if !speed::on("raw-shaders") {
+        let split = speed::on("raw-split");
+        if !split && !speed::on("raw-shaders") {
             return self;
         }
         Self(
@@ -172,7 +230,11 @@ impl AdmittedModule {
                 .into_iter()
                 .map(|entry| {
                     let mut entry = Entry::clone(&entry);
-                    entry.words = words.to_vec();
+                    entry.words = if split {
+                        alone(words, entry.stage, &entry.name)
+                    } else {
+                        words.to_vec()
+                    };
                     Arc::new(entry)
                 })
                 .collect(),
@@ -233,6 +295,7 @@ impl StageModule {
                 shared: entry.shared,
                 draw_parameters: entry.draw_parameters,
                 robust_images: entry.robust_images,
+                robust_buffers: entry.robust_buffers,
                 cube_arrays: entry.cube_arrays,
                 admitted: true,
             },
@@ -254,6 +317,52 @@ impl StageModule {
             Source::Admitted(entry) => &entry.name,
         }
     }
+}
+
+/// A module with one of its entry points: the declarations of the others left out, and nothing
+/// else touched. Their functions stay, called by nobody.
+#[cfg(pragma_speed)]
+fn alone(words: &[u32], stage: ModuleStage, name: &std::ffi::CStr) -> Vec<u32> {
+    let model = match stage {
+        ModuleStage::Vertex => 0,
+        ModuleStage::Fragment => 4,
+        ModuleStage::Compute => 5,
+    };
+    let mut wanted = name.to_bytes_with_nul().to_vec();
+    wanted.resize(wanted.len().next_multiple_of(4), 0);
+    let wanted: Vec<u32> = wanted
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let (header, mut rest) = words.split_at_checked(5).unwrap_or((words, &[]));
+    let mut out = header.to_vec();
+    let mut dropped = Vec::new();
+    while let Some(first) = rest.first() {
+        let length = (first >> 16).max(1) as usize;
+        let Some((whole, tail)) = rest.split_at_checked(length) else {
+            break;
+        };
+        rest = tail;
+        let keep = match (first & 0xffff, whole) {
+            // OpEntryPoint: model, function, name, interface.
+            (15, [_, its, function, text @ ..]) => {
+                let keep = *its == model && text.starts_with(&wanted);
+                if !keep {
+                    dropped.push(*function);
+                }
+                keep
+            }
+            // OpExecutionMode and OpExecutionModeId, which come after all entry points.
+            (16 | 331, [_, function, ..]) => !dropped.contains(function),
+            _ => true,
+        };
+        if keep {
+            out.extend_from_slice(whole);
+        }
+    }
+    out
 }
 
 fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
@@ -281,7 +390,7 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection>
 
 /// How naga writes an admitted module: every index clamped, texel loads guarded as asked, integer
 /// division defined, all memory zeroed, and no debug information.
-fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
+fn options(guards: Guards) -> naga::back::spv::Options<'static> {
     use naga::back::spv::{Options, WriterFlags, ZeroInitializeWorkgroupMemoryMode};
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
     let unless = |switch| {
@@ -302,8 +411,12 @@ fn options(guard: ImageLoadGuard) -> naga::back::spv::Options<'static> {
         },
         bounds_check_policies: BoundsCheckPolicies {
             index: unless("no-index-clamp"),
-            buffer: unless("no-buffer-clamp"),
-            image_load: match guard {
+            buffer: match guards.buffers {
+                // The rewrite clamps what the device does not check.
+                BufferGuard::Device => BoundsCheckPolicy::Unchecked,
+                BufferGuard::Clamp => unless("no-buffer-clamp"),
+            },
+            image_load: match guards.loads {
                 _ if speed::on("no-load-guard") => BoundsCheckPolicy::Unchecked,
                 // The device checks, and the rewrite made the level exist.
                 ImageLoadGuard::Device => BoundsCheckPolicy::Unchecked,
@@ -326,13 +439,13 @@ fn emit(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
     entry: &naga::EntryPoint,
-    guard: ImageLoadGuard,
+    guards: Guards,
 ) -> Result<Vec<u32>, Rejection> {
     let only = naga::back::spv::PipelineOptions {
         shader_stage: entry.stage,
         entry_point: entry.name.clone(),
     };
-    naga::back::spv::write_vec(module, info, &options(guard), Some(&only))
+    naga::back::spv::write_vec(module, info, &options(guards), Some(&only))
         .or_else(|err| refuse("translation", err.to_string()))
 }
 

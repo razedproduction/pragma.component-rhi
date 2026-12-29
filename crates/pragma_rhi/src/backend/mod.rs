@@ -127,7 +127,7 @@ pub(crate) enum NativeShader {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Admission {
     #[cfg(feature = "native")]
-    Native(pragma_rhi_vk::ImageLoadGuard),
+    Native(pragma_rhi_vk::Guards),
     Null,
 }
 
@@ -144,7 +144,7 @@ impl Admission {
         features.require(parsed.required_features())?;
         let obj = match self {
             #[cfg(feature = "native")]
-            Self::Native(guard) => native_shader(source, parsed.module.as_deref().ok(), guard)
+            Self::Native(guards) => native_shader(source, parsed.module.as_deref().ok(), guards)
                 .map(ShaderModuleObj::Native)?,
             Self::Null => ShaderModuleObj::Null,
         };
@@ -162,14 +162,14 @@ pub(crate) struct AdmittedShader {
 fn native_shader(
     source: ShaderSource<'_>,
     module: Option<&naga::Module>,
-    guard: pragma_rhi_vk::ImageLoadGuard,
+    guards: pragma_rhi_vk::Guards,
 ) -> Result<NativeShader, RhiError> {
     let ShaderSource::SpirV(words) = source;
     if let Some(trusted) = pragma_rhi_vk::TrustedModule::find(words) {
         return Ok(NativeShader::Trusted(trusted));
     }
     let module = module.ok_or_else(|| RhiError::backend("only a registry binary is unread"))?;
-    let admitted = pragma_rhi_vk::AdmittedModule::with_guard(module, guard);
+    let admitted = pragma_rhi_vk::AdmittedModule::with_guards(module, guards);
     #[cfg(pragma_speed)]
     let admitted = admitted.map(|module| module.measured_with(words));
     admitted
@@ -552,7 +552,7 @@ impl DeviceBackend {
     pub(crate) fn admission(&self) -> Admission {
         match self {
             #[cfg(feature = "native")]
-            Self::Native(d) => Admission::Native(d.image_load_guard()),
+            Self::Native(d) => Admission::Native(d.guards()),
             Self::Null(_) => Admission::Null,
         }
     }

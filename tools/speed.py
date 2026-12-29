@@ -26,7 +26,7 @@ WANTED = ("GPU passes", "of it record", "frame to frame")
 
 def switches():
     text = (ROOT / "crates/pragma_rhi_vk/src/speed.rs").read_text(encoding="utf-8")
-    return re.findall(r'^    "([a-z-]+)",$', text, re.M)
+    return re.findall(r'^    "([a-z0-9-]+)",$', text, re.M)
 
 
 def build(renderer):

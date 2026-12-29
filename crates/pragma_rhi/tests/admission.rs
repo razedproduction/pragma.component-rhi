@@ -321,7 +321,8 @@ const RESULTS: usize = 16;
 
 /// What `edge.slang` must compute: shift counts taken modulo 32, `x / 0 = x`, `x % 0 = 0`,
 /// `MIN / -1 = MIN`, conversions clamped to the largest float in range with NaN as zero, and
-/// indices clamped to the last element.
+/// indices clamped to the last element. The last result also reads a read-only buffer outside of
+/// its range, where a device that checks by itself gives something else: see [`stays_in_range`].
 fn oracle(rows: &[[u32; 4]], at: usize) -> [u32; RESULTS] {
     let [a, b, f, index] = rows[at];
     let f = f32::from_bits(f);
@@ -346,6 +347,14 @@ fn oracle(rows: &[[u32; 4]], at: usize) -> [u32; RESULTS] {
         204,
         (last + 1) ^ rows[(index as usize).min(rows.len() - 1)][0],
     ]
+}
+
+/// Whether the last result is right for an index outside of the buffer: zero or a value of the
+/// bound range was read (DECISIONS.md #106).
+fn stays_in_range(rows: &[[u32; 4]], at: usize, found: u32) -> bool {
+    let index = rows[at][3];
+    let read = found ^ (index.min(3) + 1);
+    index as usize >= rows.len() && (read == 0 || rows.iter().any(|row| row[0] == read))
 }
 
 #[test]
@@ -417,7 +426,8 @@ fn native_defines_the_undefined() -> Result {
     for (at, row) in rows.iter().enumerate() {
         for (n, expected) in oracle(&rows, at).into_iter().enumerate() {
             let found = got[at * RESULTS + n];
-            if found != expected {
+            let last = n + 1 == RESULTS;
+            if found != expected && !(last && stays_in_range(&rows, at, found)) {
                 wrong.push(format!(
                     "result {n} of {row:x?}: {found:#x}, not {expected:#x}"
                 ));
