@@ -32,6 +32,8 @@ pub(crate) const NAMES: &[&str] = &[
     "typed-barriers",
     "dedicated-targets",
     "late-wait",
+    "clears-forget",
+    "stay-mapped",
 ];
 
 /// Whether the switch `name` is on.

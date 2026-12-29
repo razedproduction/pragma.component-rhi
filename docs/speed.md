@@ -42,6 +42,8 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 | `merged-barriers` | one barrier for each command, with its layout changes, in place of one before it, one for each image and one after | scaled views | yes, the same dependencies |
 | `typed-barriers` | the same, and a pass after a pass waits only for the images it uses, in the stages that use them | scaled views | yes, once the sampling stage comes from the shader; the switch takes it to be the fragment stage |
 | `dedicated-targets` | `VkMemoryDedicatedAllocateInfo` for every attachment | all, `-- --samples 4` most | yes |
+| `clears-forget` | an attachment that is cleared changes its layout from "undefined" | all | yes |
+| `stay-mapped` | staging memory stays mapped after a write | CPU, many writes: `court` | yes |
 | `late-wait` | what a stream does before it touches the window's image is submitted without waiting for it | a window; offscreen it does nothing | yes |
 
 `late-wait` has no time yet: `frame_budget` has no window, and the renderer's `window` example prints none for this.
@@ -146,10 +148,19 @@ guards. Its words and ours, as the driver gets them, counted without optimizing:
 
 The same in both: loops and what they say about unrolling (nothing), texel fetches, `struct` copies (none), loads of a whole vector
 for one component. With all of these on, what is left over in ours is dead code, the shift masks, the NaN test and a few names of operations.
-`no-convert-clamp` had no switch before, so "all seven guards" kept it: it is the first suspect. `phis` with `one-function` is the second.
-All switches but two keep the meaning. `no-convert-clamp` leaves a number an integer lacks undefined, so it is no repair; `n-clamp` is one, but
-a NaN becomes the least integer and not zero (for unsigned ones the same). For all seven the 1,775 modules of the renderer pass `spirv-val`,
-and `relief` with `--quality high` gives the same picture on lavapipe.
+On the GTX 650 at `b574b94`, `--quality high`, 1920x1080, difference in ms, every picture equal:
+
+| Switch | relief 60.6 | court 60.9 | ambient occlusion | its blur | its spread | depth prepass | opaque |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `raw-split`, to compare | | | -0.89 | -0.56 | -0.54 | -0.13 | |
+| `no-convert-clamp` | -2.1 | -1.7 | -0.67 | -0.57 | -0.54 | -0.13 | -0.16 |
+| `n-clamp` | -0.3 | -0.6 | -0.34 | -0.21 | -0.06 | -0.05 | +0.40 |
+| `matrix-rows` | -0.1 | 0 | -0.09 | | | | |
+| `phis`, also with `one-function` | +0.15 to +0.2 | +0.2 | | | | | |
+| `s-clamp`, `plain-switch`, `one-function`, `no-division-test` | 0 | 0 | | | | | |
+| all without `no-convert-clamp` | -0.5 | -0.45 | | | | | |
+
+So the clamp before a float becomes an integer is the whole difference in blur, spread and prepass. The rest is dropped.
 
 ## Pictures
 
@@ -229,6 +240,44 @@ times decide. "Sure" is about the cost being there, not about its size.
   be mapped lie in memory of the host.
 - Bind groups: a set that did not change is not bound again in a pass. A dispatch binds all of its sets again.
 - Presentation: one image more than the frames that may wait, three by default; one submission for each stream.
+
+### Second search: what is not a shader
+
+Counted with a Vulkan layer between the RHI and lavapipe, at `b574b94`, in the last 60 frames of a scene. Buffers were kept as
+on a card with memory of its own (`--cfg pragma_staging`).
+
+| In each frame | relief, high | court, high | statues | lamps | batches | sprites10k |
+|---|---:|---:|---:|---:|---:|---:|
+| passes | 9 | 10 | 4 | 4 | 3 | 3 |
+| barrier calls / images in them | 43 / 22 | 47 / 24 | 13 / 2 | 13 / 2 | 11 / 2 | 11 / 2 |
+| copies into buffers / KiB | 6 / 1 | 32 / 83 | 16 / 77 | 9 / 36 | 3 / 0.5 | 1 / 0.1 |
+| `vkMapMemory` | 6 | 32 | 16 | 9 | 3 | 1 |
+| pipelines / sets bound | 9 / 26 | 12 / 26 | 6 / 12 | 6 / 12 | 4 / 8 | 2 / 6 |
+| attachments loaded / cleared | 6 / 7 | 11 / 4 | 4 / 1 | 4 / 1 | 4 / 0 | 2 / 1 |
+
+Found:
+
+1. **Hash of passes**, 5 above: repaired. The keys of passes and framebuffers use the hash of the ids. `submit` in `batches` took
+   0.115 ms before and 0.104 ms after, the middle of three runs each (lavapipe).
+2. **The layout an attachment is cleared from.** The barrier names the old layout, so the driver has to keep contents that the
+   clear replaces: 10 images a frame in `court`. Switch `clears-forget`. No loss is known on this card; not measured there.
+3. **Each write maps the memory, invalidates, flushes and unmaps it**: four calls for each of the 32 writes in `court`. Switch
+   `stay-mapped`. On lavapipe the difference is lost in the noise; the driver of the card may differ. It shows in `CPU render()`, not in the GPU passes.
+4. **Two barriers a pass more than needed**: known, 0.1 to 0.3% on the card.
+5. **No `LoadOp` says "I overwrite everything".** A pass over the whole screen loads what it replaces. It costs GPUs that draw in tiles, not
+   this one. A consumer can say `Clear`. An addition to the API, so only if someone needs it.
+
+In order:
+
+- **Nothing is created in a frame**: no allocation, buffer, image, framebuffer, descriptor set or update of one. `vkWaitSemaphores` comes only from the program.
+- **Memory**: all buffers of the renderer lie in memory of the device, since it maps none itself. The second choice, memory of the host, is
+  taken only if the driver has none left. 16 to 64 allocations in all.
+- **Passes that could be one**: none begins with the framebuffer of the one before it.
+- **No clear or fill outside of a pass** in a frame; new images are zeroed once, if they are read before they are written.
+- **Each draw**: a set is bound only if it changed; the state a pass starts with costs four calls. `batches` draws 40 times with 4 pipelines and 8 sets.
+- **Pipelines**: through a cache, no flag against optimizing, blending only where asked for. Depth bias is always on, with zeros.
+- **Images**: optimal tiling, one queue family, no mutable format, cube flag only for cubes.
+- **Queue**: one submission a frame, three command pools.
 
 ### Formats: for the owner
 

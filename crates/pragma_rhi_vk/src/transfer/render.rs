@@ -6,7 +6,7 @@ use super::dispatch::{Bound, BoundSets, Command, Table};
 use super::jobs::{self, Build, Made, PipelineJob};
 use super::lifetime::{Kind, Life};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
-use super::{Device, Error, IdMap, NEXT, next_id};
+use super::{Device, Error, IdMap, KeyMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
@@ -586,8 +586,8 @@ pub(super) struct DrawClamp {
 pub(super) struct State {
     pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<Arc<PipelineKey>, u64>,
-    passes: HashMap<PassKey, Cached<vk::RenderPass>>,
-    frames: HashMap<FrameKey, Cached<vk::Framebuffer>>,
+    passes: KeyMap<PassKey, Cached<vk::RenderPass>>,
+    frames: KeyMap<FrameKey, Cached<vk::Framebuffer>>,
     /// Pass descriptions of the recorded stream.
     pub(super) specs: Vec<PassSpec>,
     pub(super) plan: Plan,

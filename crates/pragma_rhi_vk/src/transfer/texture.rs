@@ -1212,7 +1212,20 @@ impl<'a> Recorder<'a> {
         mips: Range<u32>,
         layers: Range<u32>,
         layout: vk::ImageLayout,
+        overwrites: bool,
     ) -> Result<(), Error> {
+        // Contents that a pass replaces need not survive the change of the layout. What is
+        // moved for a transfer may keep one of its aspects.
+        let forget = overwrites
+            && layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            && speed::on("clears-forget");
+        let from = |old| {
+            if forget {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                old
+            }
+        };
         let image = state.touch(id)?;
         for mip in mips {
             let mut run: Option<(u32, vk::ImageLayout)> = None;
@@ -1226,7 +1239,7 @@ impl<'a> Recorder<'a> {
                     && before != old
                 {
                     if Self::moves(before, layout) {
-                        self.layout_change(image, mip, first..layer, before, layout);
+                        self.layout_change(image, mip, first..layer, from(before), layout);
                     }
                     run = None;
                 }
@@ -1235,7 +1248,7 @@ impl<'a> Recorder<'a> {
             if let Some((first, before)) = run
                 && Self::moves(before, layout)
             {
-                self.layout_change(image, mip, first..layers.end, before, layout);
+                self.layout_change(image, mip, first..layers.end, from(before), layout);
             }
         }
         Ok(())
@@ -1355,6 +1368,7 @@ impl<'a> Recorder<'a> {
                         mip..mip.saturating_add(1),
                         layer..layer.saturating_add(1),
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        true,
                     )?;
                     let image = state.images.get(&id).ok_or(Error::ForeignOwner)?;
                     self.clear(image, zero, mip, layer)?;
@@ -1365,7 +1379,7 @@ impl<'a> Recorder<'a> {
         if zeroed {
             self.sync();
         }
-        self.transition(state, id, mips, layers, layout)
+        self.transition(state, id, mips, layers, layout, overwrites)
     }
 
     /// Record a validated copy with a texture on one or both sides.
