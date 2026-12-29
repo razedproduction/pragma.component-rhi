@@ -11,6 +11,7 @@
 //! `docs/architecture.md`, "Shader admission".
 
 mod finish;
+mod fits;
 #[cfg(pragma_speed)]
 mod form;
 mod interface;
@@ -209,6 +210,7 @@ impl AdmittedModule {
         for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
             let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
+            fits::apply(&mut entry.words);
             #[cfg(pragma_speed)]
             form::apply(&mut entry.words);
             entry.draw_parameters = emitted.draw_parameters;

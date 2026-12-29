@@ -37,6 +37,8 @@ python tools/speed.py --renderer ../pragma.component-renderer --scene relief mer
 | `no-loop-bound` | no counter of 64 bits in any loop | `lamps`, scaled views | only for loops that provably end |
 | `every-loop-counted` | as it was before #105: also loops that provably end are counted | the same | the comparison for the repair |
 | `no-nan-test` | no test for NaN before a float becomes an integer | `lamps`, scaled views | only where the operand cannot be NaN |
+| `every-conversion-guarded` | as it was before #108: a clamp and a test for NaN before every float that becomes an integer | the same | the comparison for the repair |
+| `proofs-without-nclamp` | #108 without the proofs that need an `NClamp` for an `FClamp` of the shader | `relief`, opaque | says what those bring |
 | `no-load-guard` | no clamp of texel loads by us | scaled views | where the device has `robustImageAccess` there is none already |
 | `no-index-clamp`, `no-shift-mask`, `no-division-test`, `no-depth-clamp` | one rule each; not run without their name | none of these shaders, see 2 | |
 | `merged-barriers` | one barrier for each command, with its layout changes, in place of one before it, one for each image and one after | scaled views | yes, the same dependencies |
@@ -115,6 +117,34 @@ point of `lit_maps`, none in `ambient_occlusion`, `temporal` and `develop`, whos
 
 **NaN test: left.** What it guards are floats from interpolation, textures and divisions. To prove one no NaN takes
 an analysis of ranges through all of these, for about 1%.
+
+**Conversions, #108.** To be measured:
+
+```powershell
+python tools/speed.py --renderer ../pragma.component-renderer --scene relief --scene court --scene lamps every-conversion-guarded proofs-without-nclamp no-convert-clamp -- --quality high --passes
+```
+
+Of the 3,122 conversions in 1,775 entry points of the renderer, its examples and tests:
+
+| | both guards | only the clamp | only the test | none |
+|---|---:|---:|---:|---:|
+| before | 3,122 | 0 | 0 | 0 |
+| now | 1,804 | 683 | 14 | 621 |
+| without a new `NClamp` | 2,392 | 102 | 14 | 614 |
+
+588 `FClamp`, `FMin` and `FMax` of the shaders became the kind that is defined for a NaN; 581 conversions lose their test for that, and 7 more both.
+
+| Entry points | Keep both | Of | Why |
+|---|---:|---:|---|
+| `ambient_occlusion` `fs_blur` | 12 | 13 | 6 sizes and corners from the uniform buffer, `int2(view.viewport.zw)`; 6 `round(texel * 255.0)` |
+| `fs_spread` | 8 | 9 | the same, 7 and 1 |
+| `fs_horizons` | 11 | 14 | the same, 8 and 1; 2 with `normalize` |
+| `depth`, all kinds | 0 | 8 | |
+| `output` | 1 | 1 | the place less a corner from the uniform buffer |
+
+So the proof frees the depth prepass and cannot reach blur and spread: what they convert comes from a buffer and a texture, whose
+values the shader does not know. The renderer can free them: integers for the viewport in the uniform buffer, and `saturate(texel)`
+before the 255, which is one clamp in place of clamp and test.
 
 **What the guards that are left cost.** `--quality high`, 1920x1080, at `57e4701`, in ms:
 

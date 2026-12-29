@@ -541,6 +541,12 @@ With `i <= b` the bound must be a constant, or `min(b, constant)`. A `while` ove
 `i < n && other` are counted: write the second test as an `if (!other) break;` in the body. `cargo run -p
 pragma_rhi_vk --example shader_census -- FILES` counts the loops of each entry point, and those with a counter.
 
+**A float becomes an integer** (#108). The conversion is undefined for a NaN and for what the integer lacks, so a test
+and a clamp stand before it, unless both provably do nothing. That is so for `int2(position.xy)`, for
+`uint(round(saturate(x) * 255.0))` with any `x`, and for floats made from integers with a mask. Not for a texel, a uniform
+or a quotient: `uint(round(texel.x * 255.0))` keeps both, and with `saturate(texel.x)` it has one clamp in their place. A size
+in a uniform buffer is best an integer there.
+
 **Reads outside a read-only storage buffer** (#106). Where the adapter has `robustBufferAccess2`, the
 device checks an index into a runtime-sized array (`StructuredBuffer`), and the read gives zero or a
 value of the bound range. Elsewhere the shader clamps it to the last element. A range of the same buffer that

@@ -19,6 +19,8 @@ pub(crate) const NAMES: &[&str] = &[
     "no-robust-access",
     "no-loop-bound",
     "every-loop-counted",
+    "every-conversion-guarded",
+    "proofs-without-nclamp",
     "no-buffer-clamp",
     "buffers-clamped",
     "robust-access-1",
