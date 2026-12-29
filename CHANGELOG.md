@@ -39,8 +39,6 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
   (DECISIONS #105).
 - Native, on a device with `robustBufferAccess2`: no clamp of indices into a `StructuredBuffer`. A
   read outside gives zero or a value of the bound range; it gave the last element (DECISIONS #106).
-- Native: a float that provably fits the integer it becomes is converted without a clamp and a test
-  for a NaN (DECISIONS #108).
 - Native: passes and framebuffers are found with a cheaper hash.
 - Leaf: `BufferGuard`, `Guards`, `AdmittedModule::with_guards`, `Adapter::buffer_guard`,
   `Adapter::guards` and `Device::guards`.

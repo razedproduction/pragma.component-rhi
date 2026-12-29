@@ -3052,13 +3052,13 @@ Not tried on the card: the budget with a game in full screen beside it, a refusa
 ### Speed: review — 2026-12-29
 
 - Range `f9954b7..HEAD` on `claude/inspiring-mccarthy-k9z8i0`, pushed, no PR. The owner's order: as fast as possible with equal
-  pictures and equal safety. Decisions #104 to #108, and #89 amended. Search, times and what was dropped are in
+  pictures and equal safety. Decisions #104 to #107, #108 as a rejected one, and #89 amended. Search, times and what was dropped are in
   [speed.md](speed.md).
 
 #### API impact
 
 Additive, in the leaf alone: `BufferGuard`, `Guards`, `AdmittedModule::with_guards`, `Adapter::{buffer_guard, guards}`,
-`Device::guards`. `cargo semver-checks` against `f9954b7` finds no break. No new unsafe, no new dependency; `cfg(pragma_speed)` is for measurements.
+`Device::guards`. `cargo semver-checks` against `f9954b7` finds no break. No new unsafe, no new dependency.
 What behaves differently: a read outside a read-only buffer gives zero or a value of the bound range (#106), and comparisons with a NaN are
 right (#107).
 
@@ -3069,24 +3069,21 @@ right (#107).
 | #105 loops that provably end are not counted | for each condition of the proof a loop that breaks it; each condition taken out fails a test | nothing: measured on the GTX 650 |
 | #106 the device checks indices into read-only buffers | `no_guard_reads_another_range_of_a_buffer`, a refusal where the device does not check | nothing: ran and measured on the GTX 650 |
 | #107 comparisons with a NaN | `native_compares_with_a_nan`, all twelve, exchanged by an optimizer or not | what each driver does with a NaN it makes itself |
-| #108 floats that provably fit are converted bare | for each rule a proof that holds and one that fails a step further; 3,000 random functions on the CPU, rounded either way; `proven_conversions_are_defined_for_every_float` | the time, and that driver 475.14 takes `NClamp` as specified |
 | hash of passes | the suites that draw | |
 
 #### Checks
 
-- fmt, clippy with and without `pragma_speed`, 473 tests of the workspace with `spirv-val` on every module they admit, Null alone, doctests, rustdoc,
+- fmt, clippy, 469 tests of the workspace with `spirv-val` on every module they admit, Null alone, doctests, rustdoc,
   Rust 1.88, the audit against the `layers.toml` of `f9954b7`, 20,000 mutants of shaders: none panics uncaught, none is invalid.
 - All 1,775 entry points of the renderer, its examples and tests are valid for `spirv-val`.
 - `native_tests.py` on lavapipe under synchronization validation, also `--staged`: silent but for `textures` and `depth-stored`, as before, with the
   layer 1.3.275 of this container.
-- Pictures of `relief`, `court`, `lamps`, `statues`, `moonlight` are equal byte for byte to those from before #107; nine scenes are equal with and without
-  the proof of #108.
+- Pictures of `relief`, `court`, `lamps`, `statues`, `moonlight` are equal byte for byte to those from before #107.
 - Bench gate and hosted CI: see below.
 
 #### Gaps
 
-- The time of #108 on the GTX 650 is open. It can free the depth prepass and not the blur and spread of ambient occlusion, which convert
-  numbers of a uniform buffer and texels: `speed.md`, "Conversions".
+- The clamps before floats become integers still cost 1.6 to 2.1 ms with all effects. A proof does not reach them (#108): it is for the renderer's shaders.
 - `instances_of_several_threads` crashed here 3 times in about 500 runs, **with the validation layer 1.3.275 alone**: the dump of
   one shows the layer's own table of devices, read in `vkCreateBuffer` while other threads destroy theirs. Without the layer 40 runs passed. The runner may
   use that layer, so the suite `leaf` can fail there once in a while for that reason. The test stays as it is (#89).
@@ -3096,7 +3093,7 @@ right (#107).
 #### Open questions
 
 - For the owner: `Rg11b10Ufloat` and `Rgb10a2Unorm`, which change pictures (`speed.md`, "Formats").
-- For the renderer: integers for the viewport in its uniform buffer, and `saturate` before a texel is multiplied by 255.
+- For the renderer: integers for the viewport in its uniform buffer, and no integers made from texels in the filters.
 
 #### Commands for the GTX 650
 
@@ -3109,11 +3106,7 @@ python tools/native_tests.py --driver "" --jobs 1
 ```
 
 ```powershell
-cargo test -p pragma_rhi_vk --lib -- --ignored --nocapture proven_conversions no_guard_reads
-```
-
-```powershell
-python tools/speed.py --renderer ../pragma.component-renderer --scene relief --scene court --scene lamps every-conversion-guarded proofs-without-nclamp -- --quality high --passes
+cargo test -p pragma_rhi_vk --lib -- --ignored --nocapture no_guard_reads
 ```
 
 ### Open in the RHI — 2026-12-28

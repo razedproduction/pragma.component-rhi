@@ -11,7 +11,6 @@
 //! `docs/architecture.md`, "Shader admission".
 
 mod finish;
-mod fits;
 mod interface;
 mod loops;
 mod rewrite;
@@ -206,7 +205,6 @@ impl AdmittedModule {
         for (entry, source) in entries.iter_mut().zip(&guarded.entry_points) {
             let emitted = finish::finish(&emit(&guarded, &info, source, guards)?)?;
             entry.words = emitted.words;
-            fits::apply(&mut entry.words);
             entry.draw_parameters = emitted.draw_parameters;
             entry.cube_arrays = emitted.cube_arrays;
             entry.robust_images = guards.loads == ImageLoadGuard::Device;

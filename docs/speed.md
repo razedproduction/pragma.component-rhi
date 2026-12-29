@@ -4,25 +4,14 @@ Begun 2026-12-29 at `f9954b7`, on the owner's order: as fast as possible with eq
 Times count only from the GTX 650 (Kepler, driver 475.14, Vulkan 1.2.175); lavapipe is used to see that
 pictures are equal and validation is silent, and to count instructions.
 
-## Run it
+## How it was measured
 
-The renderer lies next to this repository. Its `Cargo.lock` is put back after the build.
+A build with `--cfg pragma_speed` had switches, each for one difference, and `tools/speed.py` ran scenes of the renderer without a switch,
+with each, and all of it again backwards. They are gone from the code (#104) and are all in it at `7d070f5`:
 
 ```powershell
-python tools/speed.py --renderer ../pragma.component-renderer --scene relief
+git switch --detach 7d070f5; python tools/speed.py --renderer ../pragma.component-renderer --scene relief every-conversion-guarded -- --quality high --passes
 ```
-
-This builds the renderer's `frame_budget` against this checkout with `--cfg pragma_speed` and runs the scene
-without a switch, with each one, and all of it again backwards. More `--scene NAME`, other switches by name,
-two at once as `a+b`; what follows `--` goes to the program.
-
-| Switch in the code | What it does |
-|---|---|
-| `every-conversion-guarded` | as it was before #108: a clamp and a test for NaN before every float that becomes an integer |
-| `proofs-without-nclamp` | #108 without the proofs that need an `NClamp` for an `FClamp` of the shader |
-
-Both are safe, and go when #108 is measured. The switches that are decided are gone from the code. They are in it at `7d070f5`, where the
-commands of this file with their names still run:
 
 | Switch | What it did | Decided |
 |---|---|---|
@@ -30,7 +19,7 @@ commands of this file with their names still run:
 | `every-loop-counted`, `buffers-clamped` | as it was before #105 and before #106 | repaired |
 | `no-loop-bound`, `no-buffer-clamp`, `robust-access-1` | no counter in any loop; no clamp of any index into a buffer; bare indices with `robustBufferAccess` alone | the part of them that is safe is #105 and #106 |
 | `no-robust-access` | the device's own check off | 0: stays on |
-| `no-nan-test`, `no-convert-clamp` | no test for NaN, no clamp before a float becomes an integer | the part of them that is safe is #108 |
+| `no-nan-test`, `no-convert-clamp` | no test for NaN, no clamp before a float becomes an integer | what of them is provably safe does not pay: #108 |
 | `n-clamp` | one `NClamp` for both | slower in the opaque pass |
 | `no-load-guard`, `no-index-clamp`, `no-shift-mask`, `no-division-test`, `no-depth-clamp` | one rule each | 0: they stay |
 | `s-clamp`, `plain-switch`, `matrix-rows`, `one-function`, `phis` | our words in the form of Slang's | no gain, see "Form" |
@@ -39,6 +28,7 @@ commands of this file with their names still run:
 | `clears-forget` | an attachment that is cleared changes its layout from "undefined" | slower |
 | `stay-mapped` | staging memory stays mapped after a write | not worth memory that stays mapped |
 | `late-wait` | what a stream does before it touches the window's image is submitted without waiting for it | never timed: it needs a window, and the renderer's `window` example prints no time for it |
+| `every-conversion-guarded`, `proofs-without-nclamp` | without the proofs of #108; without those that need an `NClamp` | #108 does not pay, see "Conversions" |
 
 On lavapipe every picture that was compared was equal byte for byte with each of them, and `tools/native_tests.py` gave the same result
 with the switches of barriers, memory and submission as without.
@@ -101,21 +91,24 @@ renderer `if (!(t < end)) break;` as the first line of the body, and `i < steps 
 effects only arrays of fixed length in constant buffers keep a clamp, a minimum with a constant: up to 30 in an entry
 point of `lit_maps`, none in `ambient_occlusion`, `temporal` and `develop`, whose integer clamps are the renderer's own.
 
-**Conversions, #108.** To be measured:
-
-```powershell
-python tools/speed.py --renderer ../pragma.component-renderer --scene relief --scene court --scene lamps every-conversion-guarded proofs-without-nclamp -- --quality high --passes
-```
-
+**Conversions: tried, taken out (#108).** An interval proof took the guards from conversions that provably fit.
 Of the 3,122 conversions in 1,775 entry points of the renderer, its examples and tests:
 
 | | both guards | only the clamp | only the test | none |
 |---|---:|---:|---:|---:|
 | before | 3,122 | 0 | 0 | 0 |
-| now | 1,804 | 683 | 14 | 621 |
+| with the proof | 1,804 | 683 | 14 | 621 |
 | without a new `NClamp` | 2,392 | 102 | 14 | 614 |
 
-588 `FClamp`, `FMin` and `FMax` of the shaders became the kind that is defined for a NaN; 581 conversions lose their test for that, and 7 more both.
+On the GTX 650 at `7d070f5`, driver 475.14, 1920x1080, `--quality high`, in ms, the same picture everywhere:
+
+| | with the proof | without (`every-conversion-guarded`) | without a new `NClamp` | no clamp at all (`no-convert-clamp`) |
+|---|---:|---:|---:|---:|
+| relief | 60.63 | 60.51 | 60.44 | 58.53 |
+| court | 60.86 | 60.97 | 60.82 | 59.25 |
+
+By pass, in `relief`: the depth prepass gained 0.10, ambient occlusion 0.03, its blur 0.04 and its spread 0.05; opaque lost 0.33, where the `NClamp` is
+dear. So nothing for 1,289 lines in the code that keeps shaders safe. Why it cannot reach the 2 ms:
 
 | Entry points | Keep both | Of | Why |
 |---|---:|---:|---|
@@ -125,9 +118,8 @@ Of the 3,122 conversions in 1,775 entry points of the renderer, its examples and
 | `depth`, all kinds | 0 | 8 | |
 | `output` | 1 | 1 | the place less a corner from the uniform buffer |
 
-So the proof frees the depth prepass and cannot reach blur and spread: what they convert comes from a buffer and a texture, whose
-values the shader does not know. The renderer can free them: integers for the viewport in the uniform buffer, and `saturate(texel)`
-before the 255, which is one clamp in place of clamp and test.
+What blur and spread convert comes from a buffer and a texture, whose values the shader does not know. The renderer can do without these
+conversions: integers for the viewport in the uniform buffer, and a depth that is read as a float.
 
 **What the guards that are left cost.** `--quality high`, 1920x1080, at `57e4701`, in ms:
 
@@ -141,7 +133,7 @@ before the 255, which is one clamp in place of clamp and test.
 | depth prepass | 0.97 | -0.13 | -0.05 |
 | court | 60.94 | -2.3 | -1.05 |
 
-1 to 1.7% together, so those that are not proven idle stay. `opaque` is no goal: Slang's words draw one material there, see "Pictures".
+1 to 1.7% together, so they stay. `opaque` is no goal: Slang's words draw one material there, see "Pictures".
 
 ## Form
 
@@ -173,7 +165,7 @@ On the GTX 650 at `b574b94`, `--quality high`, 1920x1080, difference in ms, ever
 | `s-clamp`, `plain-switch`, `one-function`, `no-division-test` | 0 | 0 | | | | | |
 | all without `no-convert-clamp` | -0.5 | -0.45 | | | | | |
 
-So the clamp before a float becomes an integer is the whole difference in blur, spread and prepass. What of it is proven idle goes (#108). The rest is dropped.
+So the clamp before a float becomes an integer is the whole difference in blur, spread and prepass. What a proof can take of it does not pay (#108), and the rest is dropped.
 
 ## Pictures
 
