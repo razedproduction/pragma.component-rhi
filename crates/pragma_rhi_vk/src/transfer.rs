@@ -462,7 +462,7 @@ impl Adapter {
             .independent_blend(self.independent_blend)
             .depth_bias_clamp(self.bias_clamp)
             // Defense in depth for the reviewed kernels' own bounds guards (#53).
-            .robust_buffer_access(self.robust);
+            .robust_buffer_access(self.robust && !crate::speed::on("no-robust-access"));
         let mut images =
             vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true);
         let mut extensions = Vec::with_capacity(3);
@@ -543,16 +543,23 @@ impl Adapter {
             d.slots.push(Slot {
                 pool,
                 cmd: vk::CommandBuffer::null(),
+                #[cfg(pragma_speed)]
+                late: vk::CommandBuffer::null(),
                 until: 0,
             });
             #[cfg(test)]
             fault(Fault::Pool)?;
             let alloc = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
-                .command_buffer_count(1);
-            // SAFETY: exclusive new pool, one primary buffer, freed with its pool.
+                .command_buffer_count(if cfg!(pragma_speed) { 2 } else { 1 });
+            // SAFETY: exclusive new pool, its primary buffers, freed with it.
             let cmds = unsafe { d.raw.allocate_command_buffers(&alloc) }?;
             d.slots.last_mut().ok_or(Error::Invalid)?.cmd = *cmds.first().ok_or(Error::Invalid)?;
+            #[cfg(pragma_speed)]
+            {
+                d.slots.last_mut().ok_or(Error::Invalid)?.late =
+                    *cmds.last().ok_or(Error::Invalid)?;
+            }
         }
         Ok(d)
     }
@@ -561,6 +568,9 @@ impl Adapter {
 struct Slot {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    /// What a stream records from its first use of a swapchain image on, for `late-wait`.
+    #[cfg(pragma_speed)]
+    late: vk::CommandBuffer,
     until: u64,
 }
 struct Buffer {

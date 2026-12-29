@@ -2278,6 +2278,36 @@ impl Device {
         Ok(clamp)
     }
 
+    /// Whether a command writes an image of a window.
+    #[cfg(pragma_speed)]
+    fn shows(&self, textures: &texture::State, command: &Command) -> Result<bool, Error> {
+        Ok(match command {
+            Command::BeginPass(spec) => {
+                let spec = self.dispatch.render.pass_spec(*spec)?;
+                let mut shows = false;
+                for color in spec.colors.iter().flatten() {
+                    for view in [Some(color.view), color.resolve].into_iter().flatten() {
+                        shows |= textures.swapped(textures.target(view)?.texture).is_some();
+                    }
+                }
+                shows
+            }
+            Command::ToTexture { .. }
+            | Command::FromTexture { .. }
+            | Command::CopyTexture { .. } => match command.image_copy() {
+                Some(ImageCopy::FromBuffer(_, _, at, _) | ImageCopy::ToBuffer(at, ..)) => {
+                    textures.swapped(at.texture).is_some()
+                }
+                Some(ImageCopy::Between(from, to, _)) => {
+                    textures.swapped(from.texture).is_some()
+                        || textures.swapped(to.texture).is_some()
+                }
+                None => false,
+            },
+            _ => false,
+        })
+    }
+
     #[allow(unsafe_code)]
     fn execute_commands(
         &mut self,
@@ -2408,6 +2438,11 @@ impl Device {
                 self.raw.begin_command_buffer(cmd, &begin)?;
                 self.record_staged(cmd)?;
                 self.dispatch.timing.reset(&self.raw, cmd, &written);
+                #[cfg(pragma_speed)]
+                let (mut cmd, mut split) = (cmd, false);
+                #[cfg(pragma_speed)]
+                let mut recorder = Recorder::new(&self.raw, cmd, stages);
+                #[cfg(not(pragma_speed))]
                 let recorder = Recorder::new(&self.raw, cmd, stages);
                 let mut at = 0usize;
                 let mut pass = 0usize;
@@ -2417,6 +2452,20 @@ impl Device {
                         command,
                         Command::Pipeline(_) | Command::Group { .. } | Command::Timestamp { .. }
                     );
+                    // What comes before the image of a window goes ahead without waiting for it.
+                    #[cfg(pragma_speed)]
+                    if crate::speed::on("late-wait")
+                        && !split
+                        && at > 1
+                        && textures.gates.images.is_empty()
+                        && self.shows(textures, command)?
+                    {
+                        self.raw.end_command_buffer(cmd)?;
+                        cmd = slot.late;
+                        self.raw.begin_command_buffer(cmd, &begin)?;
+                        recorder = Recorder::new(&self.raw, cmd, stages);
+                        split = true;
+                    }
                     // With the switch these have their dependency after their layouts.
                     let later = Recorder::merges()
                         && matches!(
@@ -2651,8 +2700,15 @@ impl Device {
                     .signal_semaphores(&gates.signals)
                     .push_next(&mut timeline);
                 let recorded = Instant::now();
-                self.raw
-                    .queue_submit(queue.raw, &[info], vk::Fence::null())?;
+                #[cfg(pragma_speed)]
+                let early = [slot.cmd];
+                #[cfg(pragma_speed)]
+                let infos = [vk::SubmitInfo::default().command_buffers(&early), info];
+                #[cfg(pragma_speed)]
+                let infos = infos.get(usize::from(!split)..).unwrap_or_default();
+                #[cfg(not(pragma_speed))]
+                let infos = &[info];
+                self.raw.queue_submit(queue.raw, infos, vk::Fence::null())?;
                 let times = SubmitTimes {
                     record: recorded.saturating_duration_since(start),
                     queue: recorded.elapsed(),

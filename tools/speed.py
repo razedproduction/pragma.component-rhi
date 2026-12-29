@@ -7,7 +7,7 @@ Builds the renderer's `frame_budget` against this checkout with `--cfg pragma_sp
 directory of its own, and puts the renderer's Cargo.lock back. Then runs each scene without a
 switch and with each one, forwards and then backwards, and prints the medians of both runs, the
 change against the mean of the plain runs, and whether the last picture is the same. Without
-names all switches are run; `a+b` runs two at once. Other options go to the program after `--`.
+names all switches but the idle ones are run; `a+b` runs two at once. What follows `--` goes to the program.
 """
 
 import argparse
@@ -19,6 +19,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = "https://github.com/razedproduction/pragma.component-rhi"
+# They leave the renderer's shaders as they are after optimization, so they run only by name.
+IDLE = {"no-index-clamp", "no-shift-mask", "no-division-test", "no-depth-clamp"}
 WANTED = ("GPU passes", "of it record", "frame to frame")
 
 
@@ -78,14 +80,15 @@ def main():
     options.add_argument("--scene", action="append")
     options.add_argument("--size", default="1920x1080")
     options.add_argument("switches", nargs="*")
-    args, extra = options.parse_known_args()
-    extra = [e for e in extra if e != "--"]
+    given = sys.argv[1:]
+    at = given.index("--") if "--" in given else len(given)
+    args, extra = options.parse_args(given[:at]), given[at + 1:]
     known = switches()
     for name in "+".join(args.switches).split("+"):
         if name and name not in known:
             options.error(f"no switch {name}; there are {', '.join(known)}")
     program = build(args.renderer.resolve())
-    order = [""] + (args.switches or known) + [""]
+    order = [""] + (args.switches or [n for n in known if n not in IDLE]) + [""]
     failed = False
     for scene in args.scene or ["relief"]:
         results = {}

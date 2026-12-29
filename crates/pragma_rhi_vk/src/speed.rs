@@ -9,6 +9,7 @@
 #[cfg(pragma_speed)]
 pub(crate) const NAMES: &[&str] = &[
     "raw-shaders",
+    "no-robust-access",
     "no-loop-bound",
     "no-buffer-clamp",
     "no-index-clamp",
@@ -20,6 +21,7 @@ pub(crate) const NAMES: &[&str] = &[
     "merged-barriers",
     "typed-barriers",
     "dedicated-targets",
+    "late-wait",
 ];
 
 /// Whether the switch `name` is on.

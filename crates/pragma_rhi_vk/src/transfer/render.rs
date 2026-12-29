@@ -596,6 +596,10 @@ pub(super) struct State {
 }
 
 impl State {
+    #[cfg(pragma_speed)]
+    pub(super) fn pass_spec(&self, at: u32) -> Result<&PassSpec, Error> {
+        self.specs.get(at as usize).ok_or(ABSENT)
+    }
     /// Live pipelines, the retiring included.
     pub(super) fn pipeline_count(&self) -> usize {
         self.pipelines.len()
