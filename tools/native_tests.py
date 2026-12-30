@@ -90,6 +90,9 @@ SUITES = {
     # Pipeline jobs, and waits for a queue that is stuck: what it uses is left behind (#116, #117).
     "leaf-jobs": (LEAF, "lib", ["transfer::jobs", "--ignored"] + ONE, []),
     "leaf-waits": (LEAF, "lib", ["transfer::waits", "--ignored"] + ONE, []),
+    # Query pools are replaced whole, and a loss found there is noted.
+    "leaf-timestamps": (LEAF, "lib", ["transfer::timestamps", "--ignored"] + ONE, []),
+    "pipeline": (FACADE, "pipeline", ["--ignored"] + ONE, []),
     "hang": (FACADE, "device_loss", ["--ignored"] + ONE, []),
     # The golden scenes, drawn by the facade and by the closed profile.
     "closed": (FACADE, "rhi_golden", ["--compare-closed", "target/slang"], ["Closed compute"]),

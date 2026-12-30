@@ -1262,16 +1262,17 @@ impl Device {
         let transfer = vk::PipelineStageFlags::TRANSFER;
         let access = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
         let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(access)
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(access)];
         for &op in ops {
-            // SAFETY: recording outside passes on transfer-capable queue. Whole-memory
-            // dependency covers RAW, WAR and WAW including earlier submits. Ranges were
-            // checked above, buffers distinct and bound, retained through the signal.
+            // SAFETY: recording outside passes on transfer-capable queue. The dependency is on
+            // every command before it in the queue, shaders of earlier submissions included,
+            // and on all their writes: RAW, WAR and WAW. Ranges were checked above, buffers
+            // distinct and bound, retained through the signal.
             unsafe {
                 self.raw.cmd_pipeline_barrier(
                     cmd,
-                    transfer,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
                     transfer,
                     vk::DependencyFlags::empty(),
                     &barrier,
@@ -1370,6 +1371,10 @@ enum Fault {
     Descriptors,
     /// Nor for another set in one.
     DescriptorSet,
+    /// The driver has no memory for another query pool, after the first.
+    QueryPool,
+    /// The device is lost when query results are read.
+    QueryRead,
     /// The queue of a retired swapchain cannot be drained.
     ChainDrain,
 }

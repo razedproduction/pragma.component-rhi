@@ -5,7 +5,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 use pragma_rhi_vk::{
     Adapter, BufferKind, BufferUse, Command, Error, GroupEntry, LayoutBinding, Loader, Stages,
-    TrustedModule,
+    Transfer, TrustedModule,
 };
 
 type T = Result<(), Error>;
@@ -188,6 +188,53 @@ fn runs_the_particle_kernel_and_rejects_bad_streams() -> T {
             .submit_commands(&[Command::Pipeline(pipeline)], &[], 1)
             .is_err()
     );
+    Ok(())
+}
+
+/// The transfers of `submit` come after what shaders of earlier submissions wrote, and after the
+/// copies that go before shaders. A driver may order them by chance, so that this is defined only
+/// synchronization validation of whole submissions can tell.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn transfers_follow_the_writes_of_earlier_shaders() -> T {
+    let mut d = adapter()?.open()?;
+    let particles = d.allocate_buffer(64 * 16, storage())?;
+    let params = d.allocate_buffer(256, BufferUse::new(false, true, false))?;
+    let copy = d.allocate(64 * 16)?;
+    let layout = particle_layout(&mut d)?;
+    let pipeline_layout = d.create_pipeline_layout(&[layout])?;
+    let module = TrustedModule::named("particle").ok_or(Error::Invalid)?;
+    let pipeline = d.create_compute_pipeline(pipeline_layout, module)?;
+    let group = d.create_bind_group(
+        layout,
+        &[
+            GroupEntry::new(0, particles, 0, 64 * 16),
+            GroupEntry::new(1, params, 0, 16),
+        ],
+    )?;
+    let bytes = |words: [u32; 4]| words.map(u32::to_le_bytes).concat();
+    d.write(particles, 0, &bytes([1, 1000, 2, 0]).repeat(64))?;
+    d.write(params, 0, &bytes([64, 2, 0, 0]))?;
+    let run = [
+        Command::Pipeline(pipeline),
+        Command::Group {
+            index: 0,
+            group,
+            first: 0,
+            count: 0,
+        },
+        Command::Dispatch([1, 1, 1]),
+    ];
+    d.submit_commands(&run, &[], 1)?;
+    let ops = [
+        Transfer::Copy(particles, 0, copy, 0, 64 * 16),
+        Transfer::Clear(particles, 0, 64 * 16),
+    ];
+    d.submit(&ops, 2)?;
+    let moved = d.read(copy, 0, 64 * 16)?;
+    assert_ne!(moved, bytes([1, 1000, 2, 0]).repeat(64));
+    assert_eq!(moved, moved[..16].repeat(64));
+    assert_eq!(d.read(particles, 0, 16)?, [0; 16]);
     Ok(())
 }
 
