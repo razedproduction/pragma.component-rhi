@@ -58,7 +58,7 @@ pub(super) struct Emitted {
 }
 
 /// Opcode, operands and the whole instruction, as naga framed them.
-fn instructions(words: &[u32]) -> impl Iterator<Item = (u16, &[u32], &[u32])> {
+pub(super) fn instructions(words: &[u32]) -> impl Iterator<Item = (u16, &[u32], &[u32])> {
     let mut rest = words.get(5..).unwrap_or(&[]);
     core::iter::from_fn(move || {
         let first = *rest.first()?;
@@ -190,8 +190,9 @@ pub(super) fn finish(words: &[u32]) -> Result<Emitted, Rejection> {
             if is(&laid_out, id) {
                 return refuse(
                     "workgroup-layout",
-                    "a structure or nested array is used both in a buffer and in workgroup \
-                     memory; declare one for each",
+                    "a structure, a nested array or an array that is copied whole is used both \
+                     in a buffer and in workgroup memory; declare one for each, and copy an \
+                     array by its elements",
                 );
             }
             continue;

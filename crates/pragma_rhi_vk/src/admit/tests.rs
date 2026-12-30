@@ -609,6 +609,85 @@ fn every_rule_has_a_case() {
     assert!(missing.is_empty(), "{missing:?}");
 }
 
+/// naga writes a value that is indexed at run time to a variable of its own.
+#[test]
+fn values_that_are_spilled_count_as_variables() {
+    let with = |declared: &str, body: &str| {
+        let source = compute(
+            &format!(
+                "struct S {{ big: array<u32, 16777216>, page: array<u32, 16384>, at: u32 }}
+                 @group(0) @binding(0) var<storage, read> s: S;
+                 @group(0) @binding(1) var<storage, read_write> o: array<u32>;
+                 {declared}"
+            ),
+            body,
+        );
+        AdmittedModule::new(&wgsl(&source)).map(|admitted| {
+            let spilled = |i: &(u16, &[u32], &[u32])| i.0 == 59 && i.1[2] == 7;
+            let words = words(&admitted).to_vec();
+            finish::instructions(&words).filter(spilled).count()
+        })
+    };
+    let refused = |declared: &str, body: &str| with(declared, body).map_err(|refused| refused.rule);
+    let rule = Err("variable-size");
+    assert_eq!(refused("", "let a = s.big; o[0] = a[s.at];"), rule);
+    // Out of a structure that is a value as well, and an argument.
+    assert_eq!(refused("", "let a = s; o[0] = a.big[s.at];"), rule);
+    let take = "fn take(a: array<u32, 16777216>, at: u32) -> u32 { return a[at]; }";
+    assert_eq!(refused(take, "o[0] = take(s.big, s.at);"), rule);
+    // Each fits, all of them do not.
+    let many: String = (0..17)
+        .map(|i| format!("let a{i} = s.page; o[{i}] = a{i}[s.at];"))
+        .collect();
+    assert_eq!(refused("", &many), rule);
+
+    // One variable for a value, however often it is indexed; none for a constant index, a part of
+    // one that is spilled already, or an index behind a pointer.
+    assert_eq!(refused("", "let a = s.page; o[0] = a[s.at];"), Ok(1));
+    let often: String = (0..40)
+        .map(|i| format!("o[{i}] = a[s.at + {i}u];"))
+        .collect();
+    assert_eq!(refused("", &format!("let a = s.page; {often}")), Ok(1));
+    assert_eq!(
+        refused("const N = 3u;", "let a = s.big; o[0] = a[7]; o[1] = a[N];"),
+        Ok(0)
+    );
+    assert_eq!(refused("", "o[0] = s.big[s.at];"), Ok(0));
+    let rows = "@group(0) @binding(2) var<storage, read> t: array<array<u32, 128>, 128>;";
+    assert_eq!(
+        refused(rows, "let a = t; o[0] = a[s.at][s.at + 1u] + a[s.at][3];"),
+        Ok(1)
+    );
+}
+
+/// Only the array that is copied whole keeps the type that a buffer may share.
+#[test]
+fn a_whole_copy_leaves_other_workgroup_arrays_alone() {
+    let both = |body: &str| {
+        let source = compute(
+            "@group(0) @binding(0) var<storage, read_write> o: array<u32, 64>;
+             var<workgroup> copied: array<u32, 32>;
+             var<workgroup> other: array<u32, 64>;
+             fn sum(a: ptr<function, array<u32, 32>>) -> u32 { return (*a)[1]; }",
+            body,
+        );
+        AdmittedModule::new(&wgsl(&source))
+    };
+    let body = "other[1] = 2u; var mine = copied; copied = mine; o[0] = other[1] + sum(&mine);";
+    let refused = both(body).map_err(|refused| refused.to_string());
+    assert!(refused.is_ok(), "{refused:?}");
+    admit(&compute(
+        "@group(0) @binding(0) var<storage, read_write> o: array<u32, 64>;
+         var<workgroup> copied: array<u32, 32>;
+         var<workgroup> other: array<u32, 64>;",
+        "var mine = copied; other[1] = mine[2]; o[0] = other[1];",
+    ));
+    // This one really is both, and the message says what to do.
+    let refused = both("other[0] = 1u; o = other;").unwrap_err();
+    assert_eq!(refused.rule, "workgroup-layout");
+    assert!(refused.message.contains("copied whole"), "{refused}");
+}
+
 /// A compute shader of `depth` blocks, each in the one before, of every kind in turn.
 fn nested_blocks(depth: usize) -> naga::Module {
     let mut module = wgsl(&compute("", "let on = true;"));

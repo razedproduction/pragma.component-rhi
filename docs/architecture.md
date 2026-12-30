@@ -603,14 +603,14 @@ stack of a caller. The leaf measures a module it is given in the same way, for b
 | `loop-exit` | a loop left from inside a `switch` (below) |
 | `loop-scope`, `loop-end` | the end of a loop's body reads a value that a `continue` skipped, or discards |
 | `type-layout`, `constant-expression` | array elements or members that overlap; a constant computed or made of a named constant vector |
-| `workgroup-layout` | one structure or nested array used in a buffer and in workgroup memory |
+| `workgroup-layout` | one structure, nested array, or array that is copied whole used in a buffer and in workgroup memory |
 | `graphics-storage`, `graphics-workgroup` | writable buffers, storage textures or workgroup memory in a vertex or fragment stage |
 | `depth-mode` (Null, too) | early fragment tests, an unchanged depth, or a bound on a depth that is not written |
 | `image-query` | the number of layers of a storage or multisampled texture |
 | `depth-texture` (Null, too) | of a texture that is read and compared with: a biased level or one that may lie between two, a gathered component other than the first, a comparison outside level 0 (below) |
 | `texel-offset` | a constant offset outside -8..=7, except of `Load`; an offset of `Load` that is no signed integer beside a signed coordinate (Null, too) |
 | `varying-location` | a value between stages at a location beyond what every device has |
-| `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all |
+| `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all. An array or a matrix that is a value and is indexed at run time counts as well, because naga writes it to a variable: index the buffer instead of a copy of its array |
 | `expanded-size` | over 2^18 operations in a function with everything it calls |
 | `no-entry-point`, `entry-point-name`, `validation`, `translation` | a module without a usable entry point, or one naga refuses |
 
