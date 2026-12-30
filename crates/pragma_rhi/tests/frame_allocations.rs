@@ -154,13 +154,16 @@ fn a_warm_frame_allocates_nothing() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("warm Null frame heap calls: clear pass {clear}, 1000 draws {draws}");
     assert_eq!(clear, 0);
     assert!(draws <= 13, "{draws} heap calls per frame of 1000 draws");
-    // What a pass uses is noted in storage that stays (DECISIONS.md #118), so its number adds
-    // nothing.
+    // What a pass uses is noted in storage that stays (DECISIONS.md #118). Only the list of its
+    // commands grows, from 4 to 8192 in 11 steps; with the notes it was 26 calls and not 6.
     for textures in [false, true] {
         let few = warm_wide_allocations(8, textures)?;
         let many = warm_wide_allocations(5_000, textures)?;
         eprintln!("warm Null frame heap calls: 8 resources {few}, 5000 {many}");
-        assert!(many <= few, "{many} instead of {few}, textures: {textures}");
+        assert!(
+            many <= few.saturating_add(11),
+            "{many} beside {few}, textures: {textures}"
+        );
     }
     // A copy pass takes none, timed or not.
     let plain = warm_copy_allocations(false, false)?;

@@ -78,15 +78,6 @@ fn within(offset: u64, size: u64, total: u64) -> bool {
     offset.checked_add(size).is_some_and(|end| end <= total)
 }
 
-/// How far a draw reads: nowhere without elements or instances, wherever its ranges begin.
-fn read(elements: &Range<u32>, instances: &Range<u32>) -> [u32; 2] {
-    if elements.is_empty() || instances.is_empty() {
-        [0; 2]
-    } else {
-        [elements.end, instances.end]
-    }
-}
-
 fn reversed(range: &Range<u32>) -> bool {
     range.start > range.end
 }
@@ -837,8 +828,6 @@ impl<'d> Ctx<'d> {
         };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
-        ops.try_reserve_exact(pass.commands.len())
-            .map_err(|_| RhiError::out_of_memory(pass.commands.len() as u64))?;
         let (mut indirect, mut dynamic) = (0usize, 0usize);
         for command in &pass.commands {
             let site = site.at(command.name());
@@ -963,8 +952,14 @@ impl<'d> Ctx<'d> {
                         "a range is reversed".to_owned()
                     })?;
                     let entry = self.draw_state(site, pipeline, &groups)?;
-                    let [vertex_end, instance_end] = read(vertices, instances);
-                    Self::check_vertices(site, &entry.meta, &vertex, vertex_end, instance_end)?;
+                    let ends = (vertices.end, instances.end);
+                    if let Err(error) = Self::check_vertices(site, &entry.meta, &vertex, ends) {
+                        // A draw of nothing reads nothing, wherever its ranges begin.
+                        if !vertices.is_empty() && !instances.is_empty() {
+                            return Err(error);
+                        }
+                        Self::check_vertices(site, &entry.meta, &vertex, (0, 0))?;
+                    }
                     RenderOp::Draw(vertices.clone(), instances.clone())
                 }
                 RenderCommand::DrawIndexed {
@@ -981,17 +976,17 @@ impl<'d> Ctx<'d> {
                     site.check(strip_format_fits(&entry.meta, format), || {
                         STRIP_FORMAT.to_owned()
                     })?;
-                    let [index_end, instance_end] = read(indices, instances);
-                    let needed = u64::from(index_end).saturating_mul(index_size(format));
-                    site.check(needed <= range.size, || {
+                    let nothing = indices.is_empty() || instances.is_empty();
+                    let needed = u64::from(indices.end).saturating_mul(index_size(format));
+                    site.check(needed <= range.size || nothing, || {
                         format!(
-                            "indices up to {index_end} need {needed} bytes, the index buffer range has {}",
-                            range.size
+                            "indices up to {} need {needed} bytes, the index buffer range has {}",
+                            indices.end, range.size
                         )
                     })?;
                     // Which vertices the indices name is not known here, but there is one.
-                    let vertex_end = index_end.min(1);
-                    Self::check_vertices(site, &entry.meta, &vertex, vertex_end, instance_end)?;
+                    let ends = if nothing { (0, 0) } else { (1, instances.end) };
+                    Self::check_vertices(site, &entry.meta, &vertex, ends)?;
                     RenderOp::DrawIndexed(indices.clone(), *base_vertex, instances.clone())
                 }
                 RenderCommand::SetStencilReference(value) => RenderOp::StencilReference(*value),
@@ -1015,7 +1010,7 @@ impl<'d> Ctx<'d> {
                             STRIP_FORMAT.to_owned()
                         })?;
                     }
-                    Self::check_vertices(site, &entry.meta, &vertex, 0, 0)?;
+                    Self::check_vertices(site, &entry.meta, &vertex, (0, 0))?;
                     let target = self.buffer(*buffer)?;
                     site.check(target.info.usage.contains(BufferUsages::INDIRECT), || {
                         "the indirect buffer lacks INDIRECT usage".to_owned()
@@ -1089,8 +1084,7 @@ impl<'d> Ctx<'d> {
         site: Site<'_>,
         meta: &PipelineMeta,
         vertex: &[Option<BufferRange>],
-        vertex_end: u32,
-        instance_end: u32,
+        (vertex_end, instance_end): (u32, u32),
     ) -> Result<(), RhiError> {
         for (slot, layout) in meta.slots.iter().enumerate() {
             let bound = vertex
@@ -1130,8 +1124,6 @@ impl<'d> Ctx<'d> {
         let mut pipeline: Option<&'d ComputeEntry> = None;
         let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
         let mut ops = Vec::new();
-        ops.try_reserve_exact(pass.commands.len())
-            .map_err(|_| RhiError::out_of_memory(pass.commands.len() as u64))?;
         let mut dynamic = 0usize;
         for command in &pass.commands {
             let site = site.at(command.name());

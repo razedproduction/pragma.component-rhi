@@ -61,6 +61,10 @@ REFERENCES = {
     "submission/submit_draws/1000": "submission/hashmap_churn/1000",
     "submission/submit_copies/1000": "submission/hashmap_churn/1000",
     "submission/frame_draws/1000": "submission/hashmap_churn/1000",
+    "submission/scope_buffers/8": "submission/hashmap_churn/1000",
+    "submission/scope_buffers/2000": "submission/hashmap_churn/1000",
+    "submission/scope_textures/8": "submission/hashmap_churn/1000",
+    "submission/scope_textures/2000": "submission/hashmap_churn/1000",
 }
 # Every measurement the gate uses (gated ones and their references) with its bench target; each
 # runs in a process of its own.
