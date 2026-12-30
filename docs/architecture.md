@@ -1118,6 +1118,7 @@ Uploads go through a **staging belt** (DECISIONS #19): `COPY_SRC` chunks, bounde
 and recorded as a copy that runs first in the next submission; a chunk is
 written again once its submission retired. A full belt reuses retired chunks,
 drops idle ones, then waits for the oldest chunk in flight (`UploadStats::stalls`).
+It keeps its chunks for the next burst until the program calls `Device::trim_uploads` (#120).
 A submission holds at most `MAX_SUBMISSION_COMMANDS` commands on every backend, and the belt submits
 its copies long before. After a submission that the program's commands broke, the copies wait for the
 next one; copies that fail alone are gone and reported as `UploadsDiscarded` (#112). Ending a surface

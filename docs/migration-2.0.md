@@ -695,3 +695,34 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
   | no GPU | show the text of the `ProviderError` from `try_adapters` |
 - **Verify.** `cargo test -p pragma_rhi --test capabilities -- --include-ignored`.
 - **Status.** open for renderer.
+
+### L-44 What the review of the 2.0 line found
+
+- **Change.** No signature changes, and code that compiles goes on compiling: `RhiError` was
+  `#[non_exhaustive]` before its new variants. What behaves in another way:
+  a wait for the GPU ends after 60 s with `GpuHung` and a lost device (DECISIONS #117); a submission
+  with more than 262,144 commands or dynamic offsets is `LimitExceeded` on Null as well, and uploads
+  that cannot run are `UploadsDiscarded` once instead of an error for ever (#112); `present` and
+  `discard_frame` may make a submission of their own, for uploads into the frame (#113); a pending
+  pipeline polled on another device is `ForeignHandle` and stays (#116); an indexed draw with a
+  vertex range that holds no whole vertex, and a filtering sampler for a depth texture, are refused by the
+  facade (#119); shaders are refused by `vector-size` for vectors of other than 2 to 4 components, by
+  `control-flow-nesting` for branches without a merge instruction that nest over 128 deep, and by
+  `variable-size` for an array over 65,536 bytes that is copied to a value and indexed at run time
+  (#114, #115).
+- **Affects.** A program that treats `DeviceLost` alone as the reason to make a new device; one that
+  counts submissions around `present`; tests on Null with the refused cases. A program that skips empty
+  meshes by itself may stop doing so.
+- **Rework.**
+
+  | For | Do |
+  |---|---|
+  | recovery from a lost device | ask `device.is_lost()` after an error, or match `GpuHung { .. }` beside `DeviceLost` |
+  | a GPU debugger that stops the GPU | `device.set_wait_limit(None)` |
+  | `UploadsDiscarded` | upload again what it counts; the device works on |
+  | a pipeline that is no longer wanted | `pending.cancel()`; `has_begun()` tells whether the thread would be saved |
+  | the end of loading | `flush_uploads`, `wait`, `trim_uploads` |
+  | `let a = buffer[0].big; a[i]` in a shader | `buffer[0].big[i]` |
+- **Verify.** `cargo test -p pragma_rhi --test uploads --test device_loss --test render -- --include-ignored`,
+  and the shaders of the consumer through `create_shader_module` on Null.
+- **Status.** open for renderer.

@@ -3193,7 +3193,7 @@ Every open box, gap and open question of this file was read again at `f81119d`. 
 done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
 CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
 records call open and is not in this table was answered or overtaken by a later one; the
-list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 in part.
+list is below. Rows 15, 17 and 21 are closed since (#117, #103, #101), and rows 7 and 13 in part. Row 24 is new.
 
 | # | Open | Whose | Proposal |
 |---|---|---|---|
@@ -3211,7 +3211,8 @@ list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 i
 | 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
 | 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
 | 14 | Done (#110, #111): a depth texture is read and compared with in one shader; `Texture2DArray.Load` without `int2` works | naga | Report both to naga, and the lost offset of a load |
-| 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
+| 15 | Done (#117): a wait for a GPU that hangs ends after `Device::set_wait_limit`, 60 s by default, with `GpuHung` and a lost device | RHI | Vulkan has no limit for a driver that does not return from a submission, a presentation or the compiler |
+| 24 | GPU time of a whole submission, and more than three submissions in flight | owner | Proposed in #121: the time now, the slots with their first user |
 | 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
 | 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
 | 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
