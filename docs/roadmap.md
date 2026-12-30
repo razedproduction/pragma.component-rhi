@@ -3240,7 +3240,7 @@ them 1.04, copies 0.97, recording 1.00 to 1.04, resources 0.99 to 1.05. No new h
 - `upload-flood` runs without the validation layer, which walks every staged range at each of 262,144
   barriers.
 - On native a device holds at most 16,384 texture views and as many bind groups. A scene with more
-  textures than that needs arrays; the limit is named now, not raised.
+  textures than that needs arrays; the limit is named now, not raised (row 25 below).
 - `cargo audit` reports three advisories for `serde_json` 1.0.154. It comes with criterion, for the benches
   alone; `cargo deny`, which CI runs, leaves such packages out.
 
@@ -3270,13 +3270,73 @@ What to look at:
    fails, and the first one goes on with its frame.
 5. The renderer's own scenes: every shader is still accepted, and nothing meets the limit of 60 seconds.
 
+### GPU time of a submission: review — 2026-12-31
+
+Range `ac33a27..d4419c5` on `claude/gpu-time`: part a of #121, which the owner approved. Parts b and c
+stay proposals. The renderer will choose the one-off work of a frame by it, so that a slow card never gets a
+frame that lasts too long.
+
+- [x] `PassTimes::gpu`: two more queries for each timed submission in the pools that exist, ahead of the
+  uploads and after everything. Passes, copies alone, uploads alone and an empty submission have a time;
+  without timestamps it is `Unsupported`. Nothing waits for it.
+- [x] The leaf's staged writes are in it. They were recorded ahead of the reset of the pools, which moved.
+- [x] The wait for the image of a surface is not in it: a dependency puts the first query after it.
+- [x] `PassTimes::ends_frame`: with this report the frame is complete. `frame` was there.
+- [x] `Device::simulate_gpu_time` for tests, on every backend, by the rules of a measured time.
+
+**API.** Additive: the three above, `Default` for `PassTime`, and `Device::time_stream` in the leaf. Nothing to change in the
+renderer, and nothing to call. Unsafe: 190 sites as before.
+
+**Checks.** On Linux with lavapipe: fmt; Clippy with all features and for Null alone; all tests of the workspace
+and doctests; Null alone; Rust 1.88 with all targets and doctests; rustdoc without warnings; `cargo deny`; the
+audit of layers and unsafe; semver against `ac33a27`; Miri, 70 of 70; four fuzz targets for 60 s each; 100,000
+mutants with `spirv-val`; the golden images. Native suites under synchronization validation: 32 of 34 silent,
+and with `--staged` 8 of 9, `timing` now among them. The others are `textures` and `depth-stored`, as in the review before
+this one. `cargo audit` reports the same three advisories for `serde_json`, which the benches alone use.
+
+**Bench against `ac33a27`.** On Null, three rounds, all between 0.94 and 1.02 and within noise: with timing off 1,000
+draws 1.01 and a frame of them 0.99; with timing on, which `frame_timed` measures from now on, a frame of 1,000 draws
+1.01 and one without draws 1.02 (1.79 and 1.82 µs). Heap calls of a warm frame are the same: 0 for a clear pass, 12 for
+1,000 draws.
+
+On lavapipe, the CPU time of `submit`, median of 200, best of 7: with timing off 10 µs for one copy and 300 µs for
+1,000, before and after. With timing on one copy takes about 1 µs more than before. 1,000 copies outside of a pass
+take 365 and took 300 µs; in a timed pass they took 357 before, too. That is not the work of two queries:
+lavapipe allocates each recorded command, and any timestamp changes the order of its blocks. With a large cache of the
+allocator (`glibc.malloc.tcache_count=60000`) it is 208 beside 199 µs.
+
+#### Gaps
+
+- No GPU in this review. That a real card leaves the wait for the display out of the time is by the rules of
+  Vulkan, and lavapipe with Xvfb has no display that makes a program wait.
+- A blocking `read_buffer`, staged writes that a full block sends ahead, and the fill of a frame that nobody
+  drew are in no report (#121).
+- An interval over 2^35 ticks, 34 s at 1 ns, is `Missed`, as for passes.
+
+#### Commands for the GTX 650, Windows
+
+```powershell
+git fetch origin claude/gpu-time; git switch claude/gpu-time; git pull --ff-only
+```
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only timing,leaf-timestamps,window
+```
+
+What to look at:
+
+1. `timing.log`: `submission` is at least the sum of its passes, and `uploaded` far above `nothing`.
+2. `window.log`: `30 frames in ..., the slowest took the GPU ...`. The frames wait for the display, 16 ms each at 60 Hz;
+   the slowest must stay far below that. If it does not, the wait is in the time, and the renderer
+   would take a fast card for a slow one.
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
 done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
 CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
 records call open and is not in this table was answered or overtaken by a later one; the
-list is below. Rows 15, 17 and 21 are closed since (#117, #103, #101), and rows 7 and 13 in part. Row 24 is new.
+list is below. Rows 15, 17 and 21 are closed since (#117, #103, #101), and rows 7 and 13 in part. Rows 24 and 25 are new.
 
 | # | Open | Whose | Proposal |
 |---|---|---|---|
@@ -3295,7 +3355,8 @@ list is below. Rows 15, 17 and 21 are closed since (#117, #103, #101), and rows 
 | 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
 | 14 | Done (#110, #111): a depth texture is read and compared with in one shader; `Texture2DArray.Load` without `int2` works | naga | Report both to naga, and the lost offset of a load |
 | 15 | Done (#117): a wait for a GPU that hangs ends after `Device::set_wait_limit`, 60 s by default, with `GpuHung` and a lost device | RHI | Vulkan has no limit for a driver that does not return from a submission, a presentation or the compiler |
-| 24 | GPU time of a whole submission, and more than three submissions in flight | owner | Proposed in #121: the time now, the slots with their first user |
+| 24 | More than three submissions in flight (#121, b). The GPU time of a submission, a, is done | owner | With the first program that submits several times in a frame and measures a wait |
+| 25 | 16,384 texture views and as many bind groups on a native device. The limit is named | RHI | The owner keeps it for now. To be looked at again with enormous worlds: how many a scene of the renderer really holds, then arrays of textures or larger pools |
 | 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
 | 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
 | 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
