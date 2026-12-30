@@ -753,6 +753,7 @@ fn rule_on_a_small_stack(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
 fn blocks_nest_as_deep_as_the_limit() {
     assert_eq!(rule_on_a_small_stack(|| nested_blocks(MAX_NESTING)), None);
     for depth in [MAX_NESTING + 1, 10_000] {
@@ -762,6 +763,7 @@ fn blocks_nest_as_deep_as_the_limit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "slow, and there is no unsafe code here")]
 fn types_nest_as_deep_as_the_limit() {
     let nested = move |depth: usize| {
         let mut module = wgsl(&compute("", "let on = true;"));
