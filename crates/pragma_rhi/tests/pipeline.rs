@@ -13,9 +13,10 @@ use pragma_rhi::{
     BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ColorTargetState,
     ComputePipelineDescriptor, Device, DeviceDescriptor, FragmentState, Instance,
     InstanceDescriptor, MultisampleState, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState,
-    RenderPipelineDescriptor, ResourceKind, RhiError, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource, ShaderStage, ShaderStages, SimulatedFailure, TextureFormat, VertexAttribute,
-    VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
+    Provider, RenderPipelineDescriptor, ResourceKind, RhiError, SamplerBindingType, ShaderModule,
+    ShaderModuleDescriptor, ShaderSource, ShaderStage, ShaderStages, SimulatedFailure,
+    TextureFormat, TextureSampleType, TextureViewDimension, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexState, VertexStepMode,
 };
 
 const SHADER: &str = r"
@@ -818,4 +819,91 @@ fn gpu_adapters_build_the_scene() {
         device.wait_compute_pipeline(pending).expect(&name);
         eprintln!("checked {name}");
     }
+}
+
+const SHADOW: &str = r"
+@group(0) @binding(3) var shadow: texture_depth_2d;
+@group(0) @binding(4) var smooth_: sampler;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = textureSampleLevel(shadow, smooth_, vec2<f32>(0.5), 0);
+}
+";
+
+/// A depth texture is never filtered: refused by the facade, with the bindings, on every backend.
+fn depth_is_not_filtered(device: &mut Device) {
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADOW)),
+        })
+        .expect("a valid module");
+    let mut build = |sampler, sample_type| {
+        let entry = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty,
+        };
+        let group = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                entry(
+                    3,
+                    BindingType::Texture {
+                        sample_type,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(4, BindingType::Sampler(sampler)),
+                entry(
+                    5,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
+        })?;
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[group],
+        })?;
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout,
+            module,
+            entry_point: None,
+        })
+    };
+    build(SamplerBindingType::NonFiltering, TextureSampleType::Depth).expect("not filtered");
+    let refused = build(SamplerBindingType::Filtering, TextureSampleType::Depth);
+    let Err(RhiError::ShaderInterface { stage, message, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(stage, ShaderStage::Compute);
+    for part in ["@group(0) @binding(3)", "@group(0) @binding(4)", "depth"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn a_filtering_sampler_does_not_read_depth() {
+    depth_is_not_filtered(&mut null_device());
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_native_filtering_sampler_does_not_read_depth() {
+    let adapter = Instance::try_new(&InstanceDescriptor::default(), Provider::Native)
+        .expect("native")
+        .adapters()
+        .remove(0);
+    let mut device = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("a device");
+    depth_is_not_filtered(&mut device);
 }
