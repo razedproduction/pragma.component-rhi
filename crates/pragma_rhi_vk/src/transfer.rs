@@ -862,6 +862,11 @@ impl Buffer {
         }
         Ok(())
     }
+    /// Where to bind the buffer for vertices or indices from `offset`: Vulkan wants an offset
+    /// before the end, which an empty range at the end does not have, and nothing reads there.
+    fn fetch(&self, offset: u64) -> u64 {
+        if offset < self.size { offset } else { 0 }
+    }
     fn mapped_range(&self) -> vk::MappedMemoryRange<'static> {
         vk::MappedMemoryRange::default()
             .memory(self.memory)

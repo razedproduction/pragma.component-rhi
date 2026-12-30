@@ -368,6 +368,87 @@ fn indirect_draws(d: &mut Device) -> Result {
     Ok(())
 }
 
+/// An empty mesh is drawn as nothing and leaves the rest of its frame alone, wherever its range
+/// is and however it is drawn. A draw that needs more than nothing is refused by name.
+fn empty_meshes(provider: Provider) -> Result {
+    let d = &mut device(provider)?;
+    // Null draws nothing; what it accepts and refuses is the same.
+    let native = provider == Provider::Native;
+    let s = Scene::new(d)?;
+    let index = buffer(d, BufferUsages::INDEX, &le(&[3, 4, 5, 9]))?;
+    let some = buffer(d, BufferUsages::INDIRECT, &le(&[3, 1, 0, 0]))?;
+    let some_indexed = buffer(d, BufferUsages::INDIRECT, &le(&[3, 1, 0, 0, 0]))?;
+    let end = d.buffer_info(s.vertices)?.size;
+    let empty = [(0, Some(0)), (12, Some(0)), (end, None), (end, Some(0))];
+    for (offset, size) in empty {
+        let got = s.render(d, |p| {
+            p.set_blend_constant(white());
+            p.set_vertex_buffer(0, s.vertices, offset, size);
+            p.draw(0..0, 0..1);
+            p.draw(7..7, 0..1);
+            p.draw(0..3, 2..2);
+            p.draw_indirect(some, 0);
+            p.set_index_buffer(index, IndexFormat::Uint32, 0, None);
+            p.draw_indexed_indirect(some_indexed, 0);
+            p.draw_indexed(9..9, 0, 0..1);
+        })?;
+        assert!(!native || got == BLUE, "vertices {offset} {size:?}");
+        // The mesh after an empty one is drawn.
+        let got = s.render(d, |p| {
+            p.set_blend_constant(white());
+            p.set_vertex_buffer(0, s.vertices, offset, size);
+            p.draw(0..0, 0..1);
+            p.set_vertex_buffer(0, s.vertices, 0, None);
+            p.draw(3..6, 0..1);
+        })?;
+        assert!(!native || got == RED, "after vertices {offset} {size:?}");
+        for (name, record) in [
+            ("draw", (|p| p.draw(0..1, 0..1)) as fn(&mut RenderPass<'_>)),
+            ("draw_indexed", |p| p.draw_indexed(0..1, 0, 0..1)),
+        ] {
+            let mut e = CommandEncoder::new(None);
+            s.encode(&mut e, |p| {
+                p.set_vertex_buffer(0, s.vertices, offset, size);
+                p.set_index_buffer(index, IndexFormat::Uint32, 0, None);
+                record(p);
+            });
+            let refused = d.submit([e.finish()]);
+            assert!(
+                matches!(refused, Err(RhiError::InvalidCommand { command, .. }) if command == name),
+                "{refused:?}"
+            );
+        }
+    }
+    for (offset, size) in [(0, Some(0)), (4, Some(0)), (16, None), (16, Some(0))] {
+        let got = s.render(d, |p| {
+            p.set_blend_constant(white());
+            p.set_index_buffer(index, IndexFormat::Uint32, offset, size);
+            p.draw_indexed(0..0, 0, 0..1);
+            p.draw_indexed_indirect(some_indexed, 0);
+            p.set_index_buffer(index, IndexFormat::Uint16, offset, size);
+            p.draw_indexed(0..0, 0, 0..1);
+        })?;
+        assert!(!native || got == BLUE, "indices {offset} {size:?}");
+        let mut e = CommandEncoder::new(None);
+        s.encode(&mut e, |p| {
+            p.set_index_buffer(index, IndexFormat::Uint32, offset, size);
+            p.draw_indexed(0..3, 0, 0..1);
+        });
+        let refused = d.submit([e.finish()]);
+        assert!(
+            matches!(
+                refused,
+                Err(RhiError::InvalidCommand {
+                    command: "draw_indexed",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The particle kernel moves a particle and the particle pair draws it from the same buffer
 /// in one submission; only the image is read back.
 fn compute_then_draw(d: &mut Device) -> Result {
@@ -725,6 +806,17 @@ fn null_rejects_broken_render_commands() -> Result {
 #[ignore = "requires Vulkan 1.2 with timelines"]
 fn native_constants_and_references() -> Result {
     constants_and_references(&mut device(Provider::Native)?)
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_empty_meshes() -> Result {
+    empty_meshes(Provider::Native)
+}
+
+#[test]
+fn null_empty_meshes() -> Result {
+    empty_meshes(Provider::Null)
 }
 
 #[test]

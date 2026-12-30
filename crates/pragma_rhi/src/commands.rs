@@ -1109,6 +1109,10 @@ impl RenderPass<'_> {
 
     /// Binds a range of a buffer with [`BufferUsages::VERTEX`](crate::BufferUsages::VERTEX) to
     /// vertex buffer `slot` (`size: None` takes the rest of the buffer).
+    ///
+    /// The range may be empty, `Some(0)` or an offset at the end of the buffer, as an empty mesh
+    /// has it: draws of nothing are accepted with it, indirect ones draw nothing, and one that
+    /// needs a vertex is refused.
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: Buffer, offset: u64, size: Option<u64>) {
         self.push(RenderCommand::SetVertexBuffer {
             slot,
@@ -1119,7 +1123,7 @@ impl RenderPass<'_> {
     }
 
     /// Binds a range of a buffer with [`BufferUsages::INDEX`](crate::BufferUsages::INDEX) as the
-    /// index buffer.
+    /// index buffer. It may be empty, as in [`Self::set_vertex_buffer`].
     pub fn set_index_buffer(
         &mut self,
         buffer: Buffer,
