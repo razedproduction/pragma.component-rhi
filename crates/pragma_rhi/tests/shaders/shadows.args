@@ -1,0 +1,9 @@
+shadows.slang -entry cover -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/cover.spv -depfile deps
+shadows.slang -entry soft -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/soft.spv -depfile deps
+shadows.slang -entry ways -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/ways.spv -depfile deps
+shadows.slang -entry shapes -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/shapes.spv -depfile deps
+shadows.slang -entry between -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/between.spv -depfile deps
+shadows.slang -entry alpha -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/alpha.spv -depfile deps
+shadows.slang -entry bias -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/bias.spv -depfile deps
+shadows.slang -entry level -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/level.spv -depfile deps
+shadows.slang -entry beside -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -o shadows/beside.spv -depfile deps

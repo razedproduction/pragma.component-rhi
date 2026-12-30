@@ -31,6 +31,10 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 - Shaders: single samples of 2D multisampled textures, color and depth; `SV_DepthLessEqual` and
   `SV_DepthGreaterEqual`; `UnpackHalf2x16` and `PackHalf2x16`; the number of layers or cubes from
   `GetDimensions` (DECISIONS #95 to #98).
+- Shaders may read a depth texture that they also compare with: `Load`, sampling and gathering beside a
+  comparison sampler, on one binding of the type `Depth`. It was `Shader` with "Invalid access into
+  expression". What naga cannot say of such a texture is refused by the rule `depth-texture`
+  (DECISIONS #110).
 - Leaf: the parts behind these, among them `AdapterMemory`, `MemoryBudget`, `FormatSupport`,
   `Adapter::depth_clamp`, `with_memory_limit`, `read_only_depth_is_unwritten`, `without_store_none`,
   `Error::MemoryLimit`, `DepthAttachmentSpec::read_only` and `ViewKind::D2Multisampled`.
@@ -62,6 +66,8 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 
 ### Fixed (gaps found by the renderer)
 
+- `Texture2D::Load` with a constant offset reads the texel at the offset; the offset was ignored without
+  a word. `Texture2DArray::Load` works in a module that names no `int2` (DECISIONS #111).
 - Native: `a != b` of floats is true if one is a NaN, and so is `!(a > b)` and its kind where the compiler
   wrote it as one comparison; both were false (DECISIONS #107).
 - Native: a machine without a Vulkan driver gets an error that says so, no longer `Vulkan error -3`

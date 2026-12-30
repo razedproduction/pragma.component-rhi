@@ -602,7 +602,8 @@ prints what each costs.
 | `graphics-storage`, `graphics-workgroup` | writable buffers, storage textures or workgroup memory in a vertex or fragment stage |
 | `depth-mode` (Null, too) | early fragment tests, an unchanged depth, or a bound on a depth that is not written |
 | `image-query` | the number of layers of a storage or multisampled texture |
-| `texel-offset` | a constant offset outside -8..=7 |
+| `depth-texture` (Null, too) | of a texture that is read and compared with: a biased level or one that may lie between two, a gathered component other than the first, a comparison outside level 0 (below) |
+| `texel-offset` | a constant offset outside -8..=7, except of `Load`; an offset of `Load` that is no signed integer beside a signed coordinate (Null, too) |
 | `varying-location` | a value between stages at a location beyond what every device has |
 | `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all |
 | `expanded-size` | over 2^18 operations in a function with everything it calls |
@@ -614,12 +615,27 @@ of the `switch`: the loop never ends. Every
 provider refuses it (#101). Writing the rest of the body in an `if`
 avoids it.
 
+**Reading a texture and comparing with it (#110).** One depth texture, one binding and one view serve
+both in one shader, as they do in Vulkan: `Load`, `Sample`, `SampleLevel`, `SampleGrad` and `Gather`
+beside `SampleCmp`, `SampleCmpLevelZero` and `GatherCmp`, in 2D, arrays and cubes. The layout says
+`TextureSampleType::Depth` for the texture, `Comparison` for the one sampler and another type for the
+other; one sampler cannot be both. A read gives `(d, 0, 0, 1)`. naga has a type of its own for depth
+textures, which its reader applies too late, so the facade declares such a texture as one before naga
+reads the module, for every provider. That type takes whole levels only. A level is accepted if it is
+a constant without a fraction, an integer made a float, or the result of `floor`, `ceil`, `round` or
+`trunc`; anything else is refused by the rule `depth-texture`. A module is one here: if one of its entry
+points reads the texture and another compares, both see a depth texture.
+
+A texture that a shader only compares with is left alone, and naga compares in level 0 whatever level
+`SampleCmpLevel` or `SampleCmpGrad` names. This is open (`docs/roadmap.md`).
+
+**Offsets of `Load` (#111).** naga's reader drops them. The facade adds them to the coordinate first, so
+a texel outside is treated as any other.
+
 **Fall-through.** naga's writer sends a case that falls through to the wrong case when an empty
 case comes before it. The rewrite repairs that.
 
-**What naga cannot read, on native and on Null.** Comparing and reading the same depth texture in
-one entry point (`Invalid access into expression`); `Texture2DArray.Load` with a constant
-coordinate in a module that has no `int2` type (a panic, returned as `translator-panic`); the
+**What naga cannot read, on native and on Null.** The
 number of layers of a storage texture from `GetDimensions` (`Index 2 is out of bounds`), or of any
 array into signed integers; a
 matrix whose stride does not fit its columns, which is what Slang's default layout gives a

@@ -3150,6 +3150,43 @@ The second prints the times of render, copy (a quarter of a 256² depth texture,
 buffer and a clear of 1 MiB), compute (empty) and copy (empty), for each number of passes with room.
 The copy should stand out from the empty ones.
 
+### Reading a depth and comparing with it: review — 2026-12-29
+
+Asked for by the renderer (its `docs/speed.md`, round 5): softer shadows of the sun search the map for
+casters with `Load` and compare with it in the same shader. On top of `94504ab`.
+
+- [x] Such shaders are translated, on Null and native (#110). One texture, one binding of the type
+  `Depth`, one view. Nothing of the public API changed.
+- [x] What naga's type for depth cannot say is refused by the rule `depth-texture`, on Null, too.
+- [x] Found on the way and put right (#111): `Load` with a constant offset ignored the offset;
+  `Texture2DArray.Load` failed in a module without `int2`.
+- [x] `tests/reads.rs`, shaders of Slang in `tests/shaders/shadows.slang`, on both providers: a picture of
+  a shadow with a search over 3 by 3 texels, a comparison, a sample and a texture of colors of the same
+  SPIR-V type, each pixel against a calculation; every way to read, in all four levels; arrays and cubes
+  with all four components; offsets; four refusals.
+- [x] `screen.rs`: the words before and after, exactly. `backend/mutants.rs` has three seeds more.
+- [x] `tests/admission.rs` expected both refusals of naga; it now checks what the two shaders read.
+- [x] 481 tests of the workspace; the native suites under validation, except `textures` and `depth-stored`,
+  which fail with the validation layer 1.3.275 of the machine used, as before; 100,000 mutants, none
+  invalid; the bench gate. Pictures of the renderer's scenes `parade`, `relief`, `moonlight` and `rooms`
+  are equal to those of an older build; `groups` took too long there, and `faces` and `impostors` were
+  not compared.
+
+**Gaps.** lavapipe says nothing about the speed of such a shader or about a Kepler card. A level computed
+in a way that may give a fraction is refused, also where it never does: write `floor(level)`. A texture
+handed to a function as an argument stays with naga's own reading; Slang writes no such SPIR-V.
+
+**What the renderer does.** Nothing but use it: the map is bound as before, with a second sampler that is
+no comparison sampler if it samples or gathers. `Load` needs none.
+
+**Acceptance on the GTX 650**, in PowerShell:
+
+```powershell
+$env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
+cargo test -p pragma_rhi --all-features --test reads -- --include-ignored --test-threads=1
+Remove-Item Env:VK_INSTANCE_LAYERS
+```
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
@@ -3173,13 +3210,14 @@ list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 i
 | 11 | Staging blocks stay until the device is dropped, 36 MiB at most (S2d) | RHI | Leave it; host memory, bounded |
 | 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
 | 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
-| 14 | `Texture2DArray.Load` with a constant coordinate makes naga panic in a module without `int2`; reading and comparing one depth texture in one entry point fails (V5) | naga | Report both to naga. Both are typed errors here |
+| 14 | Done (#110, #111): a depth texture is read and compared with in one shader; `Texture2DArray.Load` without `int2` works | naga | Report both to naga, and the lost offset of a load |
 | 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
 | 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
 | 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
 | 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |
 | 20 | Hazards inside one submission are ordered by one barrier for all memory (V5a) | RHI | Correct as it is. Ranges only with a measurement that shows waiting |
 | 22 | The barriers of a pass count as its time (S11, question 3, answered with yes) | RHI | Record them before the first timestamp, with the decision that answer asked for |
+| 23 | naga compares in level 0 whatever level `SampleCmpLevel` or `SampleCmpGrad` names, without a word (found with #110; refused there, but not for a texture that is only compared with) | RHI | Refuse a level that is not 0, by name. It takes back shaders that are accepted today, so it is a decision; the renderer uses level 0 |
 
 Answered since they were written: arrays of cubes (#87) and the number of cubes (#98); a pool for each
 group (#76); layouts and groups without entries (S10); the surface API of the facade and size of a window (S9, S10); `memory_report` on native
