@@ -1651,7 +1651,7 @@ impl Device {
 
     /// Settles the timeline after a blocking read: everything submitted has finished.
     fn settle(&mut self) -> Result<(), RhiError> {
-        self.timeline.completed = self.backend.poll(Some(self.timeline.submitted))?;
+        self.wait_until(self.timeline.submitted)?;
         self.retire()
     }
 

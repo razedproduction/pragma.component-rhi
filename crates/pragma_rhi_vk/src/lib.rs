@@ -78,6 +78,10 @@ pub enum Error {
     /// Lost device epoch.
     #[error("Vulkan device lost")]
     Lost,
+    /// The GPU did not finish within the device's wait limit, which is this long. The device is
+    /// lost from now on. See [`Device::set_wait_limit`].
+    #[error("the GPU did not finish within {0:?}, the limit of a wait, so its device is lost")]
+    Hung(std::time::Duration),
     /// The driver or the system refused memory.
     #[error("Vulkan allocation failed for {0} bytes")]
     Memory(u64),

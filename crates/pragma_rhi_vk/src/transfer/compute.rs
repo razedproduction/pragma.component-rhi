@@ -304,7 +304,7 @@ impl Probe<'_> {
             set
         };
         let core = std::sync::Arc::clone(&self.d.raw);
-        let locked = core.queue();
+        let mut locked = core.queue();
         let queue = locked.raw;
         use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
         let region = vk::BufferImageCopy::default()
@@ -419,11 +419,13 @@ impl Probe<'_> {
                 let status = if injected {
                     Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
                 } else {
-                    r.queue_wait_idle(queue)
+                    core.drain(&mut locked)
                 };
                 self.pending = !super::retired(status);
                 status.map_err(|e| {
-                    if self.pending {
+                    if e == vk::Result::TIMEOUT {
+                        core.gave_up(e)
+                    } else if self.pending {
                         Error::QueueWait(e.as_raw())
                     } else {
                         Error::Lost

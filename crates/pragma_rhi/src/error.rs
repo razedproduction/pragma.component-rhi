@@ -69,6 +69,21 @@ pub enum RhiError {
     /// engine has to create a new device.
     #[error("the device was lost")]
     DeviceLost,
+    /// The GPU did not finish what it was given within [`Device::wait_limit`]: it hangs, and the
+    /// driver did not reset it. The device is lost from now on
+    /// ([`Device::is_lost`]), and every later call returns [`Self::DeviceLost`]; recover as from
+    /// that. What the GPU may still use stays allocated until the process ends.
+    ///
+    /// [`Device::wait_limit`]: crate::Device::wait_limit
+    /// [`Device::is_lost`]: crate::Device::is_lost
+    #[error(
+        "the GPU did not finish within {limit:?}, the wait limit of the device, which is now lost"
+    )]
+    #[non_exhaustive]
+    GpuHung {
+        /// How long the device waited.
+        limit: core::time::Duration,
+    },
     /// The handle refers to a resource that was destroyed (its slot may have been reused).
     #[error("stale {resource} handle: the resource was destroyed")]
     #[non_exhaustive]

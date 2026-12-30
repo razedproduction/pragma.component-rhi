@@ -282,16 +282,26 @@ impl Device {
     }
 
     /// Blocks until the GPU has finished `submission` (or the last submission, if `submission`
-    /// is later), then frees what waited for it, as [`Self::poll`] does.
+    /// is later), then frees what waited for it, as [`Self::poll`] does. For at most
+    /// [`Self::wait_limit`].
     ///
     /// # Errors
     ///
-    /// As [`Self::poll`].
+    /// As [`Self::poll`]; [`RhiError::GpuHung`] when the limit is over, which loses the device.
     pub fn wait(&mut self, submission: SubmissionIndex) -> Result<(), RhiError> {
         self.alive()?;
         let target = submission.0.min(self.timeline.submitted);
-        self.timeline.completed = self.backend.poll(Some(target))?;
+        self.wait_until(target)?;
         self.retire()
+    }
+
+    /// The one place that waits for the GPU for the program: it learns that `target` has finished.
+    pub(crate) fn wait_until(&mut self, target: u64) -> Result<(), RhiError> {
+        if target > self.timeline.completed {
+            self.simulated_hang()?;
+        }
+        self.timeline.completed = self.backend.poll(Some(target))?;
+        Ok(())
     }
 
     /// Blocks until every submission so far has finished; see [`Self::wait`].
@@ -357,7 +367,7 @@ impl Device {
             if let Some(fence) = self.timeline.fences.pop_front()
                 && fence > self.timeline.completed
             {
-                self.timeline.completed = self.backend.poll(Some(fence))?;
+                self.wait_until(fence)?;
             }
         }
         self.poll()?;

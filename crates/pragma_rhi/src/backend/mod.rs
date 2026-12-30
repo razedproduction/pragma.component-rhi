@@ -865,6 +865,14 @@ impl DeviceBackend {
         }
     }
 
+    /// How long a wait for the GPU may last. Null never waits.
+    pub(crate) fn set_wait_limit(&mut self, limit: Option<core::time::Duration>) {
+        #[cfg(feature = "native")]
+        if let Self::Native(d) = self {
+            d.set_wait_limit(limit);
+        }
+    }
+
     /// Releases a swapchain texture's object: the surface owns a GPU's swapchain images, the
     /// null backend allocated the memory at acquisition.
     pub(crate) fn release_surface_texture(&mut self, obj: TextureObj, bytes: u64) {
@@ -1071,6 +1079,7 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     use pragma_rhi_vk::Error;
     match e {
         Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
+        Error::Hung(limit) => RhiError::GpuHung { limit },
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
         Error::Memory(bytes) => RhiError::out_of_memory(bytes),
         Error::MemoryLimit { bytes, limit } => RhiError::OutOfMemory {

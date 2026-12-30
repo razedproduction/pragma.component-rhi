@@ -11,7 +11,8 @@
 //!    pipeline layout, so releasing both while the driver reads them destroys neither.
 //! 2. The device's teardown closes the [`Gate`] first. A job that has not entered yet never
 //!    will, and those that have are waited for before anything is destroyed. They wait for
-//!    nothing but the driver, so this ends.
+//!    nothing but the driver. If that does not return within the wait limit, nothing is
+//!    destroyed (DECISIONS.md #117).
 //!
 //! The pipeline cache needs no lock: without `EXTERNALLY_SYNCHRONIZED`, which this crate never
 //! asks for, Vulkan synchronizes a `VkPipelineCache` itself in `vkCreate*Pipelines` and
@@ -22,6 +23,7 @@ use crate::admit::StageModule;
 use ash::vk;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 /// Why a compilation failed, as every job of the same pipeline learns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +79,7 @@ impl Gate {
         self.inside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn enter(&self) -> Result<Entered<'_>, Error> {
+    pub(super) fn enter(&self) -> Result<Entered<'_>, Error> {
         let mut inside = self.lock();
         if inside.closed {
             return Err(Error::Lost);
@@ -91,16 +93,23 @@ impl Gate {
         self.lock().closed = true;
     }
 
-    /// Closes the gate and waits until the last job has left the driver.
-    pub(super) fn drain(&self) {
+    /// Closes the gate and waits until the last job has left the driver, or `limit` is over:
+    /// then it is `false`, and a job may read what it names for ever.
+    pub(super) fn drain(&self, limit: Option<Duration>) -> bool {
         let mut inside = self.lock();
         inside.closed = true;
-        while inside.running > 0 {
-            inside = self
-                .left
-                .wait(inside)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        let Some(limit) = limit else {
+            while inside.running > 0 {
+                let woken = self.left.wait(inside);
+                inside = woken.unwrap_or_else(PoisonError::into_inner);
+            }
+            return true;
+        };
+        let waited = self
+            .left
+            .wait_timeout_while(inside, limit, |inside| inside.running > 0);
+        let (inside, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        inside.running == 0
     }
 
     pub(super) fn builds(&self) -> u64 {
@@ -115,7 +124,7 @@ impl Gate {
 }
 
 /// A job between entering and leaving, also by a panic.
-struct Entered<'a>(&'a Gate);
+pub(super) struct Entered<'a>(&'a Gate);
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {

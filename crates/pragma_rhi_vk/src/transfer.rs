@@ -16,6 +16,7 @@ pub mod scan;
 pub mod staging;
 pub mod texture;
 pub mod timestamps;
+mod waits;
 use ash::vk;
 use staging::{BufferMemory, Home, Place};
 use std::{
@@ -23,7 +24,7 @@ use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -138,6 +139,9 @@ struct Core {
     queue: Mutex<present::Queue>,
     /// Swapchains retired so far: tells the device when to look for entries to release.
     retired: AtomicU64,
+    /// How long a wait may last, in nanoseconds; and whether one lasted that long.
+    wait_limit: AtomicU64,
+    hung: AtomicBool,
     _runtime: Arc<Runtime>,
 }
 impl std::ops::Deref for Core {
@@ -163,9 +167,14 @@ impl Drop for Core {
         }
         // Released before the field with the runtime is dropped, which may take it again.
         let _loader = super::loader_lock();
+        let marker = self.queue().marker;
         // SAFETY: the last owner. The device destroyed its objects after draining the queue,
-        // every swapchain is gone, and the runtime outlives this call.
-        unsafe { self.raw.destroy_device(None) }
+        // every swapchain is gone, and the runtime outlives this call. The marker's last signal
+        // was waited for, or the queue is lost: a drain that gave up keeps an owner.
+        unsafe {
+            self.raw.destroy_semaphore(marker, None);
+            self.raw.destroy_device(None)
+        }
     }
 }
 
@@ -555,8 +564,11 @@ impl Adapter {
             raw,
             queue: Mutex::new(present::Queue::new(queue)),
             retired: AtomicU64::new(0),
+            wait_limit: AtomicU64::new(0),
+            hung: AtomicBool::new(false),
             _runtime: Arc::clone(&self.runtime),
         });
+        raw.set_wait_limit(Some(waits::DEFAULT_LIMIT));
         drop(loader);
         let mut d = Device {
             raw,
@@ -694,7 +706,7 @@ impl Drop for Device {
         // Surfaces keep what cannot be retired yet, and the Vulkan device with it.
         self.raw.retire_chains();
         // Jobs read the layouts and the pipeline cache that go below.
-        self.gate.drain();
+        let compiled = self.gate.drain(self.raw.wait_limit());
         // SAFETY: exclusive teardown only: no job is inside the driver or enters it again. Drain even after simulated loss. Actual loss
         // also ends pending use. Null handles are allowed for partial initialization.
         unsafe {
@@ -704,13 +716,14 @@ impl Drop for Device {
             let injected = fault(Fault::DeviceDrain).is_err();
             #[cfg(not(test))]
             let injected = false;
-            let queue = self.raw.queue();
-            let drained = !injected && retired(self.raw.device_wait_idle());
-            let drained = drained || retired(self.raw.queue_wait_idle(queue.raw));
+            let mut queue = self.raw.queue();
+            let drained = !injected && retired(self.raw.drain(&mut queue));
+            let drained = drained || retired(self.raw.drain(&mut queue));
             drop(queue);
-            if !drained {
-                // Raw ash handles have no destructors. Keep the instance and loader
-                // live too if even the final drain cannot prove retirement.
+            if !(compiled && drained) {
+                // The GPU or the driver may use anything of this device for ever, so all of
+                // it stays until the process ends (DECISIONS.md #117). Raw ash handles have
+                // no destructors. Keep the instance and loader live too.
                 std::mem::forget(self.graphics.take());
                 std::mem::forget(Arc::clone(&self.raw));
                 return;
@@ -922,6 +935,17 @@ impl Device {
     pub fn guards(&self) -> crate::Guards {
         self.adapter.guards()
     }
+    /// How long a wait for the GPU may last before the device counts as hung: a wait that takes
+    /// longer ends with [`Error::Hung`], and the device is lost. 60 seconds unless set. `None`
+    /// waits for ever, for a debugger that stops the GPU.
+    pub fn set_wait_limit(&mut self, limit: Option<std::time::Duration>) {
+        self.raw.set_wait_limit(limit);
+    }
+    /// See [`Self::set_wait_limit`].
+    #[must_use]
+    pub fn wait_limit(&self) -> Option<std::time::Duration> {
+        self.raw.wait_limit()
+    }
     /// End this device epoch for recovery tests.
     pub fn lose(&mut self) {
         self.lost = true;
@@ -933,7 +957,7 @@ impl Device {
             return Err(Error::Lost);
         }
         let r = f(self);
-        if matches!(r, Err(Error::Lost | Error::Flush(_))) {
+        if matches!(r, Err(Error::Lost | Error::Flush(_) | Error::Hung(_))) {
             self.lose();
         }
         r
@@ -1169,13 +1193,8 @@ impl Device {
                     return Err(Error::Invalid);
                 }
                 if n > d.completed {
-                    let sem = [d.semaphore];
-                    let values = [n];
-                    let info = vk::SemaphoreWaitInfo::default()
-                        .semaphores(&sem)
-                        .values(&values);
-                    // SAFETY: only wait on an accepted signal from this live device. Arrays live through wait.
-                    unsafe { d.raw.wait_semaphores(&info, u64::MAX) }?;
+                    let waited = d.raw.wait_value(d.semaphore, n);
+                    waited.map_err(|e| d.raw.gave_up(e))?;
                 }
             }
             // SAFETY: private timeline, signaled only by this queue.

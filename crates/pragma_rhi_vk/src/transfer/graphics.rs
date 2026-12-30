@@ -963,7 +963,8 @@ impl Prepared {
         // Never reset the fence, reuse storage or read results before completion.
         let gpu_ns = unsafe {
             if wait {
-                d.wait_for_fences(&[h.fence], true, u64::MAX)?
+                d.wait_for_fences(&[h.fence], true, d.patience())
+                    .map_err(|e| d.gave_up(e))?
             } else if !d.get_fence_status(h.fence)? {
                 dev.lost = false;
                 return Ok(None);

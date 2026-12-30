@@ -1133,6 +1133,10 @@ observed them (`RhiError::Surface(SurfaceError::Outdated)` for the surface); non
 abort. After device loss every handle of that device returns
 `RhiError::DeviceLost` until the engine creates a new device.
 
+A GPU can also hang without a reset. No wait for it is without end: after `Device::set_wait_limit`
+(60 s by default) the waiting call returns `RhiError::GpuHung` and the device is lost. What the GPU
+may still use is then not destroyed but left behind until the process ends (DECISIONS #117).
+
 Recovery is a new device from the same adapter: handles of the lost device are `ForeignHandle`
 there, resources are rebuilt from the engine's own descriptions, a surface is taken over by
 `configure_surface` on the new device, and work running on pragma.core's blocking pool for the

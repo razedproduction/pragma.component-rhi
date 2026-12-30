@@ -8,7 +8,6 @@ use crate::{
 };
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
 type T = Result<(), Error>;
 type Begun = (u64, Option<PipelineJob>);
@@ -20,7 +19,7 @@ fn a_closed_gate_lets_nobody_in() -> T {
     gate.close();
     assert!(matches!(gate.enter(), Err(Error::Lost)));
     // Nobody is inside, so there is nothing to wait for.
-    gate.drain();
+    assert!(gate.drain(None));
     Ok(())
 }
 
@@ -31,7 +30,7 @@ fn draining_waits_for_every_job_inside() -> T {
     let (tell, told) = mpsc::channel();
     thread::scope(|s| {
         s.spawn(|| {
-            gate.drain();
+            assert!(gate.drain(None));
             let _ = tell.send(());
         });
         // The other thread has closed the gate, so it drains or is about to.

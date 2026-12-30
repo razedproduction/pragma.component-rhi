@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
 use std::collections::HashMap;
 
 use pragma_core::tasks::Executor;
@@ -294,7 +295,11 @@ pub struct Device {
     /// Pass timing reports, once enabled.
     pub(crate) timing: Option<crate::timing::Timing>,
     failures: Failures,
+    wait_limit: Option<Duration>,
 }
+
+/// As the native provider's own.
+const DEFAULT_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// What [`Device::simulate_failure`] makes fail.
 ///
@@ -319,6 +324,9 @@ pub enum SimulatedFailure {
     /// The driver has no memory for the next buffer or texture, those of the upload belt
     /// included: [`RhiError::OutOfMemory`] without a limit.
     OutOfMemory,
+    /// The GPU does not finish: the next call that has to wait for a submission returns
+    /// [`RhiError::GpuHung`] at once, and the device is lost.
+    Hang,
 }
 
 /// The failures asked for and not met yet.
@@ -326,6 +334,7 @@ pub enum SimulatedFailure {
 struct Failures {
     pipelines: u32,
     memory: u32,
+    hangs: u32,
 }
 
 impl Failures {
@@ -374,6 +383,7 @@ impl Device {
             acquired: Vec::new(),
             timing: None,
             failures: Failures::default(),
+            wait_limit: Some(DEFAULT_WAIT_LIMIT),
             next_serial: 0,
             buffers: Table::new(id),
             textures: Table::new(id),
@@ -427,6 +437,56 @@ impl Device {
         self.backend.lose();
     }
 
+    /// How long a call may wait for the GPU: 60 seconds unless [`Self::set_wait_limit`] says
+    /// otherwise.
+    #[must_use]
+    pub const fn wait_limit(&self) -> Option<Duration> {
+        self.wait_limit
+    }
+
+    /// Sets how long a call may wait for the GPU: [`Self::wait`], [`Self::begin_frame`], blocking
+    /// reads, and everything else that has to wait for a submission, the teardown of the device
+    /// included. When the limit is over, the GPU counts as hung: the call returns
+    /// [`RhiError::GpuHung`] and the device is lost, instead of holding the program for ever.
+    ///
+    /// Drivers reset a GPU that hangs after 2 to 10 seconds, which is [`RhiError::DeviceLost`].
+    /// The limit is for those that do not, so an honest frame should never come near it: a lower
+    /// one than some seconds loses devices that are only slow. `None` waits for ever, which a GPU
+    /// debugger needs.
+    ///
+    /// Vulkan has no limit for a driver that does not return from a submission, a presentation or
+    /// the compiler.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// use std::time::Duration;
+    /// device.set_wait_limit(Some(Duration::from_secs(20)));
+    /// device.simulate_failure(SimulatedFailure::Hang);
+    /// let index = device.submit([])?;
+    /// assert!(matches!(device.wait(index), Err(RhiError::GpuHung { .. })));
+    /// // As after any loss: a new device, and everything in it again.
+    /// assert!(device.is_lost());
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn set_wait_limit(&mut self, limit: Option<Duration>) {
+        self.wait_limit = limit;
+        self.backend.set_wait_limit(limit);
+    }
+
+    /// The hang that a test asked for, at a wait that would find it.
+    pub(crate) fn simulated_hang(&mut self) -> Result<(), RhiError> {
+        if self.failures.hangs == 0 {
+            return Ok(());
+        }
+        self.failures.hangs = self.failures.hangs.saturating_sub(1);
+        self.backend.lose();
+        Err(RhiError::GpuHung {
+            limit: self.wait_limit.unwrap_or(Duration::MAX),
+        })
+    }
+
     /// Makes the next operation of a kind fail once, on every backend, to test what a program
     /// does about it. Each call asks for one more failure.
     ///
@@ -437,6 +497,7 @@ impl Device {
         let count = match failure {
             SimulatedFailure::Pipeline => &mut self.failures.pipelines,
             SimulatedFailure::OutOfMemory => &mut self.failures.memory,
+            SimulatedFailure::Hang => &mut self.failures.hangs,
         };
         *count = count.saturating_add(1);
     }

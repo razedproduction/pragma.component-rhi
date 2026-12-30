@@ -42,21 +42,23 @@ fn buffer(d: &mut Device, size: u64) -> Result<Buffer, RhiError> {
     })
 }
 
-/// More uploads than one submission may hold, without a submission of the program.
+/// More uploads than one submission may hold, without a submission of the program. They go round
+/// in a small buffer, so that validation has few ranges to follow; the last ten show whether both
+/// parts arrived, in order.
 fn many(d: &mut Device) -> T {
     const COUNT: u32 = MAX_SUBMISSION_COMMANDS as u32 + 10;
-    let to = buffer(d, u64::from(COUNT) * 4)?;
+    const WORDS: u32 = 16;
+    let to = buffer(d, u64::from(WORDS) * 4)?;
     for n in 0..COUNT {
-        d.upload_buffer(to, u64::from(n) * 4, &n.to_le_bytes())?;
+        d.upload_buffer(to, u64::from(n % WORDS) * 4, &n.to_le_bytes())?;
     }
     d.submit([])?;
-    let bytes = d.read_buffer(to, 0, u64::from(COUNT) * 4)?;
-    let words = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| u32::from_le_bytes(*w));
-    assert!(words.eq(0..COUNT));
+    let bytes = d.read_buffer(to, 0, u64::from(WORDS) * 4)?;
+    let (words, _) = bytes.as_chunks::<4>();
+    for (n, word) in (0..WORDS).zip(words) {
+        let last = COUNT - 1 - (COUNT - 1 - n) % WORDS;
+        assert_eq!(u32::from_le_bytes(*word), last);
+    }
     Ok(())
 }
 
