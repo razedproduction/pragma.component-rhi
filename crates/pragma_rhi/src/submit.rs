@@ -6,7 +6,12 @@
 //! WebGPU's for the commands this crate records, without which Vulkan's behaviour would be
 //! undefined, and both backends apply them alike.
 
+mod scope;
+
 use core::ops::Range;
+
+pub(crate) use scope::Scope;
+use scope::{Use, overlaps};
 
 use crate::backend::{
     Batch, BufRegion, ColorOp, ComputeOp, ComputePassOp, DepthOp, Op, RenderOp, RenderPassOp,
@@ -78,105 +83,6 @@ fn reversed(range: &Range<u32>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Usage scopes
-
-/// How a resource is used inside a usage scope (a render pass, or one dispatch).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Use {
-    /// Any read-only use: vertex, index, uniform, read-only storage, sampled, or a depth
-    /// attachment that is only read.
-    Read,
-    /// A writable storage binding.
-    Storage,
-    /// A render pass attachment or resolve target.
-    Attachment,
-}
-
-impl Use {
-    /// WebGPU: a resource in a scope is either only read, or used only as writable storage, or
-    /// is exactly one attachment.
-    const fn compatible(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Read, Self::Read) | (Self::Storage, Self::Storage)
-        )
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Storage => "writable storage",
-            Self::Attachment => "attachment",
-        }
-    }
-}
-
-const fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
-    a.start < b.end && b.start < a.end
-}
-
-type TextureUse = (Texture, Range<u32>, Range<u32>, Use);
-
-#[derive(Debug, Default)]
-struct Scope {
-    buffers: Vec<(Buffer, Use)>,
-    textures: smallvec::SmallVec<[TextureUse; 1]>,
-}
-
-impl Scope {
-    fn buffer(&mut self, site: Site<'_>, buffer: Buffer, usage: Use) -> Result<(), RhiError> {
-        for (other, other_use) in &self.buffers {
-            if *other != buffer {
-                continue;
-            }
-            if *other_use == usage {
-                return Ok(());
-            }
-            if !usage.compatible(*other_use) {
-                return Err(site.fail(format!(
-                    "a buffer is used as {} and as {} in one usage scope",
-                    other_use.name(),
-                    usage.name()
-                )));
-            }
-        }
-        self.buffers.push((buffer, usage));
-        Ok(())
-    }
-
-    fn texture(
-        &mut self,
-        site: Site<'_>,
-        texture: Texture,
-        mips: Range<u32>,
-        layers: Range<u32>,
-        usage: Use,
-    ) -> Result<(), RhiError> {
-        for (other, other_mips, other_layers, other_use) in &self.textures {
-            if *other != texture || !overlaps(other_mips, &mips) || !overlaps(other_layers, &layers)
-            {
-                continue;
-            }
-            if *other_use == usage && *other_mips == mips && *other_layers == layers {
-                if usage == Use::Attachment {
-                    return Err(site.fail("a texture subresource is attached twice"));
-                }
-                return Ok(());
-            }
-            if !usage.compatible(*other_use) {
-                return Err(site.fail(format!(
-                    "a texture subresource is used as {} and as {} in one usage scope",
-                    other_use.name(),
-                    usage.name()
-                )));
-            }
-        }
-        self.textures.push((texture, mips, layers, usage));
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Validation
 
 /// Read access to every table commands refer to: the device's fields one by one, so the
@@ -210,7 +116,7 @@ impl<'d> Ctx<'d> {
         self.buffers.get(buffer)
     }
 
-    fn batch(&self, buffer: &'d CommandBuffer) -> Result<Batch<'d>, RhiError> {
+    fn batch(&self, buffer: &'d CommandBuffer, scope: &mut Scope) -> Result<Batch<'d>, RhiError> {
         if buffer.out_of_memory {
             return Err(RhiError::out_of_memory(0));
         }
@@ -226,7 +132,7 @@ impl<'d> Ctx<'d> {
                 label,
                 command: command.name(),
             };
-            let op = self.command(site, command, &mut passes)?;
+            let op = self.command(site, command, &mut passes, scope)?;
             match &op {
                 Op::ComputePass(pass) => {
                     indirect = indirect.saturating_add(pass.indirect);
@@ -262,6 +168,7 @@ impl<'d> Ctx<'d> {
         site: Site<'_>,
         command: &'d Command,
         passes: &mut smallvec::SmallVec<[RenderPassOp<'d>; 1]>,
+        scope: &mut Scope,
     ) -> Result<Op<'d>, RhiError> {
         match command {
             Command::CopyBufferToBuffer {
@@ -382,7 +289,7 @@ impl<'d> Ctx<'d> {
             }
             Command::CopyPass(count) => Ok(Op::CopyPass(*count)),
             Command::RenderPass(pass) => {
-                let pass = self.render_pass(site, pass)?;
+                let pass = self.render_pass(site, pass, scope)?;
                 let index = u32::try_from(passes.len())
                     .map_err(|_| RhiError::out_of_memory(passes.len() as u64))?;
                 passes
@@ -391,7 +298,7 @@ impl<'d> Ctx<'d> {
                 passes.push(pass);
                 Ok(Op::RenderPass(index))
             }
-            Command::ComputePass(pass) => self.compute_pass(site, pass).map(Op::ComputePass),
+            Command::ComputePass(pass) => self.compute_pass(site, pass, scope).map(Op::ComputePass),
         }
     }
 
@@ -826,6 +733,7 @@ impl<'d> Ctx<'d> {
         &self,
         site: Site<'_>,
         pass: &'d RenderPassData,
+        scope: &mut Scope,
     ) -> Result<RenderPassOp<'d>, RhiError> {
         let limits = &self.limits;
         site.check(
@@ -842,14 +750,14 @@ impl<'d> Ctx<'d> {
             pass.colors.iter().any(Option::is_some) || pass.depth_stencil.is_some(),
             || "a render pass needs at least one attachment".to_owned(),
         )?;
-        let mut scope = Scope::default();
+        scope.clear();
         let mut shape = None;
         let mut colors = smallvec::SmallVec::new();
         let mut formats = smallvec::SmallVec::<[_; 1]>::new();
         for attachment in &pass.colors {
             match attachment {
                 Some(attachment) => {
-                    let color = self.color_attachment(site, &mut scope, attachment, &mut shape)?;
+                    let color = self.color_attachment(site, scope, attachment, &mut shape)?;
                     formats.push(Some(color.target.info.format));
                     colors.push(Some(color));
                 }
@@ -873,7 +781,7 @@ impl<'d> Ctx<'d> {
                 } else {
                     Use::Attachment
                 };
-                self.scope_attachment(site, &mut scope, attachment.view, usage)?;
+                self.scope_attachment(site, scope, attachment.view, usage)?;
                 if !read_only && attachment.depth_ops.is_none() {
                     return Err(site.fail("a pass that writes stencil needs depth_ops"));
                 }
@@ -920,6 +828,8 @@ impl<'d> Ctx<'d> {
         };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
+        ops.try_reserve_exact(pass.commands.len())
+            .map_err(|_| RhiError::out_of_memory(pass.commands.len() as u64))?;
         let (mut indirect, mut dynamic) = (0usize, 0usize);
         for command in &pass.commands {
             let site = site.at(command.name());
@@ -951,7 +861,7 @@ impl<'d> Ctx<'d> {
                     offsets,
                 } => {
                     let bound = self.bind_group(site, *slot, *group, offsets)?;
-                    self.scope_group(site, &mut scope, bound)?;
+                    self.scope_group(site, scope, bound)?;
                     dynamic = dynamic.saturating_add(offsets.len());
                     if let Some(entry) = groups.get_mut(*slot as usize) {
                         *entry = Some(bound);
@@ -1210,11 +1120,14 @@ impl<'d> Ctx<'d> {
         &self,
         site: Site<'_>,
         pass: &'d ComputePassData,
+        scope: &mut Scope,
     ) -> Result<ComputePassOp<'d>, RhiError> {
         let limits = &self.limits;
         let mut pipeline: Option<&'d ComputeEntry> = None;
         let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
         let mut ops = Vec::new();
+        ops.try_reserve_exact(pass.commands.len())
+            .map_err(|_| RhiError::out_of_memory(pass.commands.len() as u64))?;
         let mut dynamic = 0usize;
         for command in &pass.commands {
             let site = site.at(command.name());
@@ -1253,9 +1166,9 @@ impl<'d> Ctx<'d> {
                         .info
                         .bind_group_layouts
                         .len();
-                    let mut scope = Scope::default();
+                    scope.clear();
                     for bound in groups.iter().take(used).flatten() {
-                        self.scope_group(site, &mut scope, *bound)?;
+                        self.scope_group(site, scope, *bound)?;
                     }
                     ComputeOp::Dispatch([*x, *y, *z])
                 }
@@ -1278,9 +1191,9 @@ impl<'d> Ctx<'d> {
                         .info
                         .bind_group_layouts
                         .len();
-                    let mut scope = Scope::default();
+                    scope.clear();
                     for bound in groups.iter().take(used).flatten() {
-                        self.scope_group(site, &mut scope, *bound)?;
+                        self.scope_group(site, scope, *bound)?;
                     }
                     scope.buffer(site, *buffer, Use::Read)?;
                     ComputeOp::DispatchIndirect(&target.obj, *offset)
@@ -1414,7 +1327,7 @@ impl Device {
             render_pipelines: &self.render_pipelines,
             compute_pipelines: &self.compute_pipelines,
         };
-        ctx.batch(buffer).map(drop)
+        ctx.batch(buffer, &mut Scope::default()).map(drop)
     }
 
     /// Validates command buffers and submits them, in order, as one submission, and returns
@@ -1581,10 +1494,16 @@ impl Device {
             })?;
         // No belt state changes until the queue has accepted the entire batch.
         if let Some(uploads) = uploads {
-            batches.push(ctx.batch(uploads).map_err(Refused::Uploads)?);
+            batches.push(
+                ctx.batch(uploads, &mut self.scope)
+                    .map_err(Refused::Uploads)?,
+            );
         }
         for buffer in buffers {
-            batches.push(ctx.batch(buffer).map_err(Refused::Commands)?);
+            batches.push(
+                ctx.batch(buffer, &mut self.scope)
+                    .map_err(Refused::Commands)?,
+            );
         }
         // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
         // the first to refuse a stream.
@@ -1804,57 +1723,5 @@ impl Device {
         let bytes = self.wait_readback(pending)?;
         self.settle()?;
         Ok(bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Scope, Site, Use};
-    use crate::handle::{Handle, RawHandle};
-    use crate::{Buffer, RhiError, Texture};
-
-    const SITE: Site<'static> = Site {
-        label: Some("pass"),
-        command: "draw",
-    };
-
-    fn raw(index: u32) -> RawHandle {
-        RawHandle {
-            device: 1,
-            index,
-            generation: 0,
-        }
-    }
-
-    #[test]
-    fn buffers_are_read_or_writable_storage_not_both() {
-        let mut scope = Scope::default();
-        let a = Buffer::from_raw(raw(0));
-        let b = Buffer::from_raw(raw(1));
-        assert_eq!(scope.buffer(SITE, a, Use::Read), Ok(()));
-        assert_eq!(scope.buffer(SITE, a, Use::Read), Ok(()));
-        assert_eq!(scope.buffer(SITE, b, Use::Storage), Ok(()));
-        assert_eq!(scope.buffer(SITE, b, Use::Storage), Ok(()));
-        assert!(matches!(
-            scope.buffer(SITE, a, Use::Storage),
-            Err(RhiError::InvalidCommand {
-                command: "draw",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn texture_conflicts_need_overlapping_subresources() {
-        let mut scope = Scope::default();
-        let t = Texture::from_raw(raw(0));
-        // Mip 0 as an attachment while mip 1 is sampled: a mip chain generation pattern.
-        assert_eq!(scope.texture(SITE, t, 0..1, 0..1, Use::Attachment), Ok(()));
-        assert_eq!(scope.texture(SITE, t, 1..2, 0..1, Use::Read), Ok(()));
-        assert!(scope.texture(SITE, t, 0..2, 0..1, Use::Read).is_err());
-        assert!(
-            scope.texture(SITE, t, 0..1, 0..1, Use::Attachment).is_err(),
-            "one subresource attached twice"
-        );
     }
 }

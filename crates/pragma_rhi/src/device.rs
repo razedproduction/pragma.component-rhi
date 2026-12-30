@@ -289,6 +289,8 @@ pub struct Device {
     pub(crate) id: u32,
     pub(crate) timeline: Timeline,
     pub(crate) belt: Belt,
+    /// The storage of the usage scopes, for the next submission.
+    pub(crate) scope: crate::submit::Scope,
     pub(crate) readbacks: Readbacks,
     /// The surface frames acquired and not ended.
     pub(crate) acquired: Vec<AcquiredFrame>,
@@ -383,6 +385,7 @@ impl Device {
             acquired: Vec::new(),
             timing: None,
             failures: Failures::default(),
+            scope: crate::submit::Scope::default(),
             wait_limit: Some(DEFAULT_WAIT_LIMIT),
             next_serial: 0,
             buffers: Table::new(id),

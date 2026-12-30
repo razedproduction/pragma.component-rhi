@@ -14,10 +14,13 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkGroup, BenchmarkId, measurement::WallTime};
 use pragma_rhi::{
-    Buffer, BufferDescriptor, BufferUsages, ColorTargetState, Device, DeviceDescriptor, Extent3d,
-    FragmentState, Instance, InstanceDescriptor, MultisampleState, PipelineLayoutDescriptor,
-    PrimitiveState, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource,
-    TextureDescriptor, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
+    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindGroupLayoutEntry,
+    BindingResource, BindingType, Buffer, BufferDescriptor, BufferUsages, Color, ColorTargetState,
+    CommandBuffer, CommandEncoder, Device, DeviceDescriptor, Extent3d, FragmentState, Instance,
+    InstanceDescriptor, MultisampleState, PipelineLayoutDescriptor, PrimitiveState,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, TextureDescriptor, TextureFormat,
+    TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
@@ -137,4 +140,78 @@ pub fn draw_scene(device: &mut Device, vertices: u64) -> DrawScene {
         view,
         vertices,
     }
+}
+
+/// One render pass that uses `count` buffers, as vertex buffers, or as many sampled textures,
+/// each in a group of its own.
+pub fn wide_pass(device: &mut Device, count: usize, textures: bool) -> CommandBuffer {
+    let scene = draw_scene(device, 3);
+    let layout = device
+        .create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            }],
+        })
+        .expect("a layout");
+    let mut encoder = CommandEncoder::new(None);
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(RenderPassColorAttachment::clear(
+                scene.view,
+                Color::new(0.0, 0.0, 0.0, 1.0),
+            ))],
+            depth_stencil_attachment: None,
+        });
+        for _ in 0..count {
+            if textures {
+                let texture = device
+                    .create_texture(&TextureDescriptor {
+                        label: None,
+                        size: Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        format: TextureFormat::Rgba8Unorm,
+                        usage: TextureUsages::TEXTURE_BINDING,
+                        ..TextureDescriptor::default()
+                    })
+                    .expect("a texture");
+                let view = device
+                    .create_texture_view(texture, &TextureViewDescriptor::default())
+                    .expect("a view");
+                let group = device
+                    .create_bind_group(
+                        layout,
+                        &BindGroupDescriptor {
+                            label: None,
+                            entries: &[BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::TextureView(view),
+                            }],
+                        },
+                    )
+                    .expect("a group");
+                pass.set_bind_group(0, group, &[]);
+            } else {
+                let buffer = device
+                    .create_buffer(&BufferDescriptor {
+                        label: None,
+                        size: 16,
+                        usage: BufferUsages::VERTEX,
+                    })
+                    .expect("a buffer");
+                pass.set_vertex_buffer(0, buffer, 0, None);
+            }
+        }
+    }
+    encoder.finish()
 }
