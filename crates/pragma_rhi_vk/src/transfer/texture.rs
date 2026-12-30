@@ -18,6 +18,15 @@ use std::{ops::Range, sync::atomic::Ordering};
 pub const MAX_VIEWS: usize = 16384;
 /// Most live samplers per device (the device may allow fewer).
 pub const MAX_SAMPLERS: usize = 4000;
+/// The device holds `most` objects of a kind.
+fn full(limit: &'static str, most: usize) -> Error {
+    Error::Limit {
+        limit,
+        requested: (most as u64).saturating_add(1),
+        max: most as u64,
+    }
+}
+
 /// Bytes of the private zero source of compressed textures.
 const ZERO_BYTES: u64 = 65_536;
 /// Texels per side of one zeroing tile: 64 by 64 blocks of at most 16 bytes.
@@ -1975,7 +1984,7 @@ impl Device {
                 ViewAspect::Depth | ViewAspect::Stencil => return Err(BAD),
             };
             if state.views.len() >= MAX_VIEWS {
-                return Err(Error::Memory(0));
+                return Err(full("live_texture_views", MAX_VIEWS));
             }
             let info = vk::ImageViewCreateInfo::default()
                 .image(image.raw)
@@ -2042,9 +2051,13 @@ impl Device {
             let most = usize::try_from(limits.max_sampler_allocation_count)
                 .unwrap_or(usize::MAX)
                 .min(MAX_SAMPLERS);
+            if d.dispatch.textures.samplers.len() >= most {
+                // Released ones may only wait for this.
+                d.poll(None)?;
+            }
             let state = &mut d.dispatch.textures;
             if state.samplers.len() >= most {
-                return Err(Error::Memory(0));
+                return Err(full("live_samplers", most));
             }
             state
                 .samplers
