@@ -616,10 +616,6 @@ impl State {
         Some((pipeline.made.ready(), pipeline.key.layout))
     }
 
-    pub(super) fn made(&self, id: u64) -> Option<&Made> {
-        self.pipelines.get(&id).map(|p| &p.made)
-    }
-
     pub(super) fn made_mut(&mut self, id: u64) -> Option<&mut Made> {
         self.pipelines.get_mut(&id).map(|p| &mut p.made)
     }

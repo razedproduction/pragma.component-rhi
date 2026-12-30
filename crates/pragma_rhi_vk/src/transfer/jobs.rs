@@ -20,6 +20,7 @@ use super::lifetime::Kind;
 use super::{Core, Error, render};
 use crate::admit::StageModule;
 use ash::vk;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Why a compilation failed, as every job of the same pipeline learns it.
@@ -132,14 +133,20 @@ pub(super) enum Recipe {
     Render(render::Recipe),
 }
 
+/// What a compilation made, once it has ended.
+type Outcome = OnceLock<Result<vk::Pipeline, Failure>>;
+
 /// One compilation. Equal requests share it: the first job that gets to run compiles, the
-/// others wait for it on their own threads, and a job that never runs leaves it to them.
+/// others wait for it or leave it to that one, and a job that never runs leaves it to them.
 pub(super) struct Build {
     core: Arc<Core>,
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     recipe: Recipe,
-    made: OnceLock<Result<vk::Pipeline, Failure>>,
+    /// Whether a job is in the driver for it, or was.
+    claimed: AtomicBool,
+    /// Apart from the rest, so that who waits for it does not keep the device.
+    made: Arc<Outcome>,
 }
 
 impl Build {
@@ -154,8 +161,29 @@ impl Build {
             cache,
             layout,
             recipe,
-            made: OnceLock::new(),
+            claimed: AtomicBool::new(false),
+            made: Arc::default(),
         }
+    }
+
+    /// Whether the caller is the first to compile it.
+    fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::Relaxed)
+    }
+
+    /// Compiles, or waits for the job that does.
+    fn compile_once(&self, gate: &Gate) -> Result<vk::Pipeline, Failure> {
+        /// Ends the compilation if its thread unwinds: others may be waiting for it.
+        struct Ended<'a>(&'a Outcome);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                let unknown = Failure::Driver(vk::Result::ERROR_UNKNOWN.as_raw());
+                let _ = self.0.set(Err(unknown));
+            }
+        }
+        self.claim();
+        let _ended = Ended(&self.made);
+        *self.made.get_or_init(|| self.compile(gate))
     }
 
     /// Enters the driver, inside the gate.
@@ -165,7 +193,13 @@ impl Build {
             inside.builds = inside.builds.saturating_add(1);
         }
         #[cfg(test)]
-        super::fault(super::Fault::Pipeline).map_err(|_| Failure::Lost)?;
+        {
+            super::fault(super::Fault::Pipeline).map_err(|_| Failure::Lost)?;
+            assert!(
+                super::fault(super::Fault::Panic).is_ok(),
+                "asked for by a test"
+            );
+        }
         let raw = &self.core.raw;
         match &self.recipe {
             Recipe::Compute(module) => {
@@ -290,12 +324,61 @@ impl PipelineJob {
     /// The driver's, or [`Error::Lost`] after the device was lost or dropped.
     pub fn run(self) -> Result<(), Error> {
         let entered = self.gate.enter()?;
-        let made = *self
-            .build
-            .made
-            .get_or_init(|| self.build.compile(&self.gate));
+        let made = self.build.compile_once(&self.gate);
         drop(entered);
         made.map(|_| ()).map_err(Error::from)
+    }
+
+    /// [`Self::run`], but for a thread that has other work: `None` at once if an equal job is
+    /// compiling, whose end [`Self::build`] tells.
+    pub fn run_unless_shared(self) -> Option<Result<(), Error>> {
+        let entered = match self.gate.enter() {
+            Ok(entered) => entered,
+            Err(error) => return Some(Err(error)),
+        };
+        let first = self.build.claim();
+        if !first && self.build.made.get().is_none() {
+            return None;
+        }
+        let made = self.build.compile_once(&self.gate);
+        drop(entered);
+        Some(made.map(|_| ()).map_err(Error::from))
+    }
+
+    /// The compilation that this job shares with its equals.
+    #[must_use]
+    pub fn build(&self) -> PipelineBuild {
+        PipelineBuild(Arc::clone(&self.build.made))
+    }
+}
+
+/// A compilation that equal [`PipelineJob`]s share. It ends when one of them has run; if all
+/// are dropped before, it never does. Holding it keeps nothing else alive.
+/// ```
+/// fn is_done(build: &pragma_rhi_vk::PipelineBuild) -> bool {
+///     build.result().is_some()
+/// }
+/// # let _ = is_done;
+/// ```
+#[derive(Clone, Debug)]
+pub struct PipelineBuild(Arc<Outcome>);
+
+impl PipelineBuild {
+    /// How it ended, if it has.
+    #[must_use]
+    pub fn result(&self) -> Option<Result<(), Error>> {
+        self.0
+            .get()
+            .map(|made| made.map(|_| ()).map_err(Error::from))
+    }
+
+    /// Blocks until it has ended. Only for a job that [`PipelineJob::run_unless_shared`] left to
+    /// another, which then compiles or has compiled it.
+    ///
+    /// # Errors
+    /// As [`PipelineJob::run`].
+    pub fn wait(&self) -> Result<(), Error> {
+        self.0.wait().map(|_| ()).map_err(Error::from)
     }
 }
 

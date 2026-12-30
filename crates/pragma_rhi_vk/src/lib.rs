@@ -24,7 +24,7 @@ pub use transfer::dispatch::{
     INDIRECT_LIMIT, LayoutBinding, MAX_COMMANDS, MAX_GROUPS, MAX_INDIRECT, MAX_OBJECTS,
     MAX_OFFSETS, Stages, SubmitTimes,
 };
-pub use transfer::jobs::PipelineJob;
+pub use transfer::jobs::{PipelineBuild, PipelineJob};
 pub use transfer::limits::DeviceLimits;
 pub use transfer::memory::{AdapterMemory, MemoryBudget};
 pub use transfer::present::{

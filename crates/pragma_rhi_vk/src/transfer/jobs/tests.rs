@@ -342,3 +342,65 @@ fn a_failed_pipeline_is_compiled_again_on_request() -> T {
     assert_eq!(live(&d)[2], 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_request_between_the_result_and_the_end_of_its_job_finds_the_pipeline() -> T {
+    let mut d = device()?;
+    let [_, layout] = layout(&mut d)?;
+    for render in [false, true] {
+        let begin = |d: &mut Device| match render {
+            false => kernel(d, layout),
+            true => draw(d, layout, 0),
+        };
+        let (id, first) = job(begin(&mut d)?)?;
+        // The worker has the result, and still holds its job.
+        first.build.compile_once(&first.gate).map_err(Error::from)?;
+        assert!(matches!(begin(&mut d)?, (found, None) if found == id));
+        d.finish_pipeline(id)?;
+        drop(first);
+        d.finish_pipeline(id)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn an_equal_job_leaves_its_thread_while_another_compiles() -> T {
+    let mut d = device()?;
+    let [_, layout] = layout(&mut d)?;
+    let (id, first) = job(kernel(&mut d, layout)?)?;
+    let (_, second) = job(kernel(&mut d, layout)?)?;
+    let build = second.build();
+    assert!(build.result().is_none());
+    // Another thread is in the driver with the first.
+    assert!(first.build.claim());
+    assert!(second.run_unless_shared().is_none());
+    assert!(build.result().is_none());
+    let waiting = {
+        let build = build.clone();
+        thread::spawn(move || build.wait())
+    };
+    first.run()?;
+    waiting.join().unwrap_or(Err(Error::Invalid))?;
+    assert!(matches!(build.result(), Some(Ok(()))));
+    d.finish_pipeline(id)?;
+    assert_eq!(d.pipeline_builds(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_compilation_that_panics_leaves_nobody_waiting() -> T {
+    let mut d = device()?;
+    let [_, layout] = layout(&mut d)?;
+    let (_, first) = job(kernel(&mut d, layout)?)?;
+    let build = first.build();
+    let ran = thread::spawn(move || {
+        FAILURE.set(Some(Fault::Panic));
+        first.run_unless_shared()
+    });
+    assert!(ran.join().is_err());
+    assert!(matches!(build.wait(), Err(Error::Driver(_))));
+    Ok(())
+}

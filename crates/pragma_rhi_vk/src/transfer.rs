@@ -1340,6 +1340,8 @@ enum Fault {
     ScanPoll,
     /// The driver loses the device while it compiles a pipeline.
     Pipeline,
+    /// The thread that compiles a pipeline panics.
+    Panic,
     /// The driver has no device memory left.
     DeviceMemory,
     Staging,
