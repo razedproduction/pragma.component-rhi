@@ -122,6 +122,25 @@ impl NativeJob {
         }
         Ok(self.pipeline)
     }
+
+    /// [`Self::run`], except that it leaves the result to an equal job that is compiling: then the
+    /// second part is true.
+    pub(super) fn run_unless_shared(self) -> Result<(NativePipeline, bool), RhiError> {
+        let left = match self.job.map(vk::PipelineJob::run_unless_shared) {
+            Some(Some(result)) => {
+                result.map_err(super::native_error)?;
+                false
+            }
+            Some(None) => true,
+            None => false,
+        };
+        Ok((self.pipeline, left))
+    }
+
+    /// The compilation that equal jobs share, unless it is done.
+    pub(super) fn build(&self) -> Option<vk::PipelineBuild> {
+        self.job.as_ref().map(vk::PipelineJob::build)
+    }
 }
 
 #[derive(Debug)]

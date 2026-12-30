@@ -374,12 +374,71 @@ pub(crate) enum RenderJob {
 }
 
 impl RenderJob {
+    /// Compiles, or waits for an equal compilation.
     pub(crate) fn run(self) -> Result<RenderPipelineObj, RhiError> {
         match self {
             #[cfg(feature = "native")]
             Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
+    }
+
+    /// Compiles, unless an equal compilation is under way: then the second part is true, and
+    /// [`Self::shared`] tells when that one ends.
+    pub(crate) fn run_unless_shared(self) -> Result<(RenderPipelineObj, bool), RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => {
+                let (pipeline, left) = job.run_unless_shared()?;
+                Ok((PipelineObj::Native(pipeline), left))
+            }
+            Self::Null => Ok((PipelineObj::Null, false)),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Shared {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => Shared(job.build()),
+            Self::Null => Shared::default(),
+        }
+    }
+}
+
+/// The compilation that equal jobs share, if the backend has any.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shared(#[cfg(feature = "native")] Option<pragma_rhi_vk::PipelineBuild>);
+
+#[cfg_attr(not(feature = "native"), allow(clippy::unused_self))]
+impl Shared {
+    pub(crate) fn ended(&self) -> bool {
+        #[cfg(feature = "native")]
+        if let Some(build) = &self.0 {
+            return build.result().is_some();
+        }
+        true
+    }
+
+    /// How one that ended did.
+    pub(crate) fn result(&self) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let Some(result) = self
+            .0
+            .as_ref()
+            .and_then(pragma_rhi_vk::PipelineBuild::result)
+        {
+            return result.map_err(native_error);
+        }
+        Ok(())
+    }
+
+    /// Blocks until it ends.
+    pub(crate) fn wait(&self) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let Some(build) = &self.0 {
+            return build.wait().map_err(native_error);
+        }
+        Ok(())
     }
 }
 
@@ -392,11 +451,32 @@ pub(crate) enum ComputeJob {
 }
 
 impl ComputeJob {
+    /// See [`RenderJob::run`].
     pub(crate) fn run(self) -> Result<ComputePipelineObj, RhiError> {
         match self {
             #[cfg(feature = "native")]
             Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
+        }
+    }
+
+    /// See [`RenderJob::run_unless_shared`].
+    pub(crate) fn run_unless_shared(self) -> Result<(ComputePipelineObj, bool), RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => {
+                let (pipeline, left) = job.run_unless_shared()?;
+                Ok((PipelineObj::Native(pipeline), left))
+            }
+            Self::Null => Ok((PipelineObj::Null, false)),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Shared {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => Shared(job.build()),
+            Self::Null => Shared::default(),
         }
     }
 }

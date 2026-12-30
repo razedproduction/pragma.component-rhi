@@ -256,3 +256,25 @@ fn a_device_goes_without_waiting_for_the_queue() -> T {
     other.device.wait_compute_pipeline(next)?;
     Ok(())
 }
+
+/// Both threads of the pool get an equal job at once. One compiles, and the other is free for the
+/// program meanwhile; each request still ends only with the pipeline.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn equal_compilations_share_one_and_block_no_thread() -> T {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1))?;
+    let executor = Executor::new(&pool, AsyncConfig::default().with_blocking_threads(2))?;
+    for _ in 0..10 {
+        let mut scene = Scene::new()?;
+        let mut polled = scene.compute(&executor)?;
+        let waited = scene.compute(&executor)?;
+        while !polled.is_ready() {
+            std::thread::yield_now();
+        }
+        let first = scene.device.poll_compute_pipeline(&mut polled);
+        first.ok_or("ready, but there is no result")??;
+        scene.device.wait_compute_pipeline(waited)?;
+        assert_eq!(scene.builds(), 1);
+    }
+    Ok(())
+}

@@ -1062,7 +1062,11 @@ A compiled pipeline is cached per device under a key of everything it depends on
 is dropped with its module or layout. `compile_*_pipeline` validates on the calling thread and
 runs only the backend compilation on the pragma.core executor's blocking pool, on every provider
 (#77); `poll_*` installs the result on the device at a point the frame thread chooses, so the
-device has a single owner and no locks. `compile_shader_module` does the same for a module (#90),
+device has a single owner and no locks. `has_begun` tells whether a thread of the pool works on it,
+and `cancel` takes one back that waits. Equal requests share one compilation: while one thread is in
+the driver, the tasks of the others end at once and hold no thread, and an equal `create_*_pipeline`
+compiles on the thread of the caller, or waits there for one that has begun (#116).
+`compile_shader_module` does the same for a module (#90),
 all of whose checks run on the pool. A pipeline whose module was destroyed meanwhile works but
 is not cached (#78).
 
@@ -1114,6 +1118,10 @@ Uploads go through a **staging belt** (DECISIONS #19): `COPY_SRC` chunks, bounde
 and recorded as a copy that runs first in the next submission; a chunk is
 written again once its submission retired. A full belt reuses retired chunks,
 drops idle ones, then waits for the oldest chunk in flight (`UploadStats::stalls`).
+A submission holds at most `MAX_SUBMISSION_COMMANDS` commands on every backend, and the belt submits
+its copies long before. After a submission that the program's commands broke, the copies wait for the
+next one; copies that fail alone are gone and reported as `UploadsDiscarded` (#112). Ending a surface
+frame submits the uploads into it first.
 `upload_async` runs the producer of the bytes (decoding, file I/O) on pragma.core's blocking pool
 and uploads when polled, so the device keeps a single owner.
 

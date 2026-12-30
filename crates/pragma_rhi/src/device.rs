@@ -293,6 +293,59 @@ pub struct Device {
     pub(crate) acquired: Vec<AcquiredFrame>,
     /// Pass timing reports, once enabled.
     pub(crate) timing: Option<crate::timing::Timing>,
+    failures: Failures,
+}
+
+/// What [`Device::simulate_failure`] makes fail.
+///
+/// ```
+/// # use pragma_rhi::*;
+/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// let desc = BufferDescriptor { label: None, size: 16, usage: BufferUsages::COPY_DST };
+/// device.simulate_failure(SimulatedFailure::OutOfMemory);
+/// assert!(matches!(device.create_buffer(&desc), Err(RhiError::OutOfMemory { .. })));
+/// // Once for each call.
+/// device.create_buffer(&desc)?;
+/// # Ok::<(), RhiError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SimulatedFailure {
+    /// The driver fails to compile the next pipeline that is not in the cache:
+    /// [`RhiError::Backend`], from `create_*_pipeline` at once and from `compile_*_pipeline`
+    /// when polling.
+    Pipeline,
+    /// The driver has no memory for the next buffer or texture, those of the upload belt
+    /// included: [`RhiError::OutOfMemory`] without a limit.
+    OutOfMemory,
+}
+
+/// The failures asked for and not met yet.
+#[derive(Debug, Default)]
+struct Failures {
+    pipelines: u32,
+    memory: u32,
+}
+
+impl Failures {
+    fn pipeline(&mut self) -> Result<(), RhiError> {
+        if self.pipelines == 0 {
+            return Ok(());
+        }
+        self.pipelines = self.pipelines.saturating_sub(1);
+        Err(RhiError::backend(
+            "a simulated failure of the pipeline compiler",
+        ))
+    }
+
+    fn memory(&mut self, bytes: u64) -> Result<(), RhiError> {
+        if self.memory == 0 {
+            return Ok(());
+        }
+        self.memory = self.memory.saturating_sub(1);
+        Err(RhiError::out_of_memory(bytes))
+    }
 }
 
 impl Device {
@@ -320,6 +373,7 @@ impl Device {
             readbacks: Readbacks::default(),
             acquired: Vec::new(),
             timing: None,
+            failures: Failures::default(),
             next_serial: 0,
             buffers: Table::new(id),
             textures: Table::new(id),
@@ -371,6 +425,20 @@ impl Device {
     /// ```
     pub fn simulate_device_loss(&mut self) {
         self.backend.lose();
+    }
+
+    /// Makes the next operation of a kind fail once, on every backend, to test what a program
+    /// does about it. Each call asks for one more failure.
+    ///
+    /// A full executor needs no such call: give the test one with
+    /// `AsyncConfig::with_blocking_capacity(1)` and a task that waits, and every compilation ends
+    /// with [`RhiError::Task`] of `AsyncError::Overloaded`.
+    pub fn simulate_failure(&mut self, failure: SimulatedFailure) {
+        let count = match failure {
+            SimulatedFailure::Pipeline => &mut self.failures.pipelines,
+            SimulatedFailure::OutOfMemory => &mut self.failures.memory,
+        };
+        *count = count.saturating_add(1);
     }
 
     /// The number of live resources of a kind.
@@ -448,13 +516,15 @@ impl Device {
         Ok(serial)
     }
 
-    /// Makes an object with memory. If there is none, frees what the GPU is done with, without
+    /// Makes an object with `bytes` of memory. If there is none, frees what the GPU is done with, without
     /// waiting, and tries once more.
     #[inline]
     fn allocate<T>(
         &mut self,
+        bytes: u64,
         make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
     ) -> Result<T, RhiError> {
+        self.failures.memory(bytes)?;
         // One place that calls `make`, so that it is inlined.
         let mut again = false;
         loop {
@@ -517,7 +587,7 @@ impl Device {
         self.alive()?;
         let info = validate_buffer(desc, &self.limits)?;
         self.buffers.reserve()?;
-        let obj = self.allocate(|backend| backend.create_buffer(&info))?;
+        let obj = self.allocate(info.size, |backend| backend.create_buffer(&info))?;
         self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -584,7 +654,7 @@ impl Device {
         self.require(desc.format.required_features())?;
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
-        let obj = self.allocate(|backend| backend.create_texture(&info, bytes))?;
+        let obj = self.allocate(bytes, |backend| backend.create_texture(&info, bytes))?;
         self.textures.insert(TextureEntry {
             info,
             bytes,
@@ -849,8 +919,8 @@ impl Device {
         })?;
         words.extend_from_slice(source);
         let (admission, features) = (self.backend.admission(), self.features);
-        let task = executor.unblock(move || admission.admit(ShaderSource::SpirV(&words), features));
-        Ok(PendingShaderModule::new(self.id, task))
+        let check = move || admission.admit(ShaderSource::SpirV(&words), features);
+        Ok(PendingShaderModule::new(self.id, executor, check))
     }
 
     /// Installs a checked shader module: `None` while it is checked, then its result once.
@@ -1331,6 +1401,10 @@ impl Device {
     /// Creates a render pipeline, compiling it on the calling thread unless an equal one is in
     /// the pipeline cache. Its layout cannot be destroyed while it lives.
     ///
+    /// While [`Self::compile_render_pipeline`] works on an equal
+    /// pipeline, this one compiles it itself if that has not begun, and waits for it if it has:
+    /// a pipeline that is needed now never stands behind others in the executor's queue.
+    ///
     /// # Errors
     ///
     /// The handles' errors; [`RhiError::ShaderInterface`] when a shader does not fit the
@@ -1415,7 +1489,9 @@ impl Device {
         };
         let made = match prepared {
             Prepared::Cached(obj) => Ok((obj, false)),
-            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+            Prepared::Compile(job) => (self.failures.pipeline())
+                .and_then(|()| job.run())
+                .map(|obj| (obj, true)),
         };
         let finished = made.map(|(obj, compiled)| Finished {
             sources,
@@ -1430,6 +1506,9 @@ impl Device {
     /// Validates a render pipeline now and compiles it on `executor`'s blocking pool, off the
     /// frame thread (a cache hit needs no compilation). Install the result with
     /// [`Self::poll_render_pipeline`] or [`Self::wait_render_pipeline`].
+    ///
+    /// Equal requests share one compilation: while one compiles, the others hold no thread of the
+    /// pool. One that has not begun can be taken back with [`PendingRenderPipeline::cancel`].
     ///
     /// # Errors
     ///
@@ -1460,11 +1539,17 @@ impl Device {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
         };
+        let (kind, parts) = ((self.id, ResourceKind::RenderPipeline), (key, info));
         Ok(PendingRenderPipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
-            Prepared::Compile(job) => {
-                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
-            }
+            Prepared::Cached(obj) => Pending::ready(kind, sources, parts, Ok(obj)),
+            Prepared::Compile(job) => match self.failures.pipeline() {
+                Err(error) => Pending::ready(kind, sources, parts, Err(error)),
+                Ok(()) => {
+                    let shared = job.shared();
+                    let job = move || job.run_unless_shared();
+                    Pending::compiling(kind, sources, parts, executor, shared, job)
+                }
+            },
         }))
     }
 
@@ -1479,7 +1564,7 @@ impl Device {
         &mut self,
         pending: &mut PendingRenderPipeline,
     ) -> Option<Result<RenderPipeline, RhiError>> {
-        let finished = pending.0.poll()?;
+        let finished = pending.0.poll(self.id)?;
         Some(self.install(finished, Self::install_render))
     }
 
@@ -1494,7 +1579,7 @@ impl Device {
         &mut self,
         pending: PendingRenderPipeline,
     ) -> Result<RenderPipeline, RhiError> {
-        let finished = pending.0.wait();
+        let finished = pending.0.wait(self.id);
         self.install(finished, Self::install_render)
     }
 
@@ -1616,7 +1701,9 @@ impl Device {
         };
         let made = match prepared {
             Prepared::Cached(obj) => Ok((obj, false)),
-            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+            Prepared::Compile(job) => (self.failures.pipeline())
+                .and_then(|()| job.run())
+                .map(|obj| (obj, true)),
         };
         let finished = made.map(|(obj, compiled)| Finished {
             sources,
@@ -1644,11 +1731,17 @@ impl Device {
             layout: desc.layout,
             modules: [Some(desc.module), None],
         };
+        let (kind, parts) = ((self.id, ResourceKind::ComputePipeline), (key, info));
         Ok(PendingComputePipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
-            Prepared::Compile(job) => {
-                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
-            }
+            Prepared::Cached(obj) => Pending::ready(kind, sources, parts, Ok(obj)),
+            Prepared::Compile(job) => match self.failures.pipeline() {
+                Err(error) => Pending::ready(kind, sources, parts, Err(error)),
+                Ok(()) => {
+                    let shared = job.shared();
+                    let job = move || job.run_unless_shared();
+                    Pending::compiling(kind, sources, parts, executor, shared, job)
+                }
+            },
         }))
     }
 
@@ -1661,7 +1754,7 @@ impl Device {
         &mut self,
         pending: &mut PendingComputePipeline,
     ) -> Option<Result<ComputePipeline, RhiError>> {
-        let finished = pending.0.poll()?;
+        let finished = pending.0.poll(self.id)?;
         Some(self.install(finished, Self::install_compute))
     }
 
@@ -1674,7 +1767,7 @@ impl Device {
         &mut self,
         pending: PendingComputePipeline,
     ) -> Result<ComputePipeline, RhiError> {
-        let finished = pending.0.wait();
+        let finished = pending.0.wait(self.id);
         self.install(finished, Self::install_compute)
     }
 
