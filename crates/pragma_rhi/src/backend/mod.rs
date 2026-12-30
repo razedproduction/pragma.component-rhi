@@ -277,12 +277,16 @@ pub(crate) struct RenderPassOp<'a> {
     pub(crate) ops: Vec<RenderOp<'a>>,
     /// How many of `ops` are indirect draws.
     pub(crate) indirect: usize,
+    /// The dynamic offsets of `ops`.
+    pub(crate) offsets: usize,
 }
 
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) ops: Vec<ComputeOp<'a>>,
     /// How many of `ops` are indirect dispatches.
     pub(crate) indirect: usize,
+    /// The dynamic offsets of `ops`.
+    pub(crate) offsets: usize,
 }
 
 /// A validated command, resolved to backend objects.
@@ -334,6 +338,13 @@ pub(crate) struct Batch<'a> {
     pub(crate) indirect: usize,
     /// Indirect draws in its render passes.
     pub(crate) indirect_draws: usize,
+    /// Commands, those of its passes included, a render pass as two more
+    /// ([`MAX_SUBMISSION_COMMANDS`](crate::MAX_SUBMISSION_COMMANDS)).
+    pub(crate) commands: usize,
+    /// Dynamic offsets in its passes.
+    pub(crate) offsets: usize,
+    /// Its passes, which may be timed.
+    pub(crate) timeable: usize,
 }
 
 impl<'a> Batch<'a> {

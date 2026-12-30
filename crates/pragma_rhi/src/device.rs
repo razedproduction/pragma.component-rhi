@@ -23,7 +23,7 @@ use crate::pipeline::{
 };
 use crate::resource::{validate_buffer, validate_sampler, validate_texture, validate_texture_view};
 use crate::shader::{EntryReflection, ParsedShader};
-use crate::surface::SurfaceError;
+use crate::surface::{AcquiredFrame, SurfaceError};
 use crate::upload::{Belt, Readbacks, UploadConfig};
 use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
@@ -289,6 +289,8 @@ pub struct Device {
     pub(crate) timeline: Timeline,
     pub(crate) belt: Belt,
     pub(crate) readbacks: Readbacks,
+    /// The surface frames acquired and not ended.
+    pub(crate) acquired: Vec<AcquiredFrame>,
     /// Pass timing reports, once enabled.
     pub(crate) timing: Option<crate::timing::Timing>,
 }
@@ -316,6 +318,7 @@ impl Device {
             timeline,
             belt,
             readbacks: Readbacks::default(),
+            acquired: Vec::new(),
             timing: None,
             next_serial: 0,
             buffers: Table::new(id),
@@ -711,13 +714,18 @@ impl Device {
     /// As [`Self::destroy_buffer`].
     pub fn destroy_texture_view(&mut self, view: TextureView) -> Result<(), RhiError> {
         self.alive()?;
-        in_use(ResourceKind::TextureView, self.views.get(view)?.users)?;
+        self.check_view_unused(view)?;
         let entry = self.views.remove(view)?;
         self.backend.destroy_texture_view(entry.obj);
         // A texture cannot be destroyed while it has views, so the parent is alive.
         let parent = self.textures.get_mut(entry.info.texture)?;
         parent.views = parent.views.saturating_sub(1);
         Ok(())
+    }
+
+    /// [`RhiError::ResourceInUse`] while a bind group names the view.
+    pub(crate) fn check_view_unused(&self, view: TextureView) -> Result<(), RhiError> {
+        in_use(ResourceKind::TextureView, self.views.get(view)?.users)
     }
 
     // -- samplers -------------------------------------------------------------------------

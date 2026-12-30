@@ -160,3 +160,79 @@ fn native_names_the_limit_of_pending_readbacks() -> T {
     assert_eq!(d.wait_readback(read)?.len(), 256);
     Ok(())
 }
+
+/// Uploads the device cannot submit on their own are reported and gone, and nothing after them
+/// fails for their sake (DECISIONS.md #112).
+#[test]
+fn uploads_that_fail_on_their_own_do_not_come_back() -> T {
+    let mut d = null();
+    let to = source(&mut d, 4)?;
+    d.upload_buffer(to, 0, &[1; 8])?;
+    // A copy no submission can run: its texture is not there.
+    let stale = d.create_texture(&TextureDescriptor {
+        usage: TextureUsages::COPY_DST,
+        ..TextureDescriptor::default()
+    })?;
+    d.textures.remove(stale)?;
+    let staging = d.belt.chunks.first().ok_or("a chunk")?.buffer;
+    d.belt
+        .encoder
+        .as_mut()
+        .ok_or("pending")?
+        .copy_buffer_to_texture(
+            TexelCopyBufferInfo {
+                buffer: staging,
+                layout: TexelCopyBufferLayout::default(),
+            },
+            TexelCopyTextureInfo::new(stale),
+            Extent3d::default(),
+        );
+    let Err(RhiError::UploadsDiscarded {
+        uploads: 2,
+        bytes: 8,
+        reason,
+        ..
+    }) = d.submit([CommandEncoder::new(None).finish()])
+    else {
+        return Err("the uploads are reported".into());
+    };
+    assert!(matches!(*reason, RhiError::StaleHandle { .. }));
+    assert_eq!(d.upload_stats().pending, 0);
+    d.upload_buffer(to, 0, &[2; 8])?;
+    d.submit([])?;
+    assert_eq!(d.read_buffer(to, 0, 8)?, [2; 8]);
+    d.destroy_buffer(to)?;
+    Ok(())
+}
+
+/// Too little memory for the record of an upload is an error of that upload, not of every later
+/// submission.
+#[test]
+fn a_lack_of_memory_does_not_stick_to_the_belt() -> T {
+    let mut d = null();
+    let to = source(&mut d, 4)?;
+    let failed = || {
+        CommandEncoder::from_buffer(CommandBuffer {
+            label: None,
+            commands: Vec::new(),
+            out_of_memory: true,
+        })
+    };
+    d.belt.encoder = Some(failed());
+    assert!(matches!(
+        d.upload_buffer(to, 0, &[1; 8]),
+        Err(RhiError::OutOfMemory { .. })
+    ));
+    d.upload_buffer(to, 0, &[2; 8])?;
+    d.submit([])?;
+    assert_eq!(d.read_buffer(to, 0, 8)?, [2; 8]);
+    // One that got there all the same is reported once.
+    d.belt.encoder = Some(failed());
+    assert!(matches!(
+        d.flush_uploads(),
+        Err(RhiError::UploadsDiscarded { reason, .. })
+            if matches!(*reason, RhiError::OutOfMemory { .. })
+    ));
+    assert_eq!(d.flush_uploads()?, None);
+    Ok(())
+}

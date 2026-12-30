@@ -11,6 +11,7 @@
 
 use core::ops::Range;
 
+use crate::RhiError;
 use crate::{
     BindGroup, Buffer, ComputePipeline, Extent3d, IndexFormat, RenderPipeline, Texture, TextureView,
 };
@@ -942,6 +943,36 @@ impl CommandEncoder {
             commands: self.commands,
             out_of_memory: self.out_of_memory,
         }
+    }
+
+    /// Whether the last command found room, forgetting it if not: without this one mark a
+    /// lack of memory that is over would refuse the whole buffer.
+    pub(crate) fn recorded(&mut self) -> Result<(), RhiError> {
+        if core::mem::take(&mut self.out_of_memory) {
+            return Err(RhiError::out_of_memory(size_of::<Command>() as u64));
+        }
+        Ok(())
+    }
+
+    /// The number of commands recorded so far.
+    pub(crate) fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Takes out the copies into `texture` and returns the bytes they would have read.
+    pub(crate) fn forget_copies_to(&mut self, texture: Texture) -> u64 {
+        let mut bytes = 0_u64;
+        self.commands.retain(|command| match command {
+            Command::CopyBufferToTexture { src, dst, size } if dst.texture == texture => {
+                let rows = u64::from(src.layout.rows_per_image.unwrap_or(1))
+                    .saturating_mul(u64::from(size.depth_or_array_layers));
+                let row = u64::from(src.layout.bytes_per_row.unwrap_or(0));
+                bytes = bytes.saturating_add(rows.saturating_mul(row));
+                false
+            }
+            _ => true,
+        });
+        bytes
     }
 
     /// Continues recording a finished buffer (the device's pending uploads after a rejected

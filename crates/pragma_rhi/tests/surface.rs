@@ -373,3 +373,182 @@ fn frames_and_surfaces_together() {
     assert_eq!(device.live(ResourceKind::Texture), 0);
     assert_eq!(device.live(ResourceKind::TextureView), 0);
 }
+
+/// A configuration whose frames also take uploads.
+fn written(width: u32, height: u32) -> SurfaceConfiguration {
+    SurfaceConfiguration {
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        ..config(width, height)
+    }
+}
+
+const fn extent(width: u32, height: u32) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// An upload into the frame that no submission took along is made before the frame goes, and
+/// nothing that waits beside it is lost.
+#[test]
+fn a_frame_ends_after_the_uploads_that_wait_for_it() {
+    let (_instance, mut surface, mut device) = setup(2, 2);
+    device
+        .configure_surface(&mut surface, &written(2, 2))
+        .expect("configured");
+    let beside = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        })
+        .expect("a buffer");
+    for present in [true, false] {
+        let marker = [u8::from(present) + 1; 4];
+        let frame = device.acquire_frame(&mut surface).expect("a frame");
+        device
+            .upload_buffer(beside, 0, &marker)
+            .expect("an upload beside the frame");
+        device
+            .upload_texture(
+                TexelCopyTextureInfo::new(frame.texture),
+                &[9; 16],
+                TexelCopyBufferLayout::default(),
+                extent(2, 2),
+            )
+            .expect("an upload into the frame");
+        if present {
+            device.present(&mut surface).expect("presented");
+            assert_eq!(surface.null_presented(), Some(&[9; 16][..]));
+        } else {
+            device.discard_frame(&mut surface).expect("discarded");
+        }
+        device.submit([]).expect("the next submission");
+        assert_eq!(device.read_buffer(beside, 0, 4), Ok(marker.to_vec()));
+    }
+    // Without an upload into the frame, a present makes no submission of its own.
+    device.acquire_frame(&mut surface).expect("a frame");
+    device.upload_buffer(beside, 0, &[5; 4]).expect("an upload");
+    let last = device.last_submission();
+    device.present(&mut surface).expect("presented");
+    assert_eq!(device.last_submission(), last);
+    assert_eq!(device.read_buffer(beside, 0, 4), Ok(vec![5; 4]));
+}
+
+/// A device that fails to take the surface over leaves the frame with its owner.
+#[test]
+fn a_refused_takeover_leaves_the_frame_to_its_owner() {
+    let (instance, mut surface, mut owner) = setup(4, 4);
+    owner
+        .configure_surface(&mut surface, &config(4, 4))
+        .expect("configured");
+    let mut other = instance.adapters()[0]
+        .request_device(&DeviceDescriptor::default())
+        .expect("a second device");
+    let refused = [
+        config(0, 4),
+        SurfaceConfiguration {
+            format: TextureFormat::Rgba16Float,
+            ..config(4, 4)
+        },
+        config(other.limits().max_texture_dimension_2d + 1, 4),
+    ];
+    for bad in refused {
+        let frame = owner.acquire_frame(&mut surface).expect("a frame");
+        assert!(other.configure_surface(&mut surface, &bad).is_err());
+        assert!(surface.has_frame());
+        clear(&mut owner, frame.view, Color::WHITE);
+        owner.present(&mut surface).expect("presented");
+        owner.acquire_frame(&mut surface).expect("the next frame");
+        assert!(other.configure_surface(&mut surface, &bad).is_err());
+        owner.discard_frame(&mut surface).expect("discarded");
+    }
+    assert_eq!(surface.presents(), 3);
+}
+
+/// A frame whose surface was dropped, or taken by another device, leaves the tables of the
+/// device that acquired it, with the uploads that waited for it and no others.
+#[test]
+fn a_frame_that_lost_its_surface_leaves_the_tables() {
+    let (instance, mut surface, mut device) = setup(2, 2);
+    let base = device.allocated_bytes();
+    let beside = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        })
+        .expect("a buffer");
+    let mut other = instance.adapters()[0]
+        .request_device(&DeviceDescriptor::default())
+        .expect("a second device");
+    let mut lost = None;
+    for dropped in [false, true] {
+        device
+            .configure_surface(&mut surface, &written(2, 2))
+            .expect("configured");
+        let frame = device.acquire_frame(&mut surface).expect("a frame");
+        device
+            .upload_buffer(beside, 0, &[u8::from(dropped) + 1; 4])
+            .expect("an upload beside the frame");
+        device
+            .upload_texture(
+                TexelCopyTextureInfo::new(frame.texture),
+                &[9; 16],
+                TexelCopyBufferLayout::default(),
+                extent(2, 2),
+            )
+            .expect("an upload into the frame");
+        if dropped {
+            let gone = instance.create_null_surface(2, 2).expect("a surface");
+            drop(core::mem::replace(&mut surface, gone));
+        } else {
+            other
+                .configure_surface(&mut surface, &written(2, 2))
+                .expect("taken over");
+        }
+        device.submit([]).expect("a submission");
+        assert!(matches!(
+            device.texture_info(frame.texture),
+            Err(RhiError::StaleHandle { .. })
+        ));
+        assert_eq!(device.live(ResourceKind::Texture), 0);
+        assert_eq!(device.live(ResourceKind::TextureView), 0);
+        assert_eq!(
+            device.read_buffer(beside, 0, 4),
+            Ok(vec![u8::from(dropped) + 1; 4])
+        );
+        lost = Some(frame);
+    }
+    // One that is still used by a view of the program goes with that view.
+    let (_instance, mut surface, mut device) = setup(2, 2);
+    device
+        .configure_surface(&mut surface, &written(2, 2))
+        .expect("configured");
+    let frame = device.acquire_frame(&mut surface).expect("a frame");
+    let extra = device
+        .create_texture_view(frame.texture, &TextureViewDescriptor::default())
+        .expect("a view");
+    drop(surface);
+    device.poll().expect("a poll");
+    device.destroy_texture_view(extra).expect("destroyed");
+    device.poll().expect("a poll");
+    assert_eq!(device.live(ResourceKind::Texture), 0);
+    assert_eq!(device.allocated_bytes(), base);
+    let _ = lost;
+}
+
+/// The program may destroy the frame's own view; the frame can still be ended.
+#[test]
+fn a_frame_without_its_view_still_ends() {
+    let (_instance, mut surface, mut device) = setup(2, 2);
+    device
+        .configure_surface(&mut surface, &config(2, 2))
+        .expect("configured");
+    let frame = device.acquire_frame(&mut surface).expect("a frame");
+    device.destroy_texture_view(frame.view).expect("destroyed");
+    device.present(&mut surface).expect("presented");
+    assert_eq!(device.live(ResourceKind::Texture), 0);
+}

@@ -9,6 +9,8 @@
 //! [`SurfaceError::Outdated`] until the surface is configured again with the new size.
 
 use core::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -341,6 +343,48 @@ struct Frame {
     acquired: Acquired,
 }
 
+/// Which frame of a surface is acquired, as a number that no other frame of the surface has;
+/// 0 for none. The device that acquired it holds a copy and so learns when the surface was
+/// dropped or went to another device (DECISIONS.md #113). A steady frame allocates nothing for it.
+#[derive(Debug, Default)]
+struct Current {
+    live: Arc<AtomicU64>,
+    last: u64,
+}
+
+impl Current {
+    fn begin(&mut self) -> (Arc<AtomicU64>, u64) {
+        self.last = self.last.wrapping_add(1).max(1);
+        self.live.store(self.last, Ordering::Release);
+        (Arc::clone(&self.live), self.last)
+    }
+
+    fn end(&self) {
+        self.live.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// A frame in the tables of the device that acquired it.
+#[derive(Debug)]
+pub(crate) struct AcquiredFrame {
+    live: Arc<AtomicU64>,
+    number: u64,
+    texture: Texture,
+    view: TextureView,
+}
+
+impl AcquiredFrame {
+    fn lost(&self) -> bool {
+        self.live.load(Ordering::Acquire) != self.number
+    }
+}
+
 /// A presentable surface: a window's swapchain, or a null surface for headless tests.
 ///
 /// ```
@@ -386,6 +430,7 @@ pub struct Surface {
     inner: SurfaceBackend,
     configured: Option<Configured>,
     frame: Option<Frame>,
+    current: Current,
     presents: u64,
 }
 
@@ -406,13 +451,20 @@ impl fmt::Debug for Surface {
 }
 
 impl Surface {
-    const fn new(inner: SurfaceBackend) -> Self {
+    fn new(inner: SurfaceBackend) -> Self {
         Self {
             inner,
             configured: None,
             frame: None,
+            current: Current::default(),
             presents: 0,
         }
+    }
+
+    /// Lets go of a frame that this surface no longer shows.
+    fn forget_frame(&mut self) {
+        self.frame = None;
+        self.current.end();
     }
 
     /// The configuration in effect, if any (with `Auto` modes resolved).
@@ -707,7 +759,8 @@ impl Device {
     }
 
     /// Configures (or reconfigures, after a resize) `surface` for this device. A frame acquired
-    /// on another device is dropped unpresented.
+    /// on another device is dropped unpresented once this device has the surface; after an
+    /// error that leaves the surface to the other device, its frame is still there.
     ///
     /// # Errors
     ///
@@ -722,11 +775,8 @@ impl Device {
         config: &SurfaceConfiguration,
     ) -> Result<(), RhiError> {
         self.alive()?;
-        if let Some(frame) = &surface.frame {
-            if frame.device == self.id {
-                return Err(SurfaceError::FrameAcquired.into());
-            }
-            surface.frame = None;
+        if matches!(&surface.frame, Some(frame) if frame.device == self.id) {
+            return Err(SurfaceError::FrameAcquired.into());
         }
         let caps = match self.offered(surface) {
             Ok(caps) => caps,
@@ -747,7 +797,9 @@ impl Device {
                 let configured = device.configure_surface(inner, &native::surface_config(&config));
                 if let Err(err) = configured {
                     if !inner.is_configured() {
+                        // The swapchain of the other device is gone, and its frame with it.
                         surface.configured = None;
+                        surface.forget_frame();
                     }
                     return Err(native_error(err));
                 }
@@ -756,6 +808,7 @@ impl Device {
             #[cfg(feature = "native")]
             _ => return Err(SurfaceError::Unsupported.into()),
         }
+        surface.forget_frame();
         surface.configured = Some(Configured {
             device: self.id,
             config,
@@ -783,6 +836,10 @@ impl Device {
         if surface.frame.is_some() {
             return Err(SurfaceError::FrameAcquired.into());
         }
+        self.sweep_frames()?;
+        self.acquired
+            .try_reserve(1)
+            .map_err(|_| RhiError::out_of_memory(32))?;
         let config = configured.config;
         let info = TextureInfo {
             size: Extent3d {
@@ -863,6 +920,13 @@ impl Device {
                 return Err(err);
             }
         };
+        let (live, number) = surface.current.begin();
+        self.acquired.push(AcquiredFrame {
+            live,
+            number,
+            texture,
+            view,
+        });
         surface.frame = Some(Frame {
             device: self.id,
             texture,
@@ -878,13 +942,15 @@ impl Device {
     }
 
     /// Presents the acquired frame: its texture and view go stale. Submit the frame's
-    /// commands first; they are not waited for.
+    /// commands first; they are not waited for. Uploads into the frame that wait for a
+    /// submission are submitted here first ([`Self::flush_uploads`]).
     ///
     /// # Errors
     ///
     /// [`SurfaceError::NoFrame`], [`SurfaceError::OtherDevice`];
     /// [`RhiError::ResourceInUse`] while the frame's texture has views other than
-    /// [`SurfaceFrame::view`] or that view is in a bind group; [`RhiError::DeviceLost`];
+    /// [`SurfaceFrame::view`] or that view is in a bind group; the errors of
+    /// [`Self::flush_uploads`]. After these the frame is still acquired. [`RhiError::DeviceLost`];
     /// [`RhiError::Backend`].
     ///
     /// ```
@@ -923,18 +989,17 @@ impl Device {
         if frame.device != self.id {
             return Err(SurfaceError::OtherDevice.into());
         }
-        let entry = self.textures.get(frame.texture)?;
-        if entry.views > 1 {
-            return Err(RhiError::ResourceInUse {
-                resource: ResourceKind::Texture,
-                dependents: entry.views.saturating_sub(1),
-            });
+        let (texture, view) = (frame.texture, frame.view);
+        self.check_frame_unused(texture, view)?;
+        if self.belt.into_frame() {
+            self.flush_uploads()?;
         }
-        self.destroy_texture_view(frame.view)?;
+        let entry = self.take_frame(texture, view)?;
         let Some(frame) = surface.frame.take() else {
             return Err(SurfaceError::NoFrame.into());
         };
-        let entry = self.textures.remove(frame.texture)?;
+        surface.current.end();
+        self.acquired.retain(|frame| frame.texture != texture);
         if present {
             #[cfg_attr(not(feature = "native"), allow(irrefutable_let_patterns))]
             if let (Acquired::Null(id), DeviceBackend::Null(device), SurfaceBackend::Null(inner)) =
@@ -962,6 +1027,70 @@ impl Device {
             Acquired::Null(_) => {}
         }
         self.bury(Garbage::SurfaceTexture(entry.obj, frame.bytes))
+    }
+
+    /// Whether nothing but the frame's own view, if the program left it, uses its texture.
+    fn check_frame_unused(&self, texture: Texture, view: TextureView) -> Result<(), RhiError> {
+        let own = self.views.get(view).is_ok();
+        let others = self
+            .textures
+            .get(texture)?
+            .views
+            .saturating_sub(u32::from(own));
+        if others > 0 {
+            return Err(RhiError::ResourceInUse {
+                resource: ResourceKind::Texture,
+                dependents: others,
+            });
+        }
+        if own {
+            self.check_view_unused(view)?;
+        }
+        Ok(())
+    }
+
+    /// Takes an unused frame out of the tables.
+    fn take_frame(
+        &mut self,
+        texture: Texture,
+        view: TextureView,
+    ) -> Result<TextureEntry, RhiError> {
+        if self.views.get(view).is_ok() {
+            self.destroy_texture_view(view)?;
+        }
+        self.textures.remove(texture)
+    }
+
+    /// Frees the frames whose surface was dropped or went to another device. The uploads that
+    /// wait for such a frame go at once, because no submission could run them; the texture goes
+    /// with the last view or bind group of the program that uses it.
+    #[inline]
+    pub(crate) fn sweep_frames(&mut self) -> Result<(), RhiError> {
+        if self.acquired.iter().any(AcquiredFrame::lost) {
+            self.free_lost_frames()?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn free_lost_frames(&mut self) -> Result<(), RhiError> {
+        let mut at = 0_usize;
+        while let Some(frame) = self.acquired.get(at) {
+            let (texture, view) = (frame.texture, frame.view);
+            if !frame.lost() {
+                at = at.saturating_add(1);
+                continue;
+            }
+            self.belt.forget_texture(texture);
+            if self.check_frame_unused(texture, view).is_err() {
+                at = at.saturating_add(1);
+                continue;
+            }
+            self.acquired.swap_remove(at);
+            let entry = self.take_frame(texture, view)?;
+            self.bury(Garbage::SurfaceTexture(entry.obj, entry.bytes))?;
+        }
+        Ok(())
     }
 
     /// Gives a swapchain texture that never made it into a frame back.

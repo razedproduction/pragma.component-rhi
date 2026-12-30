@@ -219,26 +219,41 @@ impl<'d> Ctx<'d> {
         ops.try_reserve_exact(buffer.commands.len())
             .map_err(|_| RhiError::out_of_memory(buffer.commands.len() as u64))?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
-        let mut indirect = 0usize;
+        let (mut indirect, mut commands, mut offsets) = (0usize, 0usize, 0usize);
+        let mut timeable = 0usize;
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
             let op = self.command(site, command, &mut passes)?;
-            if let Op::ComputePass(pass) = &op {
-                indirect = indirect.saturating_add(pass.indirect);
+            match &op {
+                Op::ComputePass(pass) => {
+                    indirect = indirect.saturating_add(pass.indirect);
+                    commands = commands.saturating_add(pass.ops.len());
+                    offsets = offsets.saturating_add(pass.offsets);
+                    timeable = timeable.saturating_add(1);
+                }
+                // Those of its commands are counted below, and a copy pass is none itself.
+                Op::RenderPass(_) | Op::CopyPass(_) => timeable = timeable.saturating_add(1),
+                _ => commands = commands.saturating_add(1),
             }
             ops.push(op);
         }
-        let indirect_draws = passes
-            .iter()
-            .fold(0usize, |sum, pass| sum.saturating_add(pass.indirect));
+        let mut indirect_draws = 0usize;
+        for pass in &passes {
+            indirect_draws = indirect_draws.saturating_add(pass.indirect);
+            commands = commands.saturating_add(pass.ops.len()).saturating_add(2);
+            offsets = offsets.saturating_add(pass.offsets);
+        }
         Ok(Batch {
             ops,
             passes,
             indirect,
             indirect_draws,
+            commands,
+            offsets,
+            timeable,
         })
     }
 
@@ -905,7 +920,7 @@ impl<'d> Ctx<'d> {
         };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
-        let mut indirect = 0usize;
+        let (mut indirect, mut dynamic) = (0usize, 0usize);
         for command in &pass.commands {
             let site = site.at(command.name());
             let op = match command {
@@ -937,6 +952,7 @@ impl<'d> Ctx<'d> {
                 } => {
                     let bound = self.bind_group(site, *slot, *group, offsets)?;
                     self.scope_group(site, &mut scope, bound)?;
+                    dynamic = dynamic.saturating_add(offsets.len());
                     if let Some(entry) = groups.get_mut(*slot as usize) {
                         *entry = Some(bound);
                     }
@@ -1111,6 +1127,7 @@ impl<'d> Ctx<'d> {
             depth,
             ops,
             indirect,
+            offsets: dynamic,
         })
     }
 
@@ -1198,6 +1215,7 @@ impl<'d> Ctx<'d> {
         let mut pipeline: Option<&'d ComputeEntry> = None;
         let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
         let mut ops = Vec::new();
+        let mut dynamic = 0usize;
         for command in &pass.commands {
             let site = site.at(command.name());
             let op = match command {
@@ -1212,6 +1230,7 @@ impl<'d> Ctx<'d> {
                     offsets,
                 } => {
                     let bound = self.bind_group(site, *index, *group, offsets)?;
+                    dynamic = dynamic.saturating_add(offsets.len());
                     if let Some(entry) = groups.get_mut(*index as usize) {
                         *entry = Some(bound);
                     }
@@ -1273,7 +1292,11 @@ impl<'d> Ctx<'d> {
             .iter()
             .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
             .count();
-        Ok(ComputePassOp { ops, indirect })
+        Ok(ComputePassOp {
+            ops,
+            indirect,
+            offsets: dynamic,
+        })
     }
 }
 
@@ -1295,10 +1318,87 @@ const fn index_size(format: IndexFormat) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // The device's queue
 
+/// The most commands that one submission may hold, on every backend: every copy and clear, every
+/// command of a pass, two for each render pass and two for each pass that is timed. More is
+/// [`RhiError::LimitExceeded`] with the limit `commands per submission`; split the work over
+/// several submissions. Pending uploads that do not fit beside the commands are submitted ahead
+/// of them (DECISIONS.md #112).
+///
+/// ```
+/// use pragma_rhi::MAX_SUBMISSION_COMMANDS;
+///
+/// // A loader that copies many small ranges: how many submissions it takes.
+/// let submissions = 1_000_000_usize.div_ceil(MAX_SUBMISSION_COMMANDS);
+/// assert_eq!(submissions, 4);
+/// ```
+pub const MAX_SUBMISSION_COMMANDS: usize = 1 << 18;
+/// The most dynamic offsets that one submission may hold, on every backend. More is
+/// [`RhiError::LimitExceeded`] with the limit `dynamic offsets per submission`.
+///
+/// ```
+/// // Every command of a full submission could bring one.
+/// assert_eq!(pragma_rhi::MAX_SUBMISSION_OFFSETS, pragma_rhi::MAX_SUBMISSION_COMMANDS);
+/// ```
+pub const MAX_SUBMISSION_OFFSETS: usize = 1 << 18;
+#[cfg(feature = "native")]
+const _: () = assert!(
+    MAX_SUBMISSION_COMMANDS == pragma_rhi_vk::MAX_COMMANDS
+        && MAX_SUBMISSION_OFFSETS == pragma_rhi_vk::MAX_OFFSETS
+);
+
+/// Why a submission was refused, and so what becomes of the pending uploads in it.
+enum Refused {
+    /// The program's commands broke a rule. The uploads are as they were.
+    Commands(RhiError),
+    /// The uploads broke one themselves.
+    Uploads(RhiError),
+    /// The backend refused everything together.
+    Backend(RhiError),
+    /// The commands fit into a submission, but not beside the uploads.
+    Crowded,
+}
+
 /// The most indirect dispatches one submission may hold (DECISIONS.md #53).
 pub(crate) const MAX_INDIRECT_DISPATCHES: usize = 256;
 /// The most indirect draws one submission may hold (DECISIONS.md #60).
 pub(crate) const MAX_INDIRECT_DRAWS: usize = 256;
+
+/// Whether the batches, the first of them with `uploads`, fit into one submission.
+fn check_size(batches: &[Batch<'_>], uploads: bool, timed: usize) -> Result<(), Refused> {
+    let sum = |count: fn(&Batch<'_>) -> usize| {
+        batches
+            .iter()
+            .fold(0usize, |sum, batch| sum.saturating_add(count(batch)))
+    };
+    let commands = sum(|batch| batch.commands).saturating_add(timed);
+    if commands > MAX_SUBMISSION_COMMANDS {
+        // The belt holds at most a quarter of this, so it is never alone.
+        let copies = batches
+            .first()
+            .filter(|_| uploads)
+            .map_or(0, |b| b.commands);
+        let own = commands.saturating_sub(copies);
+        if own <= MAX_SUBMISSION_COMMANDS {
+            return Err(Refused::Crowded);
+        }
+        let max = MAX_SUBMISSION_COMMANDS as u64;
+        return Err(Refused::Commands(RhiError::limit(
+            "commands per submission",
+            own as u64,
+            max,
+        )));
+    }
+    let offsets = sum(|batch| batch.offsets);
+    if offsets > MAX_SUBMISSION_OFFSETS {
+        let max = MAX_SUBMISSION_OFFSETS as u64;
+        return Err(Refused::Commands(RhiError::limit(
+            "dynamic offsets per submission",
+            offsets as u64,
+            max,
+        )));
+    }
+    Ok(())
+}
 
 impl Device {
     /// Validates a command buffer against the live tables without submitting it.
@@ -1331,8 +1431,10 @@ impl Device {
     /// [`RhiError::InvalidCommand`] naming the command buffer's label and the command; the
     /// handles' errors ([`RhiError::StaleHandle`] for a resource destroyed after recording);
     /// [`RhiError::OutOfMemory`] for a recording that ran out of memory;
-    /// [`RhiError::DeviceLost`]; [`RhiError::Backend`]. A rejected submission keeps the
-    /// pending uploads for the next one.
+    /// [`RhiError::LimitExceeded`] for more than [`MAX_SUBMISSION_COMMANDS`] commands;
+    /// [`RhiError::DeviceLost`]; [`RhiError::Backend`]. A submission rejected with these keeps the
+    /// pending uploads for the next one. [`RhiError::UploadsDiscarded`] if the uploads
+    /// themselves could not be submitted.
     ///
     /// ```
     /// # use pragma_rhi::*;
@@ -1373,28 +1475,68 @@ impl Device {
     }
 
     fn submit_buffers(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
-        let uploads = self.belt.take_pending();
-        match self.submit_with(uploads.as_ref(), buffers) {
-            Ok(index) => Ok(index),
-            Err((err, keep_uploads)) => {
-                match uploads {
-                    Some(uploads) if keep_uploads => self.belt.restore_pending(uploads),
-                    Some(_) => self.belt.discard_pending(),
-                    None => {}
+        self.sweep_frames()?;
+        let alone = self.belt.alone();
+        if let Some(uploads) = self.belt.take_pending() {
+            let refused = if alone && !buffers.is_empty() {
+                Refused::Crowded
+            } else {
+                match self.submit_with(Some(&uploads), buffers) {
+                    Ok(index) => return Ok(index),
+                    Err(refused) => refused,
                 }
-                Err(err)
+            };
+            match refused {
+                Refused::Commands(err) => {
+                    self.belt.restore_pending(uploads, alone);
+                    return Err(err);
+                }
+                Refused::Backend(err) if !buffers.is_empty() => {
+                    self.belt.restore_pending(uploads, true);
+                    return Err(err);
+                }
+                Refused::Backend(err) | Refused::Uploads(err) => {
+                    return Err(self.discard_uploads(&uploads, err));
+                }
+                Refused::Crowded => {
+                    if let Err(
+                        Refused::Commands(err) | Refused::Uploads(err) | Refused::Backend(err),
+                    ) = self.submit_with(Some(&uploads), &[])
+                    {
+                        return Err(self.discard_uploads(&uploads, err));
+                    }
+                }
             }
+        }
+        self.submit_with(None, buffers)
+            .map_err(|refused| match refused {
+                Refused::Commands(err) | Refused::Uploads(err) | Refused::Backend(err) => err,
+                Refused::Crowded => RhiError::backend("a submission without uploads is crowded"),
+            })
+    }
+
+    /// Lets go of uploads that failed on their own; they would refuse every later submission.
+    #[cold]
+    fn discard_uploads(&mut self, uploads: &CommandBuffer, reason: RhiError) -> RhiError {
+        let bytes = self.belt.pending();
+        self.belt.discard_pending();
+        if self.backend.is_lost() {
+            return reason;
+        }
+        RhiError::UploadsDiscarded {
+            uploads: uploads.commands.len(),
+            bytes,
+            reason: Box::new(reason),
         }
     }
 
-    /// Submits `uploads` (first) and `buffers`; on failure, also says whether the uploads are
-    /// still intact (only the caller's buffers were rejected).
+    /// Submits `uploads` (first) and `buffers`.
     fn submit_with(
         &mut self,
         uploads: Option<&CommandBuffer>,
         buffers: &[CommandBuffer],
-    ) -> Result<SubmissionIndex, (RhiError, bool)> {
-        let index = self.timeline.next_submission().map_err(|err| (err, true))?;
+    ) -> Result<SubmissionIndex, Refused> {
+        let index = self.timeline.next_submission().map_err(Refused::Commands)?;
         // Pass timing (DECISIONS.md #47) reads the clock only when enabled.
         let started = self.timing.as_mut().map(crate::timing::Timing::start);
         if let Err(err) = self.submit_timed(uploads, buffers, index, started) {
@@ -1417,7 +1559,7 @@ impl Device {
         buffers: &[CommandBuffer],
         index: u64,
         started: Option<crate::timing::Started>,
-    ) -> Result<(), (RhiError, bool)> {
+    ) -> Result<(), Refused> {
         let frame = self.open_frame();
         let ctx = Ctx {
             limits: &self.limits,
@@ -1435,15 +1577,14 @@ impl Device {
             .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
-                (RhiError::out_of_memory(bytes), true)
+                Refused::Commands(RhiError::out_of_memory(bytes))
             })?;
         // No belt state changes until the queue has accepted the entire batch.
-        let native = self.backend.native();
         if let Some(uploads) = uploads {
-            batches.push(ctx.batch(uploads).map_err(|err| (err, native))?);
+            batches.push(ctx.batch(uploads).map_err(Refused::Uploads)?);
         }
         for buffer in buffers {
-            batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
+            batches.push(ctx.batch(buffer).map_err(Refused::Commands)?);
         }
         // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
         // the first to refuse a stream.
@@ -1451,31 +1592,25 @@ impl Device {
             .iter()
             .fold(0usize, |sum, batch| sum.saturating_add(batch.indirect));
         if indirect > MAX_INDIRECT_DISPATCHES {
-            return Err((
-                RhiError::InvalidCommand {
-                    label: None,
-                    command: "dispatch_workgroups_indirect",
-                    reason: format!(
-                        "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
-                    ),
-                },
-                true,
-            ));
+            return Err(Refused::Commands(RhiError::InvalidCommand {
+                label: None,
+                command: "dispatch_workgroups_indirect",
+                reason: format!(
+                    "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
+                ),
+            }));
         }
         let draws = batches.iter().fold(0usize, |sum, batch| {
             sum.saturating_add(batch.indirect_draws)
         });
         if draws > MAX_INDIRECT_DRAWS {
-            return Err((
-                RhiError::InvalidCommand {
-                    label: None,
-                    command: "draw_indirect",
-                    reason: format!(
-                        "{draws} indirect draws in one submission, at most {MAX_INDIRECT_DRAWS}"
-                    ),
-                },
-                true,
-            ));
+            return Err(Refused::Commands(RhiError::InvalidCommand {
+                label: None,
+                command: "draw_indirect",
+                reason: format!(
+                    "{draws} indirect draws in one submission, at most {MAX_INDIRECT_DRAWS}"
+                ),
+            }));
         }
         let mut probe = match (started, self.timing.as_ref()) {
             (Some(started), Some(timing)) => {
@@ -1488,9 +1623,18 @@ impl Device {
             }
             _ => None,
         };
+        // The timestamps around a timed pass are commands too.
+        let timed = probe.as_ref().map_or(0, |(_, _, probe)| {
+            let passes = batches
+                .iter()
+                .skip(probe.first)
+                .fold(0usize, |sum, batch| sum.saturating_add(batch.timeable));
+            probe.commands(passes)
+        });
+        check_size(&batches, uploads.is_some(), timed)?;
         self.backend
             .execute(&batches, index, probe.as_mut().map(|(_, _, probe)| probe))
-            .map_err(|err| (err, native))?;
+            .map_err(Refused::Backend)?;
         if let (Some((started, validated, probe)), Some(timing)) = (probe, self.timing.as_mut()) {
             let executed = std::time::Instant::now();
             let first = usize::from(uploads.is_some());

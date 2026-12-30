@@ -445,7 +445,7 @@ fn native_measures_copy_passes() -> Result {
 #[test]
 #[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
 fn native_copy_passes_add_two_commands_when_timed() -> Result {
-    const MOST: usize = pragma_rhi_vk::MAX_COMMANDS;
+    const MOST: usize = MAX_SUBMISSION_COMMANDS;
     let desc = DeviceDescriptor::default();
     let mut device =
         native_adapter()?.request_device_with_features(&desc, DeviceFeatures::PASS_TIMESTAMPS)?;
@@ -475,7 +475,10 @@ fn native_copy_passes_add_two_commands_when_timed() -> Result {
     let mut fits = |count: usize| -> std::result::Result<bool, RhiError> {
         match device.submit([copies(count)]) {
             Ok(index) => device.wait(index).map(|()| true),
-            Err(RhiError::Backend { .. }) => Ok(false),
+            Err(RhiError::LimitExceeded {
+                limit: "commands per submission",
+                ..
+            }) => Ok(false),
             Err(other) => Err(other),
         }
     };

@@ -444,6 +444,7 @@ impl Device {
             self.free(garbage);
         }
         self.retire_uploads();
+        self.sweep_frames()?;
         self.sweep_readbacks()
     }
 }

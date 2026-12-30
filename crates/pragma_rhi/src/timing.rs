@@ -283,21 +283,21 @@ pub(crate) struct Probe {
     /// The backend timestamp slot, when the submission is measured.
     pub(crate) slot: Option<usize>,
     /// The position of the caller's first buffer among the batches (after uploads).
-    #[cfg_attr(
-        not(feature = "native"),
-        expect(dead_code, reason = "the null backend writes no timestamps")
-    )]
     pub(crate) first: usize,
     /// Most passes the backend may time.
-    #[cfg_attr(
-        not(feature = "native"),
-        expect(dead_code, reason = "only the native backend needs the bound here")
-    )]
     pub(crate) max: u32,
     /// Out: passes the backend wrote timestamps for.
     pub(crate) timed: u32,
     pub(crate) record: Option<Duration>,
     pub(crate) queue: Option<Duration>,
+}
+
+impl Probe {
+    /// The timestamp commands of a submission with so many passes: two for each measured one.
+    pub(crate) fn commands(&self, passes: usize) -> usize {
+        let most = self.slot.map_or(0, |_| self.max as usize);
+        passes.min(most).saturating_mul(2)
+    }
 }
 
 /// A submission in progress, between validation and the backend.

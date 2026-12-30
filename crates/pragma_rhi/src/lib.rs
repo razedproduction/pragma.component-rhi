@@ -347,6 +347,7 @@ pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
     ShaderStages,
 };
+pub use submit::{MAX_SUBMISSION_COMMANDS, MAX_SUBMISSION_OFFSETS};
 pub use surface::{
     CompositeAlphaMode, PresentMode, Surface, SurfaceCapabilities, SurfaceConfiguration,
     SurfaceError, SurfaceFrame,
