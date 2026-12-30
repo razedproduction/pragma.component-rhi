@@ -26,12 +26,24 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
   `RhiError::OutOfMemory`, which tells this crate's limit from a refusal of the driver (DECISIONS #100).
 - `DeviceFeatures::READ_ONLY_DEPTH_ANY_TEXEL`: whether a shader may read every texel of a read-only
   depth attachment (DECISIONS #102).
+- `CommandEncoder::begin_copy_pass` with `CopyPass`, and `PassKind::Copy`: the time of copies and
+  clears, beside the passes in `PassTimes` (DECISIONS #109).
 - Shaders: single samples of 2D multisampled textures, color and depth; `SV_DepthLessEqual` and
   `SV_DepthGreaterEqual`; `UnpackHalf2x16` and `PackHalf2x16`; the number of layers or cubes from
   `GetDimensions` (DECISIONS #95 to #98).
 - Leaf: the parts behind these, among them `AdapterMemory`, `MemoryBudget`, `FormatSupport`,
   `Adapter::depth_clamp`, `with_memory_limit`, `read_only_depth_is_unwritten`, `without_store_none`,
   `Error::MemoryLimit`, `DepthAttachmentSpec::read_only` and `ViewKind::D2Multisampled`.
+
+### Changed (speed)
+
+- Native: a loop over an integer that provably ends runs without the counter that ends endless loops
+  (DECISIONS #105).
+- Native, on a device with `robustBufferAccess2`: no clamp of indices into a `StructuredBuffer`. A
+  read outside gives zero or a value of the bound range; it gave the last element (DECISIONS #106).
+- Native: passes and framebuffers are found with a cheaper hash.
+- Leaf: `BufferGuard`, `Guards`, `AdmittedModule::with_guards`, `Adapter::buffer_guard`,
+  `Adapter::guards` and `Device::guards`.
 
 ### Changed (gaps found by the renderer)
 
@@ -50,6 +62,8 @@ This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and li
 
 ### Fixed (gaps found by the renderer)
 
+- Native: `a != b` of floats is true if one is a NaN, and so is `!(a > b)` and its kind where the compiler
+  wrote it as one comparison; both were false (DECISIONS #107).
 - Native: a machine without a Vulkan driver gets an error that says so, no longer `Vulkan error -3`
   (DECISIONS #103).
 - Native: threads that make or drop instances, devices and surfaces take turns in the Vulkan loader,

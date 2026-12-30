@@ -20,17 +20,17 @@ pub(crate) struct NativeDevice {
     unreferenced: Arc<Mutex<Vec<u64>>>,
     /// Another guard than the device's own, to compare them.
     #[cfg(test)]
-    pub(super) guard: Option<vk::ImageLoadGuard>,
+    pub(super) guard: Option<vk::Guards>,
 }
 
 impl NativeDevice {
-    /// What admission writes for texel loads (DECISIONS.md #79).
-    pub(super) fn image_load_guard(&self) -> vk::ImageLoadGuard {
+    /// What admission leaves to the device (DECISIONS.md #79 and #106).
+    pub(super) fn guards(&self) -> vk::Guards {
         #[cfg(test)]
         if let Some(guard) = self.guard {
             return guard;
         }
-        self.device.image_load_guard()
+        self.device.guards()
     }
 
     pub(crate) fn new(device: vk::Device) -> Self {

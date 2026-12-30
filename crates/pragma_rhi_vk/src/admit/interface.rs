@@ -111,6 +111,7 @@ pub(super) fn reflect(
             words: Vec::new(),
             draw_parameters: false,
             robust_images: false,
+            robust_buffers: false,
             cube_arrays: false,
             name,
             stage,

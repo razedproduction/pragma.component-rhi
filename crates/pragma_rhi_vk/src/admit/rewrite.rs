@@ -28,17 +28,27 @@
 //!   subtracts a signed one from the size, whatever the coordinates are;
 //! - an array whose elements overlap, a constant vector that would need the same decomposition,
 //!   and a loop whose continuing block reads a value that a `continue` skipped, or discards,
-//!   are refused.
+//!   are refused;
+//! - `a != b` of floats, which is true for a NaN, becomes `!(a == b)`: naga writes the
+//!   ordered comparison, which is false for one (DECISIONS.md #107).
+//!
+//! A loop that [`loops`] does not prove to end gets a counter that ends it.
 //!
 //! An array in workgroup memory also gets a type of its own, so that [`super::finish`] can
 //! drop the layout decorations Vulkan refuses there.
 
+use std::collections::BTreeMap;
+
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal,
-    Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner, VectorSize,
+    LocalVariable, Module, Range, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner,
+    UnaryOperator, VectorSize,
 };
 
-use super::{ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection, refuse};
+use super::{
+    BufferGuard, Guards, ImageLoadGuard, MAX_EXPANDED, MAX_VARIABLE, MAX_VARIABLES, Rejection,
+    loops, refuse,
+};
 
 const INTERNAL: &str = "the module refers to something it does not contain";
 
@@ -125,7 +135,7 @@ fn check_depth_mode(module: &Module, entry: &naga::EntryPoint) -> Result<(), Rej
 pub(super) fn rewrite(
     module: &Module,
     info: &naga::valid::ModuleInfo,
-    guard: ImageLoadGuard,
+    guards: Guards,
 ) -> Result<Module, Rejection> {
     check_expansion(module)?;
     let mut memory = 0u32;
@@ -137,9 +147,24 @@ pub(super) fn rewrite(
         }
     }
     let mut whole_workgroup_array = false;
+    // Appended where the module has none, so the handles it knows keep their meaning.
+    let counter = out.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Scalar(naga::Scalar::U32),
+        },
+        Span::UNDEFINED,
+    );
     for (handle, function) in module.functions.iter() {
-        let new = Rewriter::new(module, function, &info[handle], guard, &mut memory)?
-            .run(&mut whole_workgroup_array)?;
+        let new = Rewriter::new(
+            module,
+            function,
+            &info[handle],
+            guards,
+            counter,
+            &mut memory,
+        )?
+        .run(&mut whole_workgroup_array)?;
         out.functions.append(new, Span::UNDEFINED);
     }
     for (index, entry) in out.entry_points.iter_mut().enumerate() {
@@ -147,7 +172,8 @@ pub(super) fn rewrite(
             module,
             &entry.function,
             info.get_entry_point(index),
-            guard,
+            guards,
+            counter,
             &mut memory,
         )?
         .run(&mut whole_workgroup_array)?;
@@ -449,9 +475,15 @@ struct Rewriter<'a> {
     magnitude: Handle<Expression>,
     infinity: Handle<Expression>,
     zero: Handle<Expression>,
-    guard: ImageLoadGuard,
+    guards: Guards,
     /// For loads whose level or sample the shader has to check, if there are any.
     levels: Option<LevelLiterals>,
+    /// The type of a loop's counter, and the counters: variables the function gets.
+    counter: Handle<Type>,
+    locals: Arena<LocalVariable>,
+    /// The numbers that clamps of buffer indices need. A literal may not be a part of what a
+    /// statement evaluates, so all stand before the first expression.
+    numbers: BTreeMap<u32, Expr>,
 }
 
 /// Level zero and a coordinate no image has, signed and unsigned.
@@ -467,7 +499,8 @@ impl<'a> Rewriter<'a> {
         module: &'a Module,
         old: &'a Function,
         info: &'a naga::valid::FunctionInfo,
-        guard: ImageLoadGuard,
+        guards: Guards,
+        counter: Handle<Type>,
         memory: &mut u32,
     ) -> Result<Self, Rejection> {
         for (_, var) in old.local_variables.iter() {
@@ -486,16 +519,15 @@ impl<'a> Rewriter<'a> {
                 | Expression::ImageLoad { sample: Some(index), .. }
                 if !is_zero(module, old, *index))
         };
-        let levels =
-            (guard == ImageLoadGuard::Device && old.expressions.iter().any(unknown)).then(|| {
-                LevelLiterals {
-                    zero: [literal(Literal::I32(0)), literal(Literal::U32(0))],
-                    outside: [
-                        literal(Literal::I32(i32::MAX)),
-                        literal(Literal::U32(i32::MAX.unsigned_abs())),
-                    ],
-                }
-            });
+        let levels = (guards.loads == ImageLoadGuard::Device
+            && old.expressions.iter().any(unknown))
+        .then(|| LevelLiterals {
+            zero: [literal(Literal::I32(0)), literal(Literal::U32(0))],
+            outside: [
+                literal(Literal::I32(i32::MAX)),
+                literal(Literal::U32(i32::MAX.unsigned_abs())),
+            ],
+        });
         Ok(Self {
             module,
             old,
@@ -509,12 +541,16 @@ impl<'a> Rewriter<'a> {
             magnitude,
             infinity,
             zero,
-            guard,
+            guards,
             levels,
+            counter,
+            locals: old.local_variables.clone(),
+            numbers: BTreeMap::new(),
         })
     }
 
     fn run(mut self, whole_workgroup_array: &mut bool) -> Result<Function, Rejection> {
+        self.add_numbers();
         for (_, expr) in self.old.expressions.iter() {
             let before = self.new.len();
             let expr = self.expression(expr, whole_workgroup_array)?;
@@ -527,16 +563,17 @@ impl<'a> Rewriter<'a> {
             self.places.push(Place { first, at });
             self.operands.push(core::mem::take(&mut self.read));
         }
-        let mut locals = self.old.local_variables.clone();
+        let mut locals = core::mem::take(&mut self.locals);
         for (_, var) in locals.iter_mut() {
             var.init = self.option(var.init)?;
         }
+        self.locals = locals;
         let body = self.block(&self.old.body, whole_workgroup_array)?;
         Ok(Function {
             name: self.old.name.clone(),
             arguments: self.old.arguments.clone(),
             result: self.old.result.clone(),
-            local_variables: locals,
+            local_variables: self.locals,
             expressions: self.new,
             named_expressions: Default::default(),
             body,
@@ -653,6 +690,99 @@ impl<'a> Rewriter<'a> {
             kind: ScalarKind::Sint,
             convert: None,
         })
+    }
+
+    /// The same bits as an unsigned integer.
+    fn unsigned(&mut self, expr: Expr) -> Expr {
+        self.add(Expression::As {
+            expr,
+            kind: ScalarKind::Uint,
+            convert: None,
+        })
+    }
+
+    /// The number of elements behind a pointer into a buffer, if an index has to be clamped
+    /// here: naga's writer clamps none where the device checks some. What the device checks is
+    /// the range of the descriptor, so not the end of an array of fixed length, nor of a vector
+    /// or a matrix; and an atomic outside of the range returns poison, so nothing writable.
+    fn unguarded(&self, base: Expr) -> Option<ArraySize> {
+        if self.guards.buffers != BufferGuard::Device {
+            return None;
+        }
+        let fixed = |n: u32| core::num::NonZeroU32::new(n).map(ArraySize::Constant);
+        let (space, length) = match *self.type_of(base) {
+            TypeInner::Pointer { base, space } => {
+                let length = match self.module.types.get_handle(base).ok()?.inner {
+                    TypeInner::Array { size, .. } => Some(size),
+                    TypeInner::Vector { size, .. } => fixed(size as u32),
+                    TypeInner::Matrix { columns, .. } => fixed(columns as u32),
+                    _ => None,
+                };
+                (space, length?)
+            }
+            TypeInner::ValuePointer {
+                size: Some(size),
+                space,
+                ..
+            } => (space, fixed(size as u32)?),
+            _ => return None,
+        };
+        let read_only = AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD,
+        };
+        match (space, length) {
+            (space, ArraySize::Dynamic) if space == read_only => None,
+            (AddressSpace::Storage { .. } | AddressSpace::Uniform, length) => Some(length),
+            _ => None,
+        }
+    }
+
+    /// `index` or the last one. No array is empty: a bound range holds an element.
+    fn within(&mut self, base: Expr, index: Expr, length: ArraySize) -> Result<Expr, Rejection> {
+        let last = match length {
+            ArraySize::Constant(length) => self.number(length.get().saturating_sub(1))?,
+            _ => {
+                let length = self.add(Expression::ArrayLength(base));
+                let one = self.number(1)?;
+                self.binary(BinaryOperator::Subtract, length, one)
+            }
+        };
+        Ok(self.add(Expression::Math {
+            fun: naga::MathFunction::Min,
+            arg: index,
+            arg1: Some(last),
+            arg2: None,
+            arg3: None,
+        }))
+    }
+
+    /// Adds every number [`Self::within`] and its callers will ask for.
+    fn add_numbers(&mut self) {
+        for (_, expr) in self.old.expressions.iter() {
+            let (base, index) = match *expr {
+                Expression::Access { base, .. } => (base, None),
+                Expression::AccessIndex { base, index } => (base, Some(index)),
+                _ => continue,
+            };
+            let numbers = match (self.unguarded(base), index) {
+                (Some(ArraySize::Constant(length)), None) => {
+                    [Some(length.get().saturating_sub(1)), None]
+                }
+                (Some(ArraySize::Dynamic), index) => [Some(1), index],
+                _ => continue,
+            };
+            for number in numbers.into_iter().flatten() {
+                if !self.numbers.contains_key(&number) {
+                    let literal = self.add(Expression::Literal(Literal::U32(number)));
+                    self.numbers.insert(number, literal);
+                }
+            }
+        }
+    }
+
+    fn number(&self, number: u32) -> Result<Expr, Rejection> {
+        let found = self.numbers.get(&number).copied();
+        found.map_or_else(|| refuse("validation", INTERNAL), Ok)
     }
 
     /// The coordinate and the level or sample of a load where the device checks the coordinate
@@ -805,14 +935,37 @@ impl<'a> Rewriter<'a> {
                     components: parts,
                 }
             }
-            E::Access { base, index } => E::Access {
-                base: self.at(base)?,
-                index: self.at(index)?,
-            },
-            E::AccessIndex { base, index } => E::AccessIndex {
-                base: self.at(base)?,
-                index,
-            },
+            E::Access { base, index } => {
+                let length = self.unguarded(base);
+                let (base, new) = (self.at(base)?, self.at(index)?);
+                E::Access {
+                    base,
+                    index: match length {
+                        Some(length) => {
+                            // A negative index is a large unsigned one.
+                            let sint = self.type_of(index).scalar_kind() == Some(ScalarKind::Sint);
+                            let new = if sint { self.unsigned(new) } else { new };
+                            self.within(base, new, length)?
+                        }
+                        None => new,
+                    },
+                }
+            }
+            E::AccessIndex { base, index } => {
+                let length = self.unguarded(base);
+                let base = self.at(base)?;
+                match length {
+                    // The validator checked it against every fixed length.
+                    Some(length @ ArraySize::Dynamic) => {
+                        let index = self.number(index)?;
+                        E::Access {
+                            base,
+                            index: self.within(base, index, length)?,
+                        }
+                    }
+                    _ => E::AccessIndex { base, index },
+                }
+            }
             E::Splat { size, value } => E::Splat {
                 size,
                 value: self.at(value)?,
@@ -904,7 +1057,7 @@ impl<'a> Rewriter<'a> {
                     new_coordinate = at;
                     new_sample = Some(sample);
                 }
-                if self.guard == ImageLoadGuard::Clamp {
+                if self.guards.loads == ImageLoadGuard::Clamp {
                     new_coordinate = self.signed(coordinate, new_coordinate);
                     if let (Some(old), Some(new)) = (level, new_level) {
                         new_level = Some(self.signed(old, new));
@@ -958,6 +1111,13 @@ impl<'a> Rewriter<'a> {
                     let size = vector_size(self.type_of(right));
                     let mask = self.splat(self.shift_mask, size);
                     count = self.binary(BinaryOperator::And, count, mask);
+                }
+                let float = self.type_of(left).scalar_kind() == Some(ScalarKind::Float);
+                if op == BinaryOperator::NotEqual && float {
+                    return Ok(E::Unary {
+                        op: UnaryOperator::LogicalNot,
+                        expr: self.binary(BinaryOperator::Equal, value, count),
+                    });
                 }
                 E::Binary {
                     op,
@@ -1030,6 +1190,52 @@ impl<'a> Rewriter<'a> {
             out.push(self.statement(statement, whole)?, Span::UNDEFINED);
         }
         Ok(out)
+    }
+
+    /// What a loop that may not end does first in every turn: it leaves after 2^64 of them. Two
+    /// variables, since there are no integers of 64 bits; downwards from the largest, because a
+    /// driver hung on the other direction (gfx-rs/wgpu#7319). An endless loop is no valid
+    /// SPIR-V, and a compiler that assumes there is none may drop the checks before it.
+    fn count(&mut self) -> Block {
+        let max = self.add(Expression::Literal(Literal::U32(u32::MAX)));
+        let [zero, one] = [0, 1].map(|n| self.add(Expression::Literal(Literal::U32(n))));
+        let [high, low] = [(), ()].map(|()| {
+            let var = LocalVariable {
+                name: None,
+                ty: self.counter,
+                init: Some(max),
+            };
+            let var = self.locals.append(var, Span::UNDEFINED);
+            self.add(Expression::LocalVariable(var))
+        });
+        let before = self.new.len();
+        let [high_now, low_now] = [high, low].map(|pointer| self.add(Expression::Load { pointer }));
+        let high_done = self.binary(BinaryOperator::Equal, high_now, zero);
+        let low_done = self.binary(BinaryOperator::Equal, low_now, zero);
+        let done = self.binary(BinaryOperator::LogicalAnd, high_done, low_done);
+        let borrow = self.add(Expression::Select {
+            condition: low_done,
+            accept: one,
+            reject: zero,
+        });
+        let high_next = self.binary(BinaryOperator::Subtract, high_now, borrow);
+        let low_next = self.binary(BinaryOperator::Subtract, low_now, one);
+        Block::from_vec(vec![
+            Statement::Emit(self.new.range_from(before)),
+            Statement::If {
+                condition: done,
+                accept: Block::from_vec(vec![Statement::Break]),
+                reject: Block::new(),
+            },
+            Statement::Store {
+                pointer: high,
+                value: high_next,
+            },
+            Statement::Store {
+                pointer: low,
+                value: low_next,
+            },
+        ])
     }
 
     fn statement(
@@ -1106,8 +1312,13 @@ impl<'a> Rewriter<'a> {
                         "a discard in the part of a loop that leads back to its start",
                     );
                 }
-                let new = self.block(body, whole)?;
+                let mut new = self.block(body, whole)?;
                 self.mark_skipped(body);
+                if !loops::ends(self.module, self.old, body, continuing) {
+                    let mut all = self.count();
+                    all.append(&mut new);
+                    new = all;
+                }
                 S::Loop {
                     body: new,
                     continuing: self.block(continuing, whole)?,
@@ -1231,7 +1442,7 @@ fn kills(statement: &Statement) -> bool {
 }
 
 /// Whether a statement may continue the loop it is directly in.
-fn continues(statement: &Statement) -> bool {
+pub(super) fn continues(statement: &Statement) -> bool {
     let mut pending = vec![statement];
     while let Some(statement) = pending.pop() {
         match statement {

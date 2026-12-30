@@ -480,6 +480,8 @@ fn translate(words: &[u32]) -> Result<Read, RhiError> {
     };
     let stripped = screen::without_draw_parameters(words);
     let words = stripped.as_deref().unwrap_or(words);
+    let compared = screen::ordered_comparisons(words);
+    let words = compared.as_deref().unwrap_or(words);
     let mut module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
         .parse()
         .map_err(|err| match err {

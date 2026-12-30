@@ -3050,6 +3050,106 @@ buffers; whether the renderer makes that many while it streams, and its number o
 Not tried on the card: the budget with a game in full screen beside it, a refusal of the driver itself
 (`limit: None`), and whether frames stall between `available()` and the limit.
 
+### Speed: review — 2026-12-29
+
+- Range `f9954b7..HEAD` on `claude/inspiring-mccarthy-k9z8i0`, pushed, no PR. The owner's order: as fast as possible with equal
+  pictures and equal safety. Decisions #104 to #107, #108 as a rejected one, and #89 amended. Search, times and what was dropped are in
+  [speed.md](speed.md).
+
+#### API impact
+
+Additive, in the leaf alone: `BufferGuard`, `Guards`, `AdmittedModule::with_guards`, `Adapter::{buffer_guard, guards}`,
+`Device::guards`. `cargo semver-checks` against `f9954b7` finds no break. No new unsafe, no new dependency.
+What behaves differently: a read outside a read-only buffer gives zero or a value of the bound range (#106), and comparisons with a NaN are
+right (#107).
+
+#### What was built, how it is tested, and what lavapipe cannot prove
+
+| Item | Tests | Not proven here |
+|---|---|---|
+| #105 loops that provably end are not counted | for each condition of the proof a loop that breaks it; each condition taken out fails a test | nothing: measured on the GTX 650 |
+| #106 the device checks indices into read-only buffers | `no_guard_reads_another_range_of_a_buffer`, a refusal where the device does not check | nothing: ran and measured on the GTX 650 |
+| #107 comparisons with a NaN | `native_compares_with_a_nan`, all twelve, exchanged by an optimizer or not | what each driver does with a NaN it makes itself |
+| hash of passes | the suites that draw | |
+
+#### Checks
+
+- fmt, clippy, 469 tests of the workspace with `spirv-val` on every module they admit, Null alone, doctests, rustdoc,
+  Rust 1.88, the audit against the `layers.toml` of `f9954b7`, 20,000 mutants of shaders: none panics uncaught, none is invalid.
+- All 1,775 entry points of the renderer, its examples and tests are valid for `spirv-val`.
+- `native_tests.py` on lavapipe under synchronization validation, also `--staged`: silent but for `textures` and `depth-stored`, as before, with the
+  layer 1.3.275 of this container.
+- Pictures of `relief`, `court`, `lamps`, `statues`, `moonlight` are equal byte for byte to those from before #107.
+- Bench gate against `f9954b7`, three rounds: all within the limits.
+- Hosted CI: green on the last code, `4032fad` (run 52461883097); what follows it changes this document and removes the trigger for this branch.
+  The longest job is still Miri, 567 s. It does not grow: it runs the same 68 tests as on `f9954b7`, and the hosted runners differ by a factor
+  of two (307 s there, 539 s for the same tests the hour before). Three new tests of safe code run in every other job but not in it.
+
+#### Gaps
+
+- The clamps before floats become integers still cost 1.6 to 2.1 ms with all effects. A proof does not reach them (#108): it is for the renderer's shaders.
+- `instances_of_several_threads` crashed here 3 times in about 500 runs, **with the validation layer 1.3.275 alone**: the dump of
+  one shows the layer's own table of devices, read in `vkCreateBuffer` while other threads destroy theirs. Without the layer 40 runs passed. The runner may
+  use that layer, so the suite `leaf` can fail there once in a while for that reason. The test stays as it is (#89).
+- Slang's own words draw a wrong picture on the GTX 650, ours do not. Not explained, and nobody ships them.
+- `late-wait` has no time: it needs a window. It was dropped with the other switches; the finding stays in `speed.md`.
+
+#### Open questions
+
+- For the owner: `Rg11b10Ufloat` and `Rgb10a2Unorm`, which change pictures (`speed.md`, "Formats").
+- For the renderer: integers for the viewport in its uniform buffer, and no integers made from texels in the filters.
+
+#### Commands for the GTX 650
+
+```powershell
+git fetch origin claude/inspiring-mccarthy-k9z8i0; git switch claude/inspiring-mccarthy-k9z8i0; git pull --ff-only
+```
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1
+```
+
+```powershell
+cargo test -p pragma_rhi_vk --lib -- --ignored --nocapture no_guard_reads
+```
+
+### Times of copies: review — 2026-12-29
+
+Asked for by the renderer, which begins to copy parts of depth textures in each frame.
+
+- [x] `CommandEncoder::begin_copy_pass`, `CopyPass`, `PassKind::Copy` (#109). Additive.
+- [x] Null and native run the same checks in `tests/timing.rs`: kinds and positions among render and
+  compute passes in two command buffers after an upload; room for 8, 7, 2 and 1 of 8 passes; equal
+  results and errors with and without a copy pass, with and without `end`; loss of the device with a report
+  outstanding, then a new device.
+- [x] Native, with synchronization validation silent: every timed pass is `Measured`, copies that move
+  something are not zero, and nothing is measured without the feature.
+- [x] `native_copy_passes_add_two_commands_when_timed`: at the 262,144 commands that a submission
+  holds, three copy passes add none without timing, and four, no less and no more, where two of them
+  are timed.
+- [x] `frame_allocations`: a copy pass allocates nothing in a warm frame, timed or not.
+
+**Gaps.** lavapipe runs on the processor: its times prove that the queries are written and read, not
+what a copy or a change of layout costs on a card. Whether the driver of the GTX 650 writes the second
+timestamp only after the copy is what the last command below shows by its numbers.
+
+**What the renderer does.** Copies go through `encoder.begin_copy_pass()` instead of the encoder. The
+pass shows up in `PassTimes::passes` and moves the positions of the passes after it by one, and
+`max_passes` has to have room for it. Code that matches `PassKind` already has an arm for others.
+
+**Acceptance on the GTX 650**, in PowerShell:
+
+```powershell
+$env:VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation"
+cargo test -p pragma_rhi --all-features --test timing -- --include-ignored --test-threads=1
+Remove-Item Env:VK_INSTANCE_LAYERS
+cargo test --release -p pragma_rhi --all-features --test timing -- --ignored --nocapture native_measures_copy_passes
+```
+
+The second prints the times of render, copy (a quarter of a 256² depth texture, 1 MiB from buffer to
+buffer and a clear of 1 MiB), compute (empty) and copy (empty), for each number of passes with room.
+The copy should stand out from the empty ones.
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were

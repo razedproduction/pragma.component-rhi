@@ -527,10 +527,30 @@ and `f32tof16`, which need 16-bit types. lavapipe on a processor without F16C
 crashes on the former (#99). `GetDimensions` gives the layers of a 2D array and the
 cubes of an array of cubes, of the view and not of the texture.
 
-**What becomes defined.** An index out of range is clamped to the last element; a texel outside
+**What becomes defined.** An index out of range is clamped to the last element,
+but for read-only storage buffers (below); a texel outside
 an image is not written, and reads what the table below says; a shift count is taken modulo 32; `x / 0` is `x` and
 `x % 0` is 0; `MIN / -1` is `MIN` and `MIN % -1` is 0; a float out of range becomes the largest
-or smallest integer a float holds exactly, and a NaN becomes 0; workgroup memory starts as zero.
+or smallest integer a float holds exactly, and a NaN becomes 0; a comparison with a NaN is
+false, and `!=` and a negated comparison are true (#107); workgroup memory starts as zero.
+
+**Loops** (#105). A loop that never ends is undefined, so each one that may not gets a counter that
+leaves it after 2^64 turns. It costs time in every turn. `for (uint i = a; i < b; ++i)`
+needs none, if the loop writes neither `i` nor `b`, and `b` is no element of a storage buffer read in the condition.
+With `i <= b` the bound must be a constant, or `min(b, constant)`. A `while` over floats and a condition
+`i < n && other` are counted: write the second test as an `if (!other) break;` in the body. `cargo run -p
+pragma_rhi_vk --example shader_census -- FILES` counts the loops of each entry point, and those with a counter.
+
+**A float becomes an integer.** The conversion is undefined for a NaN and for what the integer lacks, so a test and a clamp
+stand before each one. Both are cheap once and not in a filter over the whole screen: in the renderer's scenes the clamps were 1.6 to 2.1 of 60 ms on
+the GTX 650. So convert outside of loops, keep a size in a uniform buffer as an integer rather than a float, and read a number packed
+into a texture without going through an integer where that is possible. To leave the guards out where a proof allows it was tried and
+does not pay (#108).
+
+**Reads outside a read-only storage buffer** (#106). Where the adapter has `robustBufferAccess2`, the
+device checks an index into a runtime-sized array (`StructuredBuffer`), and the read gives zero or a
+value of the bound range. Elsewhere the shader clamps it to the last element. A range of the same buffer that
+the group does not name is never read. `Adapter::buffer_guard` of the leaf tells which one it is.
 
 **Texel loads outside an image** (#79). The admission writes one of three guards;
 `Adapter::image_load_guard` of the leaf tells which one fits the adapter.
@@ -769,7 +789,7 @@ Decisions #47 and #62 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
 requests timestamp queries; Null accepts it, and native adapters advertise it
 when their queue writes timestamps. `Device::enable_pass_timing` allocates a fixed ring of report
 slots. Each later submission that finds a free slot records the
-open frame, every render and compute pass by command buffer and position,
+open frame, every render, compute and copy pass by command buffer and position,
 and CPU phases: validation and translation, backend execution, backend
 recording and the queue call alone. The native provider writes a pair of timestamps around each of
 the first `max_passes` passes of the caller's buffers (never uploads) into a ring of query pools
@@ -789,6 +809,22 @@ pair or an interval that is reversed or longer than half the 36-bit range that V
 guarantees where a queue has timestamps at all. Intervals are taken modulo 2^36, so bits above the
 valid ones do not matter. Null never synthesizes a zero. The clock is read only
 while timing is on.
+
+**A copy pass** (#109) gives copies a time: `CommandEncoder::begin_copy_pass` returns a `CopyPass`
+with the five copies and clears of the encoder, and the report lists it as `PassKind::Copy` where it
+was recorded. It counts against `max_passes` as any pass does. It is a measure and not a barrier or a
+rule: Vulkan knows no such pass, and the copies are the same without one. In a command buffer it is
+one entry ahead of its copies with their number, so none can stay open; native
+records two timestamps for it where it is timed and nothing where it is not. Copies outside one are in
+no report. Passes, too, are timed from outside (`vkCmdWriteTimestamp` ahead of the render pass and
+after it), so a queue that times the ones times the others, and `TimestampSupport` answers for both.
+
+**What a time contains.** Both timestamps of any pass are written when all work before them is done
+(#80). Between the two are the work, the barrier before each copy, dispatch and render pass, the
+changes of layout of the textures they use, and the zeroing of what is read or written in part and was
+never written. A copy from a depth texture that was just drawn thus contains the end of that texture's
+compression, where the hardware has one. The change of layout after the copy is made by the next pass
+that uses the texture and counts there, or nowhere if that is not timed.
 
 `Device::memory_report` returns the bytes and number of the device's allocations, one for each
 buffer and texture. It is `None` on Null, which keeps `allocated_bytes`. What the driver allocates

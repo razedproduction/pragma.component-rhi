@@ -11,16 +11,16 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pragma_rhi_vk::ImageLoadGuard;
+use pragma_rhi_vk::{BufferGuard, Guards, ImageLoadGuard};
 
 use super::{NativeShader, native_shader};
 use crate::RhiError;
 use crate::shader::{ShaderSource, parse};
 
-const GUARDS: [ImageLoadGuard; 3] = [
-    ImageLoadGuard::Device,
-    ImageLoadGuard::Clamp,
-    ImageLoadGuard::Zero,
+const GUARDS: [Guards; 3] = [
+    Guards::new(ImageLoadGuard::Device, BufferGuard::Device),
+    Guards::new(ImageLoadGuard::Clamp, BufferGuard::Clamp),
+    Guards::new(ImageLoadGuard::Zero, BufferGuard::Device),
 ];
 
 const SEEDS: [&[u8]; 25] = [
@@ -117,7 +117,7 @@ struct Counts {
 }
 
 /// The emitted modules of a mutant, if it was admitted.
-fn admit(words: &[u32], counts: &Counts, guard: ImageLoadGuard) -> Vec<Vec<u32>> {
+fn admit(words: &[u32], counts: &Counts, guard: Guards) -> Vec<Vec<u32>> {
     let source = ShaderSource::SpirV(words);
     let result = parse(source, true)
         .and_then(|parsed| native_shader(source, parsed.module.as_deref().ok(), guard));

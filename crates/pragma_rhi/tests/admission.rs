@@ -20,6 +20,7 @@ const FORWARD: &[u8] = include_bytes!("shaders/forward.spv");
 const OUTLINE: &[u8] = include_bytes!("shaders/outline.spv");
 const MASK: &[u8] = include_bytes!("shaders/mask.spv");
 const EDGE: &[u8] = include_bytes!("shaders/edge.spv");
+const NAN: &[u8] = include_bytes!("shaders/nan.spv");
 const MEMORY: &[u8] = include_bytes!("shaders/memory.spv");
 /// A construct of `refused.slang` or a texture kind of `kinds.slang`, one entry point each.
 macro_rules! shaders {
@@ -321,7 +322,8 @@ const RESULTS: usize = 16;
 
 /// What `edge.slang` must compute: shift counts taken modulo 32, `x / 0 = x`, `x % 0 = 0`,
 /// `MIN / -1 = MIN`, conversions clamped to the largest float in range with NaN as zero, and
-/// indices clamped to the last element.
+/// indices clamped to the last element. The last result also reads a read-only buffer outside of
+/// its range, where a device that checks by itself gives something else: see [`stays_in_range`].
 fn oracle(rows: &[[u32; 4]], at: usize) -> [u32; RESULTS] {
     let [a, b, f, index] = rows[at];
     let f = f32::from_bits(f);
@@ -346,6 +348,96 @@ fn oracle(rows: &[[u32; 4]], at: usize) -> [u32; RESULTS] {
         204,
         (last + 1) ^ rows[(index as usize).min(rows.len() - 1)][0],
     ]
+}
+
+/// What `nan.slang` must compute: a comparison with a NaN is false, `!=` is true. With `exchanged`
+/// each is the other kind of SPIR-V, whose result differs for a NaN alone.
+fn comparisons(a: f32, b: f32, exchanged: bool) -> u32 {
+    let nan = (a.is_nan() || b.is_nan()) && exchanged;
+    let differ = (a != b) != nan;
+    let ordered = [a < b, a > b, a <= b, a >= b].map(|on| on != nan);
+    [differ, (a == b) != nan]
+        .into_iter()
+        .chain(ordered)
+        .chain(ordered.map(|on| !on))
+        .chain([differ, false, differ, differ])
+        .enumerate()
+        .fold(u32::from(differ) << 19, |bits, (n, on)| {
+            bits | u32::from(on) << n
+        })
+}
+
+/// Every comparison of floats in SPIR-V as its other kind: ordered or not (opcodes 180 to 191).
+fn exchange(code: &[u8]) -> Vec<u8> {
+    let mut code = code.to_vec();
+    let mut at = 20;
+    while at < code.len() {
+        if (180..=191).contains(&code[at]) && code[at + 1] == 0 {
+            code[at] ^= 1;
+        }
+        at += 4 * usize::from(u16::from_le_bytes([code[at + 2], code[at + 3]]));
+    }
+    code
+}
+
+/// DECISIONS.md #107: naga reads and writes every comparison of floats as an ordered one.
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_compares_with_a_nan() -> Result {
+    let mut d = device(Provider::Native)?;
+    let reals = [
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7f80_0001),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -1.5,
+        -0.0,
+        0.0,
+        1.0,
+    ];
+    let rows: Vec<[f32; 2]> = reals.iter().flat_map(|a| reals.map(|b| [*a, b])).collect();
+    let bits: Vec<u32> = rows.as_flattened().iter().map(|f| f.to_bits()).collect();
+    let input = buffer(&mut d, BufferUsages::STORAGE, &le(&bits))?;
+    let size = rows.len() * 4;
+    let output = buffer(&mut d, BufferUsages::STORAGE, &vec![0xcd; size])?;
+    let (layout, bound) = group(
+        &mut d,
+        ShaderStages::COMPUTE,
+        &[
+            (storage(true), whole(input)),
+            (storage(false), whole(output)),
+        ],
+    )?;
+    for (code, exchanged) in [(NAN.to_vec(), false), (exchange(NAN), true)] {
+        let shader = module(&mut d, &code)?;
+        let pipeline = compute(&mut d, shader, "nan", layout)?;
+        dispatch(&mut d, pipeline, bound, [rows.len() as u32, 1, 1])?;
+        let got = words(&d.read_buffer(output, 0, size as u64)?);
+        let wrong: Vec<String> = rows
+            .iter()
+            .zip(&got)
+            .filter_map(|([a, b], found)| {
+                let expected = comparisons(*a, *b, exchanged);
+                (*found != expected).then(|| format!("{a} {b}: {found:#x}, not {expected:#x}"))
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{exchanged}, {} wrong: {wrong:#?}",
+            wrong.len()
+        );
+    }
+    Ok(())
+}
+
+/// Whether the last result is right for an index outside of the buffer: zero or a value of the
+/// bound range was read (DECISIONS.md #106).
+fn stays_in_range(rows: &[[u32; 4]], at: usize, found: u32) -> bool {
+    let index = rows[at][3];
+    let read = found ^ (index.min(3) + 1);
+    index as usize >= rows.len() && (read == 0 || rows.iter().any(|row| row[0] == read))
 }
 
 #[test]
@@ -417,7 +509,8 @@ fn native_defines_the_undefined() -> Result {
     for (at, row) in rows.iter().enumerate() {
         for (n, expected) in oracle(&rows, at).into_iter().enumerate() {
             let found = got[at * RESULTS + n];
-            if found != expected {
+            let last = n + 1 == RESULTS;
+            if found != expected && !(last && stays_in_range(&rows, at, found)) {
                 wrong.push(format!(
                     "result {n} of {row:x?}: {found:#x}, not {expected:#x}"
                 ));

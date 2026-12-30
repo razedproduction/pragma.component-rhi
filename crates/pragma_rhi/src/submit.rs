@@ -365,6 +365,7 @@ impl<'d> Ctx<'d> {
                     size: *size,
                 })
             }
+            Command::CopyPass(count) => Ok(Op::CopyPass(*count)),
             Command::RenderPass(pass) => {
                 let pass = self.render_pass(site, pass)?;
                 let index = u32::try_from(passes.len())

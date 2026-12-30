@@ -6,7 +6,7 @@ use super::dispatch::{Bound, BoundSets, Command, Table};
 use super::jobs::{self, Build, Made, PipelineJob};
 use super::lifetime::{Kind, Life};
 use super::texture::{self, Compare, Recorder, TexelFormat, ViewKind};
-use super::{Device, Error, IdMap, NEXT, next_id};
+use super::{Device, Error, IdMap, KeyMap, NEXT, next_id};
 use crate::admit::StageModule;
 use crate::registry::{Access, ModuleStage, Scalar};
 use ash::vk;
@@ -586,8 +586,8 @@ pub(super) struct DrawClamp {
 pub(super) struct State {
     pipelines: IdMap<Pipeline>,
     pipeline_keys: HashMap<Arc<PipelineKey>, u64>,
-    passes: HashMap<PassKey, Cached<vk::RenderPass>>,
-    frames: HashMap<FrameKey, Cached<vk::Framebuffer>>,
+    passes: KeyMap<PassKey, Cached<vk::RenderPass>>,
+    frames: KeyMap<FrameKey, Cached<vk::Framebuffer>>,
     /// Pass descriptions of the recorded stream.
     pub(super) specs: Vec<PassSpec>,
     pub(super) plan: Plan,
@@ -2664,6 +2664,120 @@ mod tests {
             } else {
                 assert!(matches!(pipeline, Err(Error::Unavailable)));
                 assert!(matches!(view, Err(Error::Unavailable)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A read past the bound range of a read-only buffer gives zero or a word of the range where the
+    /// device checks, and the last element where the shader does: never the neighbour's range of the buffer
+    /// (DECISIONS.md #106).
+    #[test]
+    #[ignore = "Vulkan hardware"]
+    fn no_guard_reads_another_range_of_a_buffer() -> Result<(), Error> {
+        use crate::{
+            AdmittedModule, BufferGuard, BufferKind, BufferUse, GroupEntry, Guards, LayoutBinding,
+            Stages,
+        };
+        // The indices come from a buffer, so that no compiler knows them.
+        let source = "struct Wide { a: vec4u, b: array<u32, 4> }
+             @group(0) @binding(0) var<storage, read> range: array<u32>;
+             @group(0) @binding(1) var<storage, read> wide: array<Wide>;
+             @group(0) @binding(2) var<storage, read_write> o: array<vec4u, 8>;
+             @compute @workgroup_size(8) fn main(@builtin(local_invocation_index) n: u32) {
+                 let i = o[n].x;
+                 o[n] = vec4u(range[i], wide[i].a.y, wide[i].b[i], wide[0].b[i]);
+             }";
+        let source = naga::front::wgsl::parse_str(source).map_err(|_| Error::Invalid)?;
+        let mut d = device()?;
+        println!("the device's own guard: {:?}", d.guards());
+        let entries = [0, 1, 2].map(|binding| {
+            let stages = Stages::new(true, false, false);
+            LayoutBinding::new(binding, BufferKind::Storage, false, stages)
+        });
+        let set = d.create_set_layout(&entries)?;
+        let layout = d.create_pipeline_layout(&[set])?;
+        let loads = d.image_load_guard();
+        let kernel = |d: &mut Device, buffers| {
+            let module = AdmittedModule::with_guards(&source, Guards::new(loads, buffers));
+            let module = module.map_err(|_| Error::Invalid)?;
+            let stage = module.entry(ModuleStage::Compute, "main");
+            d.create_compute_pipeline(layout, stage.ok_or(Error::Invalid)?)
+        };
+        // Code that leaves the check to the device is refused where that does not check.
+        let checks = std::mem::replace(&mut d.adapter.robust_buffers, false);
+        assert_eq!(d.guards().buffers, BufferGuard::Clamp);
+        let refused = kernel(&mut d, BufferGuard::Device);
+        assert!(matches!(refused, Err(Error::Unavailable)));
+        d.adapter.robust_buffers = checks;
+
+        // 256 bytes that are bound, in the middle of a buffer full of another's.
+        const NEIGHBOUR: u32 = 0xdead_beef;
+        let words: Vec<u32> = (0..64 * 3)
+            .map(|n| match n {
+                64..128 => n - 64 + 1000,
+                _ => NEIGHBOUR,
+            })
+            .collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let shared = d.allocate_buffer(768, BufferUse::new(true, false, false))?;
+        d.write(shared, 0, &bytes)?;
+        let probes = [0, 1, 3, 7, 8, 64, 1 << 30, u32::MAX];
+        let mut next = 1;
+        for guard in [BufferGuard::Clamp, BufferGuard::Device] {
+            if guard == BufferGuard::Device && !checks {
+                continue;
+            }
+            let kernel = kernel(&mut d, guard)?;
+            let out = d.allocate_buffer(128, BufferUse::new(true, false, false))?;
+            let input: Vec<u8> = probes
+                .iter()
+                .flat_map(|i| [*i, 0, 0, 0])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            d.write(out, 0, &input)?;
+            let group = d.create_bind_group(
+                set,
+                &[
+                    GroupEntry::new(0, shared, 256, 256),
+                    GroupEntry::new(1, shared, 256, 256),
+                    GroupEntry::new(2, out, 0, 128),
+                ],
+            )?;
+            d.record(Command::Pipeline(kernel))?;
+            d.record_group(0, group, &[])?;
+            d.record(Command::Dispatch([1, 1, 1]))?;
+            d.submit_recorded(next)?;
+            next += 1;
+            let found = d.read(out, 0, 128)?;
+            let found: Vec<u32> = found
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            for (index, found) in probes.iter().zip(found.as_chunks::<4>().0) {
+                // Elements of one word, and of eight.
+                let at = |word: u32| 1000 + word;
+                let (one, wide, inner) = ((*index).min(63), (*index).min(7), (*index).min(3));
+                let expected = [
+                    (64, at(one)),
+                    (8, at(wide * 8 + 1)),
+                    // Within an element the shader clamps, whoever checks the element.
+                    (8, at(wide * 8 + 4 + inner)),
+                    (u32::MAX, at(4 + inner)),
+                ];
+                for (found, (length, clamped)) in found.iter().zip(expected) {
+                    // An address may wrap at 2^32 before the device checks it, which lavapipe's
+                    // does: then another word of the range is read.
+                    let bare = guard == BufferGuard::Device && *index >= length;
+                    let right = match length {
+                        u32::MAX => *found == clamped,
+                        _ if bare => *found == 0 || (1000..1064).contains(found),
+                        _ => *found == clamped,
+                    };
+                    assert!(right, "{guard:?} at {index}: {found}, not {clamped}");
+                }
             }
         }
         Ok(())

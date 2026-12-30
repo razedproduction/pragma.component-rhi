@@ -209,6 +209,78 @@ pub(crate) fn without_draw_parameters(words: &[u32]) -> Option<Vec<u32>> {
     }
 }
 
+/// The words with each comparison of floats that says otherwise for a NaN than naga's reader takes
+/// it to, put together from those it reads right; `None` if there is none (DECISIONS.md #107).
+///
+/// naga has one of each kind: `!=` is true for a NaN, all others are false. So an unordered
+/// comparison is the negation of the opposite ordered one, and `OpFOrdNotEqual` is "less or greater",
+/// `OpFUnordEqual` neither of them.
+/// `OpFUnordNotEqual` stays. Takes words that passed [`structure`].
+pub(crate) fn ordered_comparisons(words: &[u32]) -> Option<Vec<u32>> {
+    const LOGICAL_EQUAL: u16 = 164;
+    const LOGICAL_NOT_EQUAL: u16 = 165;
+    const LOGICAL_NOT: u16 = 168;
+    const LESS: u16 = 184;
+    const GREATER: u16 = 186;
+    const LESS_EQUAL: u16 = 188;
+    const GREATER_EQUAL: u16 = 190;
+    const UNORDERED_EQUAL: u16 = 181;
+    const ORDERED_NOT_EQUAL: u16 = 182;
+    let opposite = |opcode| match opcode {
+        185 => Some(GREATER_EQUAL),
+        187 => Some(LESS_EQUAL),
+        189 => Some(GREATER),
+        191 => Some(LESS),
+        _ => None,
+    };
+    let differs = |opcode| {
+        matches!(opcode, UNORDERED_EQUAL | ORDERED_NOT_EQUAL) || opposite(opcode).is_some()
+    };
+    if !instructions(words).any(|(opcode, _)| differs(opcode)) {
+        return None;
+    }
+    let mut out = words.get(..5)?.to_vec();
+    out.reserve(words.len());
+    let mut bound = *words.get(3)?;
+    let mut fresh = || {
+        let id = bound;
+        bound = bound.checked_add(1)?;
+        Some(id)
+    };
+    let mut push = |opcode: u16, operands: &[u32]| {
+        // Below 2^16 words, as the instruction was that it came from.
+        let length = u32::try_from(operands.len()).unwrap_or(0).saturating_add(1);
+        out.push((length << 16) | u32::from(opcode));
+        out.extend_from_slice(operands);
+    };
+    for (opcode, operands) in instructions(words) {
+        let &[ty, id, a, b] = operands else {
+            push(opcode, operands);
+            continue;
+        };
+        if let Some(opposite) = opposite(opcode) {
+            let ordered = fresh()?;
+            push(opposite, &[ty, ordered, a, b]);
+            push(LOGICAL_NOT, &[ty, id, ordered]);
+        } else if matches!(opcode, UNORDERED_EQUAL | ORDERED_NOT_EQUAL) {
+            let (less, greater) = (fresh()?, fresh()?);
+            push(LESS, &[ty, less, a, b]);
+            push(GREATER, &[ty, greater, a, b]);
+            // Never both. naga takes no `OpLogicalOr` of vectors.
+            let both = if opcode == ORDERED_NOT_EQUAL {
+                LOGICAL_NOT_EQUAL
+            } else {
+                LOGICAL_EQUAL
+            };
+            push(both, &[ty, id, less, greater]);
+        } else {
+            push(opcode, operands);
+        }
+    }
+    *out.get_mut(3)? = bound;
+    Some(out)
+}
+
 /// What the native provider's subset refuses by a glance at the words of a module that passed
 /// [`structure`]. The leaf's own checks decide; these name the rule before naga fails with a
 /// message about something else, or reads the construct as another one.
@@ -483,6 +555,39 @@ mod tests {
         assert_eq!(without_draw_parameters(&with), Some(without.clone()));
         assert_eq!(without_draw_parameters(&without), None);
         assert_eq!(without_draw_parameters(&module(1, &[])), None);
+    }
+
+    #[test]
+    fn comparisons_naga_reads_as_another_are_put_together() {
+        // What naga reads right costs nothing.
+        for opcode in [180, 183, 184, 186, 188, 190] {
+            let words = module(9, &[&[opcode, 1, 2, 3, 4]]);
+            assert_eq!(ordered_comparisons(&words), None);
+        }
+        assert_eq!(ordered_comparisons(&[]), None);
+        for (unordered, opposite) in [(185, 190), (187, 188), (189, 186), (191, 184)] {
+            assert_eq!(
+                ordered_comparisons(&module(9, &[&[unordered, 1, 2, 3, 4], &[253]])),
+                Some(module(
+                    10,
+                    &[&[opposite, 1, 9, 3, 4], &[168, 1, 2, 9], &[253]]
+                ))
+            );
+        }
+        assert_eq!(
+            ordered_comparisons(&module(9, &[&[182, 1, 2, 3, 4], &[181, 1, 5, 3, 4]])),
+            Some(module(
+                13,
+                &[
+                    &[184, 1, 9, 3, 4],
+                    &[186, 1, 10, 3, 4],
+                    &[165, 1, 2, 9, 10],
+                    &[184, 1, 11, 3, 4],
+                    &[186, 1, 12, 3, 4],
+                    &[164, 1, 5, 11, 12],
+                ]
+            ))
+        );
     }
 
     #[cfg(feature = "native")]
