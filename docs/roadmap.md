@@ -20,6 +20,7 @@ positive ASTC execution (V2) and runs on a Linux GPU. What is open in all is in 
 | V4 | Presentation and recovery | Window, loss and cache tests |
 | V5 | Renderer and engine | Offline cold and warm starts |
 | V6 | Vulkan-only 2.0 | Consumer migration and release evidence |
+| V7 | Ray queries, optional, after 2.0 | CPU comparison and a run on a card with ray tracing cores |
 
 Use one working session per milestone. Record the base and head, public API
 impact, actual provider, device, driver, features, checks, measurements,
@@ -3086,6 +3087,24 @@ group (#76); layouts and groups without entries (S10); the surface API of the fa
 modules on the caller's thread (#90); compilation of pipelines (#77); pass timing and barriers (S11); the GTX 650's
 guard for texel loads (S11 acceptance); all runs that "had not run yet" on hosted CI or the GTX 650;
 everything about wgpu, WARP and WGSL, which are gone (V6).
+
+## V7 — Ray queries (after 2.0.0, optional)
+
+Asked for by the owner on 2026-12-30: rays for sound (audio M9, its A1), for reflections in the renderer and for techniques of
+developers. It comes before the GPU part of audio, or earlier if the renderer needs it first.
+
+- [ ] Decision: `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` in the native leaf, its unsafe budget, and how SPIR-V with
+      ray queries is admitted
+- [ ] An optional feature of the adapter. A device without it says so with a typed error; nothing else changes or costs more
+- [ ] Bottom level from triangles and boxes, top level with instances, build, refit, compaction; memory in `memory_budget`
+- [ ] Ray queries in compute and fragment shaders from Slang. No ray tracing pipelines until a consumer needs them
+- [ ] Null checks the commands and lifetimes and traces nothing
+- [ ] Tests: hits against a CPU reference, moved and removed instances, too little memory, a lost device in the middle of a build
+- [ ] A run on a card with ray tracing cores. The GTX 650 has none; the first card planned is an RTX 3050 laptop. lavapipe is
+      used for tests if its version offers the extensions
+
+**A second queue for compute** stays as row 2 of the table above says: with a measurement of the first consumer. Physis measures it with
+its first GPU solver (its DECISIONS #71).
 
 ## Scope
 
