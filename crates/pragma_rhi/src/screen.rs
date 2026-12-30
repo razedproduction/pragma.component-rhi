@@ -2,7 +2,8 @@
 //!
 //! naga's SPIR-V front end panics on some malformed modules. This screen bounds the size and
 //! the structure of what naga sees, on every provider, before anything is allocated for it.
-//! [`contained`] turns a panic that still happens into an error. Neither is what makes the
+//! [`translated`] gives it the stack it needs and turns a panic that still happens into an error.
+//! Neither is what makes the
 //! native provider sound: that is the leaf's admission, which never trusts these words.
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,7 @@ const MAGIC: u32 = 0x0723_0203;
 mod op {
     pub(super) const ENTRY_POINT: u16 = 15;
     pub(super) const TYPE_VOID: u16 = 19;
+    pub(super) const TYPE_VECTOR: u16 = 23;
     pub(super) const TYPE_FORWARD_POINTER: u16 = 39;
     pub(super) const TYPE_ARRAY: u16 = 28;
     pub(super) const TYPE_STRUCT: u16 = 30;
@@ -37,10 +39,12 @@ mod op {
     pub(super) const TYPE_FUNCTION: u16 = 33;
     pub(super) const CONSTANT: u16 = 43;
     pub(super) const FUNCTION: u16 = 54;
-    pub(super) const FUNCTION_END: u16 = 56;
     pub(super) const LOOP_MERGE: u16 = 246;
     pub(super) const SELECTION_MERGE: u16 = 247;
     pub(super) const LABEL: u16 = 248;
+    pub(super) const BRANCH: u16 = 249;
+    pub(super) const BRANCH_CONDITIONAL: u16 = 250;
+    pub(super) const SWITCH: u16 = 251;
 }
 
 /// A module refused by `rule`.
@@ -106,9 +110,12 @@ pub(crate) fn structure(words: &[u32]) -> Result<(), RhiError> {
     let mut constants = vec![0u32; size];
     let at = |id: u32| usize::try_from(id).ok();
     let (mut functions, mut entry_points) = (0usize, 0usize);
-    let mut merges: Vec<u32> = Vec::new();
+    let mut nesting = Nesting::new(size);
     for (opcode, operands) in instructions(words) {
         match (opcode, operands) {
+            (op::TYPE_VECTOR, operands) if !matches!(operands, [_, _, 2..=4]) => {
+                return Err(rejected("vector-size", "a vector has 2 to 4 components"));
+            }
             (op::ENTRY_POINT, _) => {
                 entry_points = entry_points.saturating_add(1);
                 if entry_points > MAX_ENTRY_POINTS {
@@ -163,28 +170,171 @@ pub(crate) fn structure(words: &[u32]) -> Result<(), RhiError> {
                         format!("more than {MAX_FUNCTIONS} functions"),
                     ));
                 }
-                merges.clear();
+                nesting.begin();
             }
-            (op::FUNCTION_END, _) => merges.clear(),
-            (op::LOOP_MERGE | op::SELECTION_MERGE, &[merge, ..]) => {
-                merges.push(merge);
-                if merges.len() > MAX_NESTING {
-                    return Err(rejected(
-                        "control-flow-nesting",
-                        format!("control flow nested deeper than {MAX_NESTING}"),
-                    ));
-                }
-            }
-            (op::LABEL, &[label, ..]) => {
-                // The merge block ends its construct and everything still open inside it.
-                if let Some(open) = merges.iter().rposition(|m| *m == label) {
-                    merges.truncate(open);
-                }
+            (op::LOOP_MERGE..=op::SWITCH, _) if nesting.read(opcode, operands) > MAX_NESTING => {
+                return Err(rejected(
+                    "control-flow-nesting",
+                    format!("control flow nested deeper than {MAX_NESTING}"),
+                ));
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// How deep naga nests the blocks of a function.
+///
+/// Its reader gives each branch of a condition or a `switch`, and each body of a loop, a block of
+/// its own inside the one it is in, with or without a merge instruction and wherever the file has
+/// the target. It and all that walk the result call themselves once for each level. Only a merge
+/// block goes on where its header stood. This follows the same steps (`next_block` of naga 30.0.1)
+/// without the calls.
+struct Nesting {
+    labels: Vec<Label>,
+    /// The labels that this function named, to clear only those.
+    named: Vec<u32>,
+    now: u32,
+}
+
+/// What is known of a label.
+#[derive(Clone, Copy, Default)]
+struct Label {
+    /// The depth its block adds to, once something named it.
+    depth: Option<u32>,
+    /// Whether a construct ends or goes on there: a branch to it then leaves the depth alone.
+    merges: bool,
+}
+
+impl Nesting {
+    fn new(bound: usize) -> Self {
+        Self {
+            labels: vec![Label::default(); bound],
+            named: Vec::new(),
+            now: 0,
+        }
+    }
+
+    fn begin(&mut self) {
+        for label in core::mem::take(&mut self.named) {
+            if let Some(slot) = self.slot(label) {
+                *slot = Label::default();
+            }
+        }
+        self.now = 0;
+    }
+
+    fn slot(&mut self, label: u32) -> Option<&mut Label> {
+        self.labels.get_mut(usize::try_from(label).ok()?)
+    }
+
+    /// The label goes on at `depth`, unless something said otherwise before. Returns where it does.
+    fn name(&mut self, label: u32, depth: u32, merges: bool) -> u32 {
+        // naga knows no label past the bound either, and fails.
+        let Some(slot) = self.slot(label) else {
+            return depth;
+        };
+        let new = slot.depth.is_none();
+        slot.merges |= merges;
+        let depth = *slot.depth.get_or_insert(depth);
+        if new {
+            self.named.push(label);
+        }
+        depth
+    }
+
+    /// Follows an instruction that begins or ends a block, and returns the depth it leads to.
+    fn read(&mut self, opcode: u16, operands: &[u32]) -> usize {
+        let inner = self.now.saturating_add(1);
+        let mut deepest = inner;
+        match (opcode, operands) {
+            (op::LABEL, &[label, ..]) => {
+                self.now = self.name(label, 0, false);
+                deepest = self.now;
+            }
+            (op::SELECTION_MERGE, &[merge, ..]) => {
+                self.name(merge, self.now, true);
+                deepest = self.now;
+            }
+            (op::LOOP_MERGE, &[merge, next, ..]) => {
+                self.name(merge, self.now, true);
+                self.name(next, inner, true);
+                self.now = inner;
+            }
+            (op::BRANCH, &[target, ..]) => {
+                self.name(target, self.now, false);
+                deepest = self.now;
+            }
+            (op::BRANCH_CONDITIONAL, &[_, yes, no, ..]) => {
+                for target in [yes, no] {
+                    self.name(target, inner, false);
+                    // Here alone the last one to name a label is right.
+                    if let Some(slot) = self.slot(target).filter(|slot| !slot.merges) {
+                        slot.depth = Some(inner);
+                    }
+                }
+            }
+            (op::SWITCH, &[_, ref targets @ ..]) => {
+                // The default, then a literal before each of the others.
+                for target in targets.iter().step_by(2) {
+                    self.name(*target, inner, false);
+                }
+            }
+            _ => {}
+        }
+        usize::try_from(deepest).unwrap_or(usize::MAX)
+    }
+}
+
+/// How deep naga nests the blocks of words that passed [`structure`].
+fn depth(words: &[u32]) -> usize {
+    let bound = words.get(3).copied().unwrap_or(0).min(MAX_BOUND);
+    let mut nesting = Nesting::new(usize::try_from(bound).unwrap_or(0));
+    let mut deepest = 0;
+    for (opcode, operands) in instructions(words) {
+        match opcode {
+            op::FUNCTION => nesting.begin(),
+            op::LOOP_MERGE..=op::SWITCH => deepest = deepest.max(nesting.read(opcode, operands)),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Up to here the stack of the caller is enough: naga takes up to 40 KB of it for each level in a
+/// debug build, and 1.5 KB in a release build.
+const SHALLOW: usize = 8;
+/// The stack for all others, which holds [`MAX_NESTING`] levels in a debug build. Only what is
+/// used of it takes memory.
+const STACK: usize = 8 << 20;
+
+/// Runs a translator call over `words`, which passed [`structure`], as [`contained`] does: here, or
+/// on a stack that holds as many calls as the module nests blocks (DECISIONS.md #114).
+pub(crate) fn translated<T: Send>(
+    words: &[u32],
+    work: impl FnOnce() -> Result<T, RhiError> + Send,
+) -> Result<T, RhiError> {
+    if depth(words) <= SHALLOW {
+        return contained(work);
+    }
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("pragma shader".to_owned())
+            .stack_size(STACK)
+            .spawn_scoped(scope, || contained(work));
+        match thread.map(std::thread::ScopedJoinHandle::join) {
+            Ok(Ok(result)) => result,
+            // `contained` lets no panic out.
+            Ok(Err(_)) => Err(rejected(
+                "translator-panic",
+                "the shader translator panicked",
+            )),
+            Err(err) => Err(RhiError::Shader {
+                message: format!("no thread to read a deeply nested module: {err}"),
+            }),
+        }
+    })
 }
 
 /// The opcode of `OpCapability` and the capability behind `BaseInstance` and `BaseVertex`,
@@ -887,7 +1037,7 @@ mod tests {
         assert_eq!(structure(&types(u32::from(MAX_TYPE_DEPTH) - 1)), Ok(()));
         assert_eq!(rule(&types(u32::from(MAX_TYPE_DEPTH) + 1)), "type-nesting");
         let nested = |n: usize| {
-            let list: Vec<[u32; 3]> = (0..n).map(|i| [247, i as u32 + 1, 0]).collect();
+            let list: Vec<[u32; 3]> = (0..n).map(|i| [246, i as u32 + 1, 0]).collect();
             module(999, &list.iter().map(|i| &i[..]).collect::<Vec<_>>())
         };
         assert_eq!(structure(&nested(MAX_NESTING)), Ok(()));
@@ -898,6 +1048,108 @@ mod tests {
             flat.extend([&[247, 7, 0][..], &[248, 7][..]]);
         }
         assert_eq!(structure(&module(9, &flat)), Ok(()));
+    }
+
+    #[test]
+    fn vectors_have_two_to_four_components() {
+        let of = |count| module(9, &[&[21, 1, 32, 1], &[23, 2, 1, count]]);
+        for count in 2..=4 {
+            assert_eq!(structure(&of(count)), Ok(()));
+        }
+        for count in [0, 1, 5, u32::MAX - 1, u32::MAX] {
+            assert_eq!(rule(&of(count)), "vector-size", "{count}");
+        }
+        // One without its count, which naga would read from the next instruction.
+        assert_eq!(rule(&module(9, &[&[23, 2, 1]])), "vector-size");
+        // A fetch that would list 2^32 components to add its offset to.
+        let fetch: &[&[u32]] = &[
+            &[21, 1, 32, 1],
+            &[23, 2, 1, u32::MAX],
+            &[23, 3, 1, u32::MAX - 1],
+            &[44, 2, 4, 9],
+            &[44, 3, 5, 9],
+            &[95, 6, 7, 8, 4, 8, 5],
+        ];
+        let words = module(20, fetch);
+        let result = crate::shader::parse(crate::ShaderSource::SpirV(&words), false);
+        assert!(matches!(
+            result.err(),
+            Some(RhiError::ShaderRejected {
+                rule: "vector-size",
+                ..
+            })
+        ));
+    }
+
+    /// A compute shader of `depth` selections, each in the first branch of the one around it.
+    fn selections(depth: u32, merge: bool, merge_first: bool) -> Vec<u32> {
+        let (void, function, bool, yes, main) = (1, 2, 3, 4, 5);
+        let mut body: Vec<Vec<u32>> = vec![
+            vec![17, 1],
+            vec![14, 0, 1],
+            vec![15, 5, main, u32::from_le_bytes(*b"main"), 0],
+            vec![16, main, 17, 1, 1, 1],
+            vec![19, void],
+            vec![33, function, void],
+            vec![20, bool],
+            vec![41, bool, yes],
+            vec![54, void, main, 0, function],
+            vec![248, 6],
+        ];
+        let mut ends = Vec::new();
+        for n in 0..depth {
+            let (inner, end) = (7 + 2 * n, 8 + 2 * n);
+            if merge {
+                body.push(vec![247, end, 0]);
+            }
+            body.push(vec![250, yes, inner, end]);
+            let end = [vec![248, end], vec![253]];
+            if merge_first {
+                body.extend(end);
+            } else {
+                ends.push(end);
+            }
+            body.push(vec![248, inner]);
+        }
+        body.push(vec![253]);
+        body.extend(ends.into_iter().rev().flatten());
+        body.push(vec![56]);
+        let body: Vec<&[u32]> = body.iter().map(Vec::as_slice).collect();
+        module(7 + 2 * depth, &body)
+    }
+
+    /// Reads and, as the native provider would, admits a module on the stack of a small thread.
+    fn read_on_a_small_stack(words: Vec<u32>) -> Result<(), RhiError> {
+        let read = move || {
+            let parsed = crate::shader::parse(crate::ShaderSource::SpirV(&words), false)?;
+            #[cfg(feature = "native")]
+            pragma_rhi_vk::AdmittedModule::new(parsed.module.as_ref().unwrap()).unwrap();
+            drop(parsed);
+            Ok(())
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        thread.spawn(read).unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn nesting_is_counted_where_the_translator_nests() {
+        let most = u32::try_from(MAX_NESTING).unwrap();
+        for (merge, first) in [(true, false), (true, true), (false, true), (false, false)] {
+            let at = |depth| read_on_a_small_stack(selections(depth, merge, first));
+            assert_eq!(at(most), Ok(()), "{merge} {first}");
+            for depth in [most + 1, 20_000] {
+                assert!(
+                    matches!(
+                        at(depth),
+                        Err(RhiError::ShaderRejected {
+                            rule: "control-flow-nesting",
+                            ..
+                        })
+                    ),
+                    "{merge} {first} {depth}"
+                );
+            }
+        }
     }
 
     #[test]

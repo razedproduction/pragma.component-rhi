@@ -30,10 +30,14 @@ use crate::resource::validate_buffer;
 use crate::{
     Buffer, BufferDescriptor, BufferInfo, BufferUsages, CommandBuffer, CommandEncoder, Device,
     Extent3d, ResourceKind, RhiError, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo,
+    TexelCopyTextureInfo, Texture,
 };
 
 const LABEL: &str = "pragma_rhi uploads";
+
+/// The belt submits its copies when so many wait: a quarter of what one submission holds, so
+/// that they and the commands of a frame go together (DECISIONS.md #112).
+const MOST_PENDING: usize = crate::submit::MAX_SUBMISSION_COMMANDS / 4;
 
 /// Sizes the upload belt ([`DeviceDescriptor::upload`](crate::DeviceDescriptor::upload)).
 ///
@@ -53,7 +57,8 @@ pub struct UploadConfig {
     /// own size.
     pub chunk_size: u64,
     /// The most staging memory the belt holds at once (64 MiB by default), and so the largest
-    /// single upload. A full belt waits for the GPU before it grows.
+    /// single upload. A full belt waits for the GPU before it grows. Memory it has taken stays
+    /// for the next uploads; [`Device::trim_uploads`] returns it.
     pub capacity: u64,
 }
 
@@ -119,6 +124,11 @@ pub(crate) struct Belt {
     allocated: u64,
     /// The copies recorded for the next submission.
     encoder: Option<CommandEncoder>,
+    /// The backend refused these copies together with commands of the program. They go alone
+    /// next, which shows whose fault it was (DECISIONS.md #112).
+    alone: bool,
+    /// One of them goes into the frame of a surface.
+    fills_frame: bool,
     pending: u64,
     uploaded: u64,
     stalls: u64,
@@ -141,6 +151,8 @@ impl Belt {
             chunks: Vec::new(),
             allocated: 0,
             encoder: None,
+            alone: false,
+            fills_frame: false,
             pending: 0,
             uploaded: 0,
             stalls: 0,
@@ -153,13 +165,43 @@ impl Belt {
     }
 
     /// Puts back copies a rejected submission did not run.
-    pub(crate) fn restore_pending(&mut self, uploads: CommandBuffer) {
+    pub(crate) fn restore_pending(&mut self, uploads: CommandBuffer, alone: bool) {
         self.encoder = Some(CommandEncoder::from_buffer(uploads));
+        self.alone = alone;
+    }
+
+    /// Whether the pending copies have to be submitted without other commands.
+    pub(crate) const fn alone(&self) -> bool {
+        self.alone
+    }
+
+    /// Whether a pending copy goes into the frame of a surface.
+    pub(crate) const fn fills_frame(&self) -> bool {
+        self.fills_frame
+    }
+
+    /// Bytes waiting for the next submission.
+    pub(crate) const fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Forgets the pending copies into a texture that is gone.
+    pub(crate) fn forget_texture(&mut self, texture: Texture) {
+        let Some(encoder) = self.encoder.as_mut().filter(|_| self.fills_frame) else {
+            return;
+        };
+        self.pending = self
+            .pending
+            .saturating_sub(encoder.forget_copies_to(texture));
+        if encoder.len() == 0 {
+            self.discard_pending();
+        }
     }
 
     /// Forgets copies that can no longer run; their chunk space is reused.
     pub(crate) fn discard_pending(&mut self) {
         self.encoder = None;
+        (self.alone, self.fills_frame) = (false, false);
         self.pending = 0;
         for chunk in &mut self.chunks {
             if chunk.state == ChunkState::Writable {
@@ -176,6 +218,7 @@ impl Belt {
             }
         }
         self.uploaded = self.uploaded.saturating_add(self.pending);
+        (self.alone, self.fills_frame) = (false, false);
         self.pending = 0;
     }
 
@@ -501,10 +544,12 @@ impl Device {
         copy.copy_buffer_to_buffer(staging, at, buffer, offset, len);
         self.check_commands(&copy.finish())?;
         self.write_chunk(chunk, at, data)?;
-        self.belt
+        let pending = self
+            .belt
             .encoder
-            .get_or_insert_with(|| CommandEncoder::new(Some(LABEL)))
-            .copy_buffer_to_buffer(staging, at, buffer, offset, len);
+            .get_or_insert_with(|| CommandEncoder::new(Some(LABEL)));
+        pending.copy_buffer_to_buffer(staging, at, buffer, offset, len);
+        pending.recorded()?;
         self.commit_upload(chunk, at, len);
         Ok(())
     }
@@ -545,7 +590,8 @@ impl Device {
     ) -> Result<(), RhiError> {
         const COMMAND: &str = "upload_texture";
         self.alive()?;
-        let format = self.textures.get(dst.texture)?.info.format;
+        let entry = self.textures.get(dst.texture)?;
+        let (format, surface) = (entry.info.format, entry.surface);
         let row = u64::from(size.width.div_ceil(format.block_side()))
             .saturating_mul(u64::from(format.block_size()));
         let (height, images) = (
@@ -624,21 +670,26 @@ impl Device {
             }
         }
         self.write_chunk(chunk, at, &packed)?;
-        self.belt
+        let pending = self
+            .belt
             .encoder
-            .get_or_insert_with(|| CommandEncoder::new(Some(LABEL)))
-            .copy_buffer_to_texture(src, dst, size);
+            .get_or_insert_with(|| CommandEncoder::new(Some(LABEL)));
+        pending.copy_buffer_to_texture(src, dst, size);
+        pending.recorded()?;
+        self.belt.fills_frame |= surface;
         self.commit_upload(chunk, at, total);
         Ok(())
     }
 
     /// Submits the pending uploads on their own, if there are any, and returns that
     /// submission. [`Self::submit`] does this anyway; call it to make uploads land without
-    /// other commands (at the end of loading, before a blocking read).
+    /// other commands (at the end of loading, before a blocking read). The device does it by
+    /// itself when the belt is full or 65,536 uploads wait.
     ///
     /// # Errors
     ///
-    /// As [`Self::submit`].
+    /// As [`Self::submit`]. After any of them, the uploads are gone and the error is
+    /// [`RhiError::UploadsDiscarded`] with the reason, or [`RhiError::DeviceLost`].
     ///
     /// ```
     /// # use pragma_rhi::*;
@@ -657,6 +708,50 @@ impl Device {
             return Ok(None);
         }
         self.submit([]).map(Some)
+    }
+
+    /// Frees the staging memory that no upload and no readback uses, and returns how many bytes
+    /// that were. The belt otherwise keeps what it once needed, up to
+    /// [`UploadConfig::capacity`], since the next burst would need it again: call this when there
+    /// will be none for a while, as at the end of loading, or when memory is short.
+    ///
+    /// Never waits: chunks with uploads that are not submitted, or that the GPU still reads, stay.
+    /// To return everything, [`Self::flush_uploads`] and [`Self::wait`] first. It costs nothing
+    /// but the allocations of the next uploads, so do not call it in every frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::poll`].
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// # let level = device.create_buffer(&BufferDescriptor { label: None, size: 4096, usage: BufferUsages::COPY_DST })?;
+    /// device.upload_buffer(level, 0, &[1; 4096])?;
+    /// device.flush_uploads()?;
+    /// device.wait_idle()?;
+    /// assert_eq!(device.trim_uploads()?, UploadConfig::default().chunk_size);
+    /// assert_eq!(device.upload_stats().allocated, 0);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn trim_uploads(&mut self) -> Result<u64, RhiError> {
+        self.poll()?;
+        let mut freed = 0u64;
+        while let Some(idle) = self.belt.idle_chunk() {
+            let Chunk { buffer, size, .. } = self.belt.chunks.swap_remove(idle);
+            self.belt.allocated = self.belt.allocated.saturating_sub(size);
+            freed = freed.saturating_add(size);
+            let entry = self.buffers.remove(buffer)?;
+            // The submission that read it is over.
+            self.backend.destroy_buffer(entry.obj, &entry.info);
+        }
+        self.belt.chunks.shrink_to_fit();
+        for (obj, info) in core::mem::take(&mut self.readbacks.idle) {
+            freed = freed.saturating_add(info.size);
+            self.backend.destroy_buffer(obj, &info);
+        }
+        Ok(freed)
     }
 
     fn chunk_buffer(&self, chunk: usize) -> Result<Buffer, RhiError> {
@@ -691,6 +786,10 @@ impl Device {
         }
         let size = needed.max(self.belt.config.chunk_size.min(capacity));
         let size = round_up(size, 256).ok_or(RhiError::out_of_memory(size))?;
+        let waiting = self.belt.encoder.as_ref().map_or(0, CommandEncoder::len);
+        if waiting >= MOST_PENDING {
+            self.flush_uploads()?;
+        }
         // Every round frees or recycles at least one chunk, so this bound is never reached
         // while the GPU makes progress.
         let rounds = self.belt.chunks.len().saturating_add(2).saturating_mul(2);

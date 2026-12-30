@@ -1,7 +1,7 @@
 //! Submission (roadmap M5, DECISIONS #23): validating and executing on a null device a command
 //! buffer of 1000 draws (pipeline compatibility, vertex ranges, attachments, usage scopes) or
 //! 1000 buffer copies (usages, alignment, ranges), and a frame of `begin_frame` → submit →
-//! `end_frame` with 1000 draws. The null backend runs no shaders and its copies are a few
+//! `end_frame` with 1000 draws, and a pass that uses up to 20,000 buffers or textures. The null backend runs no shaders and its copies are a few
 //! bytes, so this is `pragma_rhi`'s own submission-time validation. Against the `HashMap`
 //! reference.
 //!
@@ -17,8 +17,8 @@ mod common;
 
 use std::hint::black_box;
 
-use common::{N, draw_scene, null_device, reference};
-use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use common::{N, draw_scene, null_device, reference, wide_pass};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use pragma_rhi::{
     BufferDescriptor, BufferUsages, Color, CommandEncoder, RenderPassColorAttachment,
     RenderPassDescriptor,
@@ -103,6 +103,18 @@ fn submission(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+
+    // Resources of one usage scope: a pass over a small, a large and an enormous scene (#118).
+    for (name, textures) in [("scope_buffers", false), ("scope_textures", true)] {
+        for count in [8, 100, 2_000, 20_000] {
+            let mut device = null_device();
+            let pass = [wide_pass(&mut device, count, textures)];
+            group.throughput(Throughput::Elements(count as u64));
+            group.bench_with_input(BenchmarkId::new(name, count), &count, |b, _| {
+                b.iter(|| black_box(device.submit_ref(&pass).expect("submitted")));
+            });
+        }
+    }
     group.finish();
 }
 

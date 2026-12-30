@@ -277,12 +277,16 @@ pub(crate) struct RenderPassOp<'a> {
     pub(crate) ops: Vec<RenderOp<'a>>,
     /// How many of `ops` are indirect draws.
     pub(crate) indirect: usize,
+    /// The dynamic offsets of `ops`.
+    pub(crate) offsets: usize,
 }
 
 pub(crate) struct ComputePassOp<'a> {
     pub(crate) ops: Vec<ComputeOp<'a>>,
     /// How many of `ops` are indirect dispatches.
     pub(crate) indirect: usize,
+    /// The dynamic offsets of `ops`.
+    pub(crate) offsets: usize,
 }
 
 /// A validated command, resolved to backend objects.
@@ -334,6 +338,13 @@ pub(crate) struct Batch<'a> {
     pub(crate) indirect: usize,
     /// Indirect draws in its render passes.
     pub(crate) indirect_draws: usize,
+    /// Commands, those of its passes included, a render pass as two more
+    /// ([`MAX_SUBMISSION_COMMANDS`](crate::MAX_SUBMISSION_COMMANDS)).
+    pub(crate) commands: usize,
+    /// Dynamic offsets in its passes.
+    pub(crate) offsets: usize,
+    /// Its passes, which may be timed.
+    pub(crate) timeable: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -363,12 +374,71 @@ pub(crate) enum RenderJob {
 }
 
 impl RenderJob {
+    /// Compiles, or waits for an equal compilation.
     pub(crate) fn run(self) -> Result<RenderPipelineObj, RhiError> {
         match self {
             #[cfg(feature = "native")]
             Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
         }
+    }
+
+    /// Compiles, unless an equal compilation is under way: then the second part is true, and
+    /// [`Self::shared`] tells when that one ends.
+    pub(crate) fn run_unless_shared(self) -> Result<(RenderPipelineObj, bool), RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => {
+                let (pipeline, left) = job.run_unless_shared()?;
+                Ok((PipelineObj::Native(pipeline), left))
+            }
+            Self::Null => Ok((PipelineObj::Null, false)),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Shared {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => Shared(job.build()),
+            Self::Null => Shared::default(),
+        }
+    }
+}
+
+/// The compilation that equal jobs share, if the backend has any.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shared(#[cfg(feature = "native")] Option<pragma_rhi_vk::PipelineBuild>);
+
+#[cfg_attr(not(feature = "native"), allow(clippy::unused_self))]
+impl Shared {
+    pub(crate) fn ended(&self) -> bool {
+        #[cfg(feature = "native")]
+        if let Some(build) = &self.0 {
+            return build.result().is_some();
+        }
+        true
+    }
+
+    /// How one that ended did.
+    pub(crate) fn result(&self) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let Some(result) = self
+            .0
+            .as_ref()
+            .and_then(pragma_rhi_vk::PipelineBuild::result)
+        {
+            return result.map_err(native_error);
+        }
+        Ok(())
+    }
+
+    /// Blocks until it ends.
+    pub(crate) fn wait(&self) -> Result<(), RhiError> {
+        #[cfg(feature = "native")]
+        if let Some(build) = &self.0 {
+            return build.wait().map_err(native_error);
+        }
+        Ok(())
     }
 }
 
@@ -381,11 +451,32 @@ pub(crate) enum ComputeJob {
 }
 
 impl ComputeJob {
+    /// See [`RenderJob::run`].
     pub(crate) fn run(self) -> Result<ComputePipelineObj, RhiError> {
         match self {
             #[cfg(feature = "native")]
             Self::Native(job) => job.run().map(PipelineObj::Native),
             Self::Null => Ok(PipelineObj::Null),
+        }
+    }
+
+    /// See [`RenderJob::run_unless_shared`].
+    pub(crate) fn run_unless_shared(self) -> Result<(ComputePipelineObj, bool), RhiError> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => {
+                let (pipeline, left) = job.run_unless_shared()?;
+                Ok((PipelineObj::Native(pipeline), left))
+            }
+            Self::Null => Ok((PipelineObj::Null, false)),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Shared {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Native(job) => Shared(job.build()),
+            Self::Null => Shared::default(),
         }
     }
 }
@@ -774,6 +865,14 @@ impl DeviceBackend {
         }
     }
 
+    /// How long a wait for the GPU may last. Null never waits.
+    pub(crate) fn set_wait_limit(&mut self, limit: Option<core::time::Duration>) {
+        #[cfg(feature = "native")]
+        if let Self::Native(d) = self {
+            d.set_wait_limit(limit);
+        }
+    }
+
     /// Releases a swapchain texture's object: the surface owns a GPU's swapchain images, the
     /// null backend allocated the memory at acquisition.
     pub(crate) fn release_surface_texture(&mut self, obj: TextureObj, bytes: u64) {
@@ -980,6 +1079,7 @@ pub(crate) fn native_error(e: pragma_rhi_vk::Error) -> RhiError {
     use pragma_rhi_vk::Error;
     match e {
         Error::Lost | Error::Flush(_) => RhiError::DeviceLost,
+        Error::Hung(limit) => RhiError::GpuHung { limit },
         Error::QueueWait(code) => RhiError::NativeQueueWait(code),
         Error::Memory(bytes) => RhiError::out_of_memory(bytes),
         Error::MemoryLimit { bytes, limit } => RhiError::OutOfMemory {

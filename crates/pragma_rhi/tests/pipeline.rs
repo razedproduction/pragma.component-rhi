@@ -13,8 +13,9 @@ use pragma_rhi::{
     BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ColorTargetState,
     ComputePipelineDescriptor, Device, DeviceDescriptor, FragmentState, Instance,
     InstanceDescriptor, MultisampleState, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState,
-    RenderPipelineDescriptor, ResourceKind, RhiError, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource, ShaderStage, ShaderStages, TextureFormat, VertexAttribute, VertexBufferLayout,
+    Provider, RenderPipelineDescriptor, ResourceKind, RhiError, SamplerBindingType, ShaderModule,
+    ShaderModuleDescriptor, ShaderSource, ShaderStage, ShaderStages, SimulatedFailure,
+    TextureFormat, TextureSampleType, TextureViewDimension, VertexAttribute, VertexBufferLayout,
     VertexFormat, VertexState, VertexStepMode,
 };
 
@@ -581,6 +582,189 @@ fn shader_modules_compile_on_the_async_pool() {
     );
 }
 
+/// An executor whose only blocking thread waits until the sender goes, and holds `queued` tasks.
+fn held_executor(queued: usize) -> (ThreadPool, Executor, std::sync::mpsc::Sender<()>) {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
+    let config = AsyncConfig::default()
+        .with_blocking_threads(1)
+        .with_blocking_capacity(queued.saturating_add(1));
+    let executor = Executor::new(&pool, config).expect("an executor");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    executor
+        .unblock(move || {
+            gate.recv().ok();
+        })
+        .detach();
+    (pool, executor, release)
+}
+
+/// Compilations that the program no longer needs are taken back while they wait, one by one.
+#[test]
+fn a_compilation_that_has_not_begun_is_taken_back() {
+    let (_pool, executor, release) = held_executor(8);
+    let mut device = null_device();
+    let scene = scene(&mut device).expect("the scene");
+    let buffers = vertex_buffers();
+    let targets = [Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))];
+    let words = wgsl::spirv(SHADER);
+    let source = ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::SpirV(&words),
+    };
+    let mut compute = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    let mut kept = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    let mut render = device
+        .compile_render_pipeline(&render_desc(&scene, &buffers, &targets), &executor)
+        .expect("valid");
+    let mut module = device
+        .compile_shader_module(&source, &executor)
+        .expect("started");
+    assert!(!compute.has_begun() && !kept.has_begun());
+    assert!(!render.has_begun() && !module.has_begun());
+    assert!(compute.cancel() && render.cancel() && module.cancel());
+    // Told once, like any result; and there is nothing to take back any more.
+    let cancelled = || Some(RhiError::Task(AsyncError::Cancelled));
+    assert!(compute.is_ready() && !compute.has_begun());
+    let ended = device.poll_compute_pipeline(&mut compute);
+    assert_eq!(ended.and_then(Result::err), cancelled());
+    let ended = device.poll_render_pipeline(&mut render);
+    assert_eq!(ended.and_then(Result::err), cancelled());
+    let ended = device.poll_shader_module(&mut module);
+    assert_eq!(ended.and_then(Result::err), cancelled());
+    assert!(!compute.cancel());
+
+    drop(release);
+    while !kept.is_ready() {
+        std::thread::yield_now();
+    }
+    // Too late: it stays what it is.
+    assert!(kept.has_begun() && !kept.cancel());
+    device.wait_compute_pipeline(kept).expect("compiled");
+    // One from the cache never waits.
+    let mut cached = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    assert!(cached.has_begun() && !cached.cancel());
+    device.wait_compute_pipeline(cached).expect("cached");
+}
+
+/// As for shader modules: the other device neither gets a pipeline nor takes it away.
+#[test]
+fn another_device_leaves_a_pending_pipeline_alone() {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
+    let executor = Executor::new(&pool, AsyncConfig::default()).expect("an executor");
+    let (mut device, mut other) = (null_device(), null_device());
+    let scene = scene(&mut device).expect("the scene");
+    let buffers = vertex_buffers();
+    let targets = [Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))];
+    let mut render = device
+        .compile_render_pipeline(&render_desc(&scene, &buffers, &targets), &executor)
+        .expect("valid");
+    let mut compute = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    while !(render.is_ready() && compute.is_ready()) {
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        other.poll_render_pipeline(&mut render),
+        Some(Err(RhiError::ForeignHandle {
+            resource: ResourceKind::RenderPipeline,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        other.poll_compute_pipeline(&mut compute),
+        Some(Err(RhiError::ForeignHandle {
+            resource: ResourceKind::ComputePipeline,
+            ..
+        }))
+    ));
+    device
+        .poll_render_pipeline(&mut render)
+        .expect("ready")
+        .expect("still there");
+    device.wait_compute_pipeline(compute).expect("still there");
+
+    let compute = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    assert!(matches!(
+        other.wait_compute_pipeline(compute),
+        Err(RhiError::ForeignHandle {
+            resource: ResourceKind::ComputePipeline,
+            ..
+        })
+    ));
+}
+
+/// What a program does about each failure can be tested without a GPU.
+#[test]
+fn failures_are_simulated_once_each() {
+    let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
+    let executor = Executor::new(&pool, AsyncConfig::default()).expect("an executor");
+    let mut device = null_device();
+    let scene = scene(&mut device).expect("the scene");
+    let failed = |result: Result<_, RhiError>| matches!(result, Err(RhiError::Backend { .. }));
+
+    device.simulate_failure(SimulatedFailure::Pipeline);
+    device.simulate_failure(SimulatedFailure::Pipeline);
+    assert!(failed(
+        device.create_compute_pipeline(&compute_desc(&scene))
+    ));
+    let pending = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("a failed compilation is told when polling");
+    assert!(failed(device.wait_compute_pipeline(pending)));
+    let made = device.create_compute_pipeline(&compute_desc(&scene));
+    made.expect("only twice");
+    // One from the cache compiles nothing that could fail.
+    device.simulate_failure(SimulatedFailure::Pipeline);
+    let cached = device.create_compute_pipeline(&compute_desc(&scene));
+    cached.expect("cached");
+    let buffers = vertex_buffers();
+    let targets = [Some(ColorTargetState::from(TextureFormat::Rgba8Unorm))];
+    let render = device.create_render_pipeline(&render_desc(&scene, &buffers, &targets));
+    assert!(matches!(render, Err(RhiError::Backend { .. })));
+
+    let desc = BufferDescriptor {
+        label: None,
+        size: 256,
+        usage: BufferUsages::COPY_DST,
+    };
+    device.simulate_failure(SimulatedFailure::OutOfMemory);
+    let full = device.create_buffer(&desc);
+    assert!(matches!(
+        full,
+        Err(RhiError::OutOfMemory {
+            bytes: 256,
+            limit: None,
+            ..
+        })
+    ));
+    device.create_buffer(&desc).expect("only once");
+}
+
+/// A full executor needs no hook: its size is the program's choice.
+#[test]
+fn a_full_executor_is_told_when_polling() {
+    let (_pool, executor, _release) = held_executor(0);
+    let mut device = null_device();
+    let scene = scene(&mut device).expect("the scene");
+    let mut pending = device
+        .compile_compute_pipeline(&compute_desc(&scene), &executor)
+        .expect("valid");
+    assert!(pending.is_ready() && !pending.has_begun());
+    assert!(matches!(
+        device.poll_compute_pipeline(&mut pending),
+        Some(Err(RhiError::Task(AsyncError::Overloaded { .. })))
+    ));
+}
+
 #[test]
 fn a_layout_destroyed_during_compilation_is_reported() {
     let pool = ThreadPool::new(PoolConfig::default().with_workers(1)).expect("a pool");
@@ -635,4 +819,91 @@ fn gpu_adapters_build_the_scene() {
         device.wait_compute_pipeline(pending).expect(&name);
         eprintln!("checked {name}");
     }
+}
+
+const SHADOW: &str = r"
+@group(0) @binding(3) var shadow: texture_depth_2d;
+@group(0) @binding(4) var smooth_: sampler;
+@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = textureSampleLevel(shadow, smooth_, vec2<f32>(0.5), 0);
+}
+";
+
+/// A depth texture is never filtered: refused by the facade, with the bindings, on every backend.
+fn depth_is_not_filtered(device: &mut Device) {
+    let module = device
+        .create_shader_module(&ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::SpirV(&wgsl::spirv(SHADOW)),
+        })
+        .expect("a valid module");
+    let mut build = |sampler, sample_type| {
+        let entry = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty,
+        };
+        let group = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                entry(
+                    3,
+                    BindingType::Texture {
+                        sample_type,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(4, BindingType::Sampler(sampler)),
+                entry(
+                    5,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
+        })?;
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[group],
+        })?;
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout,
+            module,
+            entry_point: None,
+        })
+    };
+    build(SamplerBindingType::NonFiltering, TextureSampleType::Depth).expect("not filtered");
+    let refused = build(SamplerBindingType::Filtering, TextureSampleType::Depth);
+    let Err(RhiError::ShaderInterface { stage, message, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(stage, ShaderStage::Compute);
+    for part in ["@group(0) @binding(3)", "@group(0) @binding(4)", "depth"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn a_filtering_sampler_does_not_read_depth() {
+    depth_is_not_filtered(&mut null_device());
+}
+
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_native_filtering_sampler_does_not_read_depth() {
+    let adapter = Instance::try_new(&InstanceDescriptor::default(), Provider::Native)
+        .expect("native")
+        .adapters()
+        .remove(0);
+    let mut device = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("a device");
+    depth_is_not_filtered(&mut device);
 }

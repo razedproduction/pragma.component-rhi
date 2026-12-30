@@ -1552,11 +1552,15 @@ impl Device {
     pub fn finish_pipeline(&mut self, id: u64) -> Result<(), Error> {
         self.settle_pipelines();
         self.run(|d| {
-            let made = match d.dispatch.pipelines.get(&id) {
-                Some(pipeline) => Some(&pipeline.made),
-                None => d.dispatch.render.made(id),
+            let made = match d.dispatch.pipelines.get_mut(&id) {
+                Some(pipeline) => Some(&mut pipeline.made),
+                None => d.dispatch.render.made_mut(id),
             };
-            made.ok_or(Error::ForeignOwner)?.check()
+            let made = made.ok_or(Error::ForeignOwner)?;
+            // The result is there before the thread that made it drops its job, and only the
+            // drop tells the device.
+            made.settle();
+            made.check()
         })
     }
 

@@ -146,7 +146,8 @@ pub(super) fn rewrite(
             add_variable(module, var.ty, &mut memory)?;
         }
     }
-    let mut whole_workgroup_array = false;
+    // The workgroup arrays that keep their type, by the index of the variable.
+    let mut whole = vec![false; module.global_variables.len()];
     // Appended where the module has none, so the handles it knows keep their meaning.
     let counter = out.types.insert(
         Type {
@@ -164,7 +165,7 @@ pub(super) fn rewrite(
             counter,
             &mut memory,
         )?
-        .run(&mut whole_workgroup_array)?;
+        .run(&mut whole)?;
         out.functions.append(new, Span::UNDEFINED);
     }
     for (index, entry) in out.entry_points.iter_mut().enumerate() {
@@ -176,11 +177,9 @@ pub(super) fn rewrite(
             counter,
             &mut memory,
         )?
-        .run(&mut whole_workgroup_array)?;
+        .run(&mut whole)?;
     }
-    if !whole_workgroup_array {
-        separate_workgroup_arrays(&mut out);
-    }
+    separate_workgroup_arrays(&mut out, &whole);
     Ok(out)
 }
 
@@ -231,11 +230,12 @@ fn check_expansion(module: &Module) -> Result<(), Rejection> {
 }
 
 /// Gives every workgroup array a type no buffer shares: a name makes a naga type distinct.
-/// Not done when a shader copies such an array whole, whose other side has the shared type.
-fn separate_workgroup_arrays(module: &mut Module) {
+/// Those that a shader copies whole or passes on keep theirs: the other side has it, too.
+fn separate_workgroup_arrays(module: &mut Module, whole: &[bool]) {
     let mut number = 0u32;
-    for (_, var) in module.global_variables.iter_mut() {
-        if var.space != AddressSpace::WorkGroup {
+    for (handle, var) in module.global_variables.iter_mut() {
+        let whole = whole.get(handle.index()).copied().unwrap_or(true);
+        if var.space != AddressSpace::WorkGroup || whole {
             continue;
         }
         let Ok(ty) = module.types.get_handle(var.ty) else {
@@ -255,19 +255,68 @@ fn separate_workgroup_arrays(module: &mut Module) {
     }
 }
 
+/// Counts the variables that naga's writer adds. SPIR-V has no index computed at run time into
+/// a value, so an array or a matrix with one goes to a variable of its own first, once for each
+/// value and function; what is then taken from it is read through that variable.
+fn add_spilled(
+    module: &Module,
+    function: &Function,
+    info: &naga::valid::FunctionInfo,
+    total: &mut u32,
+) -> Result<(), Rejection> {
+    let known = |index: Expr| match function.expressions.try_get(index) {
+        Ok(Expression::Literal(Literal::I32(index))) => *index >= 0,
+        Ok(Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_)) => true,
+        _ => false,
+    };
+    // Whether a value has a variable, and whether it is read from one.
+    let mut spilled = vec![false; function.expressions.len()];
+    let mut behind = vec![false; function.expressions.len()];
+    for (handle, expr) in function.expressions.iter() {
+        let (base, index) = match *expr {
+            Expression::Access { base, index } => (base, Some(index)),
+            Expression::AccessIndex { base, .. } => (base, None),
+            _ => continue,
+        };
+        let ty = info[base].ty.inner_with(&module.types);
+        if matches!(
+            ty,
+            TypeInner::Pointer { .. } | TypeInner::ValuePointer { .. }
+        ) {
+            continue;
+        }
+        let mut through = behind.get(base.index()).copied().unwrap_or(false);
+        if !through
+            && matches!(ty, TypeInner::Array { .. } | TypeInner::Matrix { .. })
+            && index.is_some_and(|index| !known(index))
+        {
+            through = true;
+            if let Some(spilled @ false) = spilled.get_mut(base.index()) {
+                *spilled = true;
+                add_size(ty.try_size(module.to_ctx()), total)?;
+            }
+        }
+        if let Some(behind) = behind.get_mut(handle.index()) {
+            *behind = through;
+        }
+    }
+    Ok(())
+}
+
 fn add_variable(module: &Module, ty: Handle<Type>, total: &mut u32) -> Result<(), Rejection> {
-    let size = module
-        .types
-        .get_handle(ty)
-        .ok()
-        .and_then(|ty| ty.inner.try_size(module.to_ctx()))
-        .unwrap_or(u32::MAX);
+    let ty = module.types.get_handle(ty).ok();
+    add_size(ty.and_then(|ty| ty.inner.try_size(module.to_ctx())), total)
+}
+
+fn add_size(size: Option<u32>, total: &mut u32) -> Result<(), Rejection> {
+    let size = size.unwrap_or(u32::MAX);
     *total = total.saturating_add(size);
     if size > MAX_VARIABLE || *total > MAX_VARIABLES {
         return refuse(
             "variable-size",
             format!(
-                "a variable of {size} bytes, {total} in all; at most {MAX_VARIABLE} and {MAX_VARIABLES}"
+                "a variable, or a value indexed at run time, of {size} bytes, {total} in all; at \
+                 most {MAX_VARIABLE} and {MAX_VARIABLES}"
             ),
         );
     }
@@ -506,6 +555,7 @@ impl<'a> Rewriter<'a> {
         for (_, var) in old.local_variables.iter() {
             add_variable(module, var.ty, memory)?;
         }
+        add_spilled(module, old, info, memory)?;
         let mut new = Arena::new();
         let mut literal = |l| new.append(Expression::Literal(l), Span::UNDEFINED);
         let (shift_mask, magnitude, infinity, zero) = (
@@ -549,11 +599,11 @@ impl<'a> Rewriter<'a> {
         })
     }
 
-    fn run(mut self, whole_workgroup_array: &mut bool) -> Result<Function, Rejection> {
+    fn run(mut self, whole: &mut [bool]) -> Result<Function, Rejection> {
         self.add_numbers();
         for (_, expr) in self.old.expressions.iter() {
             let before = self.new.len();
-            let expr = self.expression(expr, whole_workgroup_array)?;
+            let expr = self.expression(expr, whole)?;
             let at = self.add(expr);
             let first = self
                 .new
@@ -568,7 +618,7 @@ impl<'a> Rewriter<'a> {
             var.init = self.option(var.init)?;
         }
         self.locals = locals;
-        let body = self.block(&self.old.body, whole_workgroup_array)?;
+        let body = self.block(&self.old.body, whole)?;
         Ok(Function {
             name: self.old.name.clone(),
             arguments: self.old.arguments.clone(),
@@ -879,20 +929,20 @@ impl<'a> Rewriter<'a> {
         true
     }
 
-    /// Whether `pointer` points at a whole array in workgroup memory.
-    fn is_workgroup_array(&self, pointer: Expr) -> bool {
-        matches!(
-            self.type_of(pointer),
-            TypeInner::Pointer { base, space: AddressSpace::WorkGroup }
-                if self.module.types.get_handle(*base)
-                    .is_ok_and(|ty| matches!(ty.inner, TypeInner::Array { .. }))
-        )
+    /// Notes a workgroup variable that is used whole. One behind an index is a part of its type,
+    /// which stays; one behind an argument was noted where it was passed.
+    fn keep_type(&self, pointer: Expr, whole: &mut [bool]) {
+        if let Ok(Expression::GlobalVariable(var)) = self.old.expressions.try_get(pointer)
+            && let Some(whole) = whole.get_mut(var.index())
+        {
+            *whole = true;
+        }
     }
 
     fn expression(
         &mut self,
         expr: &Expression,
-        whole_workgroup_array: &mut bool,
+        whole: &mut [bool],
     ) -> Result<Expression, Rejection> {
         use Expression as E;
         Ok(match *expr {
@@ -980,7 +1030,7 @@ impl<'a> Rewriter<'a> {
                 pattern,
             },
             E::Load { pointer } => {
-                *whole_workgroup_array |= self.is_workgroup_array(pointer);
+                self.keep_type(pointer, whole);
                 E::Load {
                     pointer: self.at(pointer)?,
                 }
@@ -1184,7 +1234,7 @@ impl<'a> Rewriter<'a> {
         })
     }
 
-    fn block(&mut self, block: &Block, whole: &mut bool) -> Result<Block, Rejection> {
+    fn block(&mut self, block: &Block, whole: &mut [bool]) -> Result<Block, Rejection> {
         let mut out = Block::with_capacity(block.len());
         for statement in block.iter() {
             out.push(self.statement(statement, whole)?, Span::UNDEFINED);
@@ -1241,7 +1291,7 @@ impl<'a> Rewriter<'a> {
     fn statement(
         &mut self,
         statement: &Statement,
-        whole: &mut bool,
+        whole: &mut [bool],
     ) -> Result<Statement, Rejection> {
         use Statement as S;
         // What a statement reads is checked as it is read; only an expression keeps the list.
@@ -1334,7 +1384,7 @@ impl<'a> Rewriter<'a> {
             S::ControlBarrier(barrier) => S::ControlBarrier(check_barrier(barrier)?),
             S::MemoryBarrier(barrier) => S::MemoryBarrier(check_barrier(barrier)?),
             S::Store { pointer, value } => {
-                *whole |= self.is_workgroup_array(pointer);
+                self.keep_type(pointer, whole);
                 S::Store {
                     pointer: self.at(pointer)?,
                     value: self.at(value)?,
@@ -1376,6 +1426,7 @@ impl<'a> Rewriter<'a> {
                 result,
             } => {
                 for argument in arguments {
+                    self.keep_type(*argument, whole);
                     // SPIR-V takes only whole variables as pointer arguments.
                     let pointer = matches!(
                         self.type_of(*argument),

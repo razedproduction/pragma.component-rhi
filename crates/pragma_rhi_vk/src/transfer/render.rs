@@ -616,10 +616,6 @@ impl State {
         Some((pipeline.made.ready(), pipeline.key.layout))
     }
 
-    pub(super) fn made(&self, id: u64) -> Option<&Made> {
-        self.pipelines.get(&id).map(|p| &p.made)
-    }
-
     pub(super) fn made_mut(&mut self, id: u64) -> Option<&mut Made> {
         self.pipelines.get_mut(&id).map(|p| &mut p.made)
     }
@@ -1157,8 +1153,10 @@ impl Device {
                     first_instance,
                 } => {
                     let limits = self.checked_draw(&mut state, &bound, &targets.attached, false)?;
-                    if past_end(first_vertex, vertices, limits.vertices)
-                        || past_end(first_instance, instances, limits.instances)
+                    if vertices > 0
+                        && instances > 0
+                        && (past_end(first_vertex, vertices, limits.vertices)
+                            || past_end(first_instance, instances, limits.instances))
                     {
                         return Err(Error::Interface("a draw past the end of a vertex buffer"));
                     }
@@ -1171,8 +1169,10 @@ impl Device {
                     ..
                 } => {
                     let limits = self.checked_draw(&mut state, &bound, &targets.attached, true)?;
-                    if past_end(first_index, indices, limits.indices)
-                        || past_end(first_instance, instances, limits.instances)
+                    if indices > 0
+                        && instances > 0
+                        && (past_end(first_index, indices, limits.indices)
+                            || past_end(first_instance, instances, limits.instances))
                     {
                         return Err(Error::Interface("a draw past the end of a buffer"));
                     }
@@ -1342,6 +1342,7 @@ impl Device {
         usize::try_from(self.adapter.props.limits.max_color_attachments).unwrap_or(usize::MAX)
     }
 
+    /// A range may be empty, also at the end of the buffer: then no draw reads from it.
     fn check_fetch(
         &self,
         buffer: u64,
@@ -1353,7 +1354,6 @@ impl Device {
         let b = self.get(buffer)?;
         if !b.usage.contains(usage)
             || offset.checked_rem(alignment) != Some(0)
-            || size == 0
             || offset.checked_add(size).is_none_or(|end| end > b.size)
         {
             return Err(Error::Interface(
@@ -1498,7 +1498,10 @@ impl Device {
                 ));
             }
             let count = if wide { size / 4 } else { size / 2 };
-            limits.indices = u32::try_from(count).unwrap_or(u32::MAX);
+            // Without a vertex there is none that an index could name.
+            if limits.vertices > 0 {
+                limits.indices = u32::try_from(count).unwrap_or(u32::MAX);
+            }
         }
         Ok(limits)
     }
@@ -2421,23 +2424,23 @@ impl Device {
                         offset,
                         ..
                     } => {
-                        raw.cmd_bind_vertex_buffers(cmd, slot, &[self.get(buffer)?.raw], &[offset])
+                        let b = self.get(buffer)?;
+                        raw.cmd_bind_vertex_buffers(cmd, slot, &[b.raw], &[b.fetch(offset)])
                     }
                     Command::IndexBuffer {
                         buffer,
                         offset,
                         wide,
                         ..
-                    } => raw.cmd_bind_index_buffer(
-                        cmd,
-                        self.get(buffer)?.raw,
-                        offset,
-                        if wide {
+                    } => {
+                        let b = self.get(buffer)?;
+                        let index = if wide {
                             vk::IndexType::UINT32
                         } else {
                             vk::IndexType::UINT16
-                        },
-                    ),
+                        };
+                        raw.cmd_bind_index_buffer(cmd, b.raw, b.fetch(offset), index);
+                    }
                     Command::Viewport(v) => {
                         let [_, _, width, height, ..] = v;
                         empty = width <= 0.0 || height <= 0.0;

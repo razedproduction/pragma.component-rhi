@@ -6,7 +6,12 @@
 //! WebGPU's for the commands this crate records, without which Vulkan's behaviour would be
 //! undefined, and both backends apply them alike.
 
+mod scope;
+
 use core::ops::Range;
+
+pub(crate) use scope::Scope;
+use scope::{Use, overlaps};
 
 use crate::backend::{
     Batch, BufRegion, ColorOp, ComputeOp, ComputePassOp, DepthOp, Op, RenderOp, RenderPassOp,
@@ -78,105 +83,6 @@ fn reversed(range: &Range<u32>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Usage scopes
-
-/// How a resource is used inside a usage scope (a render pass, or one dispatch).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Use {
-    /// Any read-only use: vertex, index, uniform, read-only storage, sampled, or a depth
-    /// attachment that is only read.
-    Read,
-    /// A writable storage binding.
-    Storage,
-    /// A render pass attachment or resolve target.
-    Attachment,
-}
-
-impl Use {
-    /// WebGPU: a resource in a scope is either only read, or used only as writable storage, or
-    /// is exactly one attachment.
-    const fn compatible(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Read, Self::Read) | (Self::Storage, Self::Storage)
-        )
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Storage => "writable storage",
-            Self::Attachment => "attachment",
-        }
-    }
-}
-
-const fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
-    a.start < b.end && b.start < a.end
-}
-
-type TextureUse = (Texture, Range<u32>, Range<u32>, Use);
-
-#[derive(Debug, Default)]
-struct Scope {
-    buffers: Vec<(Buffer, Use)>,
-    textures: smallvec::SmallVec<[TextureUse; 1]>,
-}
-
-impl Scope {
-    fn buffer(&mut self, site: Site<'_>, buffer: Buffer, usage: Use) -> Result<(), RhiError> {
-        for (other, other_use) in &self.buffers {
-            if *other != buffer {
-                continue;
-            }
-            if *other_use == usage {
-                return Ok(());
-            }
-            if !usage.compatible(*other_use) {
-                return Err(site.fail(format!(
-                    "a buffer is used as {} and as {} in one usage scope",
-                    other_use.name(),
-                    usage.name()
-                )));
-            }
-        }
-        self.buffers.push((buffer, usage));
-        Ok(())
-    }
-
-    fn texture(
-        &mut self,
-        site: Site<'_>,
-        texture: Texture,
-        mips: Range<u32>,
-        layers: Range<u32>,
-        usage: Use,
-    ) -> Result<(), RhiError> {
-        for (other, other_mips, other_layers, other_use) in &self.textures {
-            if *other != texture || !overlaps(other_mips, &mips) || !overlaps(other_layers, &layers)
-            {
-                continue;
-            }
-            if *other_use == usage && *other_mips == mips && *other_layers == layers {
-                if usage == Use::Attachment {
-                    return Err(site.fail("a texture subresource is attached twice"));
-                }
-                return Ok(());
-            }
-            if !usage.compatible(*other_use) {
-                return Err(site.fail(format!(
-                    "a texture subresource is used as {} and as {} in one usage scope",
-                    other_use.name(),
-                    usage.name()
-                )));
-            }
-        }
-        self.textures.push((texture, mips, layers, usage));
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Validation
 
 /// Read access to every table commands refer to: the device's fields one by one, so the
@@ -210,7 +116,7 @@ impl<'d> Ctx<'d> {
         self.buffers.get(buffer)
     }
 
-    fn batch(&self, buffer: &'d CommandBuffer) -> Result<Batch<'d>, RhiError> {
+    fn batch(&self, buffer: &'d CommandBuffer, scope: &mut Scope) -> Result<Batch<'d>, RhiError> {
         if buffer.out_of_memory {
             return Err(RhiError::out_of_memory(0));
         }
@@ -219,26 +125,41 @@ impl<'d> Ctx<'d> {
         ops.try_reserve_exact(buffer.commands.len())
             .map_err(|_| RhiError::out_of_memory(buffer.commands.len() as u64))?;
         let mut passes = smallvec::SmallVec::<[RenderPassOp; 1]>::new();
-        let mut indirect = 0usize;
+        let (mut indirect, mut commands, mut offsets) = (0usize, 0usize, 0usize);
+        let mut timeable = 0usize;
         for command in &buffer.commands {
             let site = Site {
                 label,
                 command: command.name(),
             };
-            let op = self.command(site, command, &mut passes)?;
-            if let Op::ComputePass(pass) = &op {
-                indirect = indirect.saturating_add(pass.indirect);
+            let op = self.command(site, command, &mut passes, scope)?;
+            match &op {
+                Op::ComputePass(pass) => {
+                    indirect = indirect.saturating_add(pass.indirect);
+                    commands = commands.saturating_add(pass.ops.len());
+                    offsets = offsets.saturating_add(pass.offsets);
+                    timeable = timeable.saturating_add(1);
+                }
+                // Those of its commands are counted below, and a copy pass is none itself.
+                Op::RenderPass(_) | Op::CopyPass(_) => timeable = timeable.saturating_add(1),
+                _ => commands = commands.saturating_add(1),
             }
             ops.push(op);
         }
-        let indirect_draws = passes
-            .iter()
-            .fold(0usize, |sum, pass| sum.saturating_add(pass.indirect));
+        let mut indirect_draws = 0usize;
+        for pass in &passes {
+            indirect_draws = indirect_draws.saturating_add(pass.indirect);
+            commands = commands.saturating_add(pass.ops.len()).saturating_add(2);
+            offsets = offsets.saturating_add(pass.offsets);
+        }
         Ok(Batch {
             ops,
             passes,
             indirect,
             indirect_draws,
+            commands,
+            offsets,
+            timeable,
         })
     }
 
@@ -247,6 +168,7 @@ impl<'d> Ctx<'d> {
         site: Site<'_>,
         command: &'d Command,
         passes: &mut smallvec::SmallVec<[RenderPassOp<'d>; 1]>,
+        scope: &mut Scope,
     ) -> Result<Op<'d>, RhiError> {
         match command {
             Command::CopyBufferToBuffer {
@@ -367,7 +289,7 @@ impl<'d> Ctx<'d> {
             }
             Command::CopyPass(count) => Ok(Op::CopyPass(*count)),
             Command::RenderPass(pass) => {
-                let pass = self.render_pass(site, pass)?;
+                let pass = self.render_pass(site, pass, scope)?;
                 let index = u32::try_from(passes.len())
                     .map_err(|_| RhiError::out_of_memory(passes.len() as u64))?;
                 passes
@@ -376,7 +298,7 @@ impl<'d> Ctx<'d> {
                 passes.push(pass);
                 Ok(Op::RenderPass(index))
             }
-            Command::ComputePass(pass) => self.compute_pass(site, pass).map(Op::ComputePass),
+            Command::ComputePass(pass) => self.compute_pass(site, pass, scope).map(Op::ComputePass),
         }
     }
 
@@ -811,6 +733,7 @@ impl<'d> Ctx<'d> {
         &self,
         site: Site<'_>,
         pass: &'d RenderPassData,
+        scope: &mut Scope,
     ) -> Result<RenderPassOp<'d>, RhiError> {
         let limits = &self.limits;
         site.check(
@@ -827,14 +750,14 @@ impl<'d> Ctx<'d> {
             pass.colors.iter().any(Option::is_some) || pass.depth_stencil.is_some(),
             || "a render pass needs at least one attachment".to_owned(),
         )?;
-        let mut scope = Scope::default();
+        scope.clear();
         let mut shape = None;
         let mut colors = smallvec::SmallVec::new();
         let mut formats = smallvec::SmallVec::<[_; 1]>::new();
         for attachment in &pass.colors {
             match attachment {
                 Some(attachment) => {
-                    let color = self.color_attachment(site, &mut scope, attachment, &mut shape)?;
+                    let color = self.color_attachment(site, scope, attachment, &mut shape)?;
                     formats.push(Some(color.target.info.format));
                     colors.push(Some(color));
                 }
@@ -858,7 +781,7 @@ impl<'d> Ctx<'d> {
                 } else {
                     Use::Attachment
                 };
-                self.scope_attachment(site, &mut scope, attachment.view, usage)?;
+                self.scope_attachment(site, scope, attachment.view, usage)?;
                 if !read_only && attachment.depth_ops.is_none() {
                     return Err(site.fail("a pass that writes stencil needs depth_ops"));
                 }
@@ -905,7 +828,7 @@ impl<'d> Ctx<'d> {
         };
         let mut index: Option<(IndexFormat, BufferRange)> = None;
         let mut ops = Vec::new();
-        let mut indirect = 0usize;
+        let (mut indirect, mut dynamic) = (0usize, 0usize);
         for command in &pass.commands {
             let site = site.at(command.name());
             let op = match command {
@@ -936,7 +859,8 @@ impl<'d> Ctx<'d> {
                     offsets,
                 } => {
                     let bound = self.bind_group(site, *slot, *group, offsets)?;
-                    self.scope_group(site, &mut scope, bound)?;
+                    self.scope_group(site, scope, bound)?;
+                    dynamic = dynamic.saturating_add(offsets.len());
                     if let Some(entry) = groups.get_mut(*slot as usize) {
                         *entry = Some(bound);
                     }
@@ -1028,14 +952,14 @@ impl<'d> Ctx<'d> {
                         "a range is reversed".to_owned()
                     })?;
                     let entry = self.draw_state(site, pipeline, &groups)?;
-                    Self::check_vertices(
-                        site,
-                        &entry.meta,
-                        &vertex,
-                        vertices.end,
-                        instances.end,
-                        true,
-                    )?;
+                    let ends = (vertices.end, instances.end);
+                    if let Err(error) = Self::check_vertices(site, &entry.meta, &vertex, ends) {
+                        // A draw of nothing reads nothing, wherever its ranges begin.
+                        if !vertices.is_empty() && !instances.is_empty() {
+                            return Err(error);
+                        }
+                        Self::check_vertices(site, &entry.meta, &vertex, (0, 0))?;
+                    }
                     RenderOp::Draw(vertices.clone(), instances.clone())
                 }
                 RenderCommand::DrawIndexed {
@@ -1052,14 +976,17 @@ impl<'d> Ctx<'d> {
                     site.check(strip_format_fits(&entry.meta, format), || {
                         STRIP_FORMAT.to_owned()
                     })?;
+                    let nothing = indices.is_empty() || instances.is_empty();
                     let needed = u64::from(indices.end).saturating_mul(index_size(format));
-                    site.check(needed <= range.size, || {
+                    site.check(needed <= range.size || nothing, || {
                         format!(
                             "indices up to {} need {needed} bytes, the index buffer range has {}",
                             indices.end, range.size
                         )
                     })?;
-                    Self::check_vertices(site, &entry.meta, &vertex, 0, instances.end, false)?;
+                    // Which vertices the indices name is not known here, but there is one.
+                    let ends = if nothing { (0, 0) } else { (1, instances.end) };
+                    Self::check_vertices(site, &entry.meta, &vertex, ends)?;
                     RenderOp::DrawIndexed(indices.clone(), *base_vertex, instances.clone())
                 }
                 RenderCommand::SetStencilReference(value) => RenderOp::StencilReference(*value),
@@ -1083,7 +1010,7 @@ impl<'d> Ctx<'d> {
                             STRIP_FORMAT.to_owned()
                         })?;
                     }
-                    Self::check_vertices(site, &entry.meta, &vertex, 0, 0, false)?;
+                    Self::check_vertices(site, &entry.meta, &vertex, (0, 0))?;
                     let target = self.buffer(*buffer)?;
                     site.check(target.info.usage.contains(BufferUsages::INDIRECT), || {
                         "the indirect buffer lacks INDIRECT usage".to_owned()
@@ -1111,6 +1038,7 @@ impl<'d> Ctx<'d> {
             depth,
             ops,
             indirect,
+            offsets: dynamic,
         })
     }
 
@@ -1151,14 +1079,12 @@ impl<'d> Ctx<'d> {
     }
 
     /// Checks that every vertex buffer slot is set and holds the elements a draw reads:
-    /// `vertex_end` vertices (when `per_vertex`) and `instance_end` instances.
+    /// `vertex_end` vertices and `instance_end` instances.
     fn check_vertices(
         site: Site<'_>,
         meta: &PipelineMeta,
         vertex: &[Option<BufferRange>],
-        vertex_end: u32,
-        instance_end: u32,
-        per_vertex: bool,
+        (vertex_end, instance_end): (u32, u32),
     ) -> Result<(), RhiError> {
         for (slot, layout) in meta.slots.iter().enumerate() {
             let bound = vertex
@@ -1167,8 +1093,7 @@ impl<'d> Ctx<'d> {
                 .flatten()
                 .ok_or_else(|| site.fail(format!("vertex buffer {slot} is not set")))?;
             let count = match layout.step {
-                VertexStepMode::Vertex if per_vertex => vertex_end,
-                VertexStepMode::Vertex => continue,
+                VertexStepMode::Vertex => vertex_end,
                 VertexStepMode::Instance => instance_end,
             };
             if count == 0 {
@@ -1193,11 +1118,13 @@ impl<'d> Ctx<'d> {
         &self,
         site: Site<'_>,
         pass: &'d ComputePassData,
+        scope: &mut Scope,
     ) -> Result<ComputePassOp<'d>, RhiError> {
         let limits = &self.limits;
         let mut pipeline: Option<&'d ComputeEntry> = None;
         let mut groups: Vec<Option<Bound<'d>>> = vec![None; limits.max_bind_groups as usize];
         let mut ops = Vec::new();
+        let mut dynamic = 0usize;
         for command in &pass.commands {
             let site = site.at(command.name());
             let op = match command {
@@ -1212,6 +1139,7 @@ impl<'d> Ctx<'d> {
                     offsets,
                 } => {
                     let bound = self.bind_group(site, *index, *group, offsets)?;
+                    dynamic = dynamic.saturating_add(offsets.len());
                     if let Some(entry) = groups.get_mut(*index as usize) {
                         *entry = Some(bound);
                     }
@@ -1234,9 +1162,9 @@ impl<'d> Ctx<'d> {
                         .info
                         .bind_group_layouts
                         .len();
-                    let mut scope = Scope::default();
+                    scope.clear();
                     for bound in groups.iter().take(used).flatten() {
-                        self.scope_group(site, &mut scope, *bound)?;
+                        self.scope_group(site, scope, *bound)?;
                     }
                     ComputeOp::Dispatch([*x, *y, *z])
                 }
@@ -1259,9 +1187,9 @@ impl<'d> Ctx<'d> {
                         .info
                         .bind_group_layouts
                         .len();
-                    let mut scope = Scope::default();
+                    scope.clear();
                     for bound in groups.iter().take(used).flatten() {
-                        self.scope_group(site, &mut scope, *bound)?;
+                        self.scope_group(site, scope, *bound)?;
                     }
                     scope.buffer(site, *buffer, Use::Read)?;
                     ComputeOp::DispatchIndirect(&target.obj, *offset)
@@ -1273,7 +1201,11 @@ impl<'d> Ctx<'d> {
             .iter()
             .filter(|op| matches!(op, ComputeOp::DispatchIndirect(..)))
             .count();
-        Ok(ComputePassOp { ops, indirect })
+        Ok(ComputePassOp {
+            ops,
+            indirect,
+            offsets: dynamic,
+        })
     }
 }
 
@@ -1295,10 +1227,87 @@ const fn index_size(format: IndexFormat) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // The device's queue
 
+/// The most commands that one submission may hold, on every backend: every copy and clear, every
+/// command of a pass, two for each render pass and two for each pass that is timed. More is
+/// [`RhiError::LimitExceeded`] with the limit `commands per submission`; split the work over
+/// several submissions. Pending uploads that do not fit beside the commands are submitted ahead
+/// of them (DECISIONS.md #112).
+///
+/// ```
+/// use pragma_rhi::MAX_SUBMISSION_COMMANDS;
+///
+/// // A loader that copies many small ranges: how many submissions it takes.
+/// let submissions = 1_000_000_usize.div_ceil(MAX_SUBMISSION_COMMANDS);
+/// assert_eq!(submissions, 4);
+/// ```
+pub const MAX_SUBMISSION_COMMANDS: usize = 1 << 18;
+/// The most dynamic offsets that one submission may hold, on every backend. More is
+/// [`RhiError::LimitExceeded`] with the limit `dynamic offsets per submission`.
+///
+/// ```
+/// // Every command of a full submission could bring one.
+/// assert_eq!(pragma_rhi::MAX_SUBMISSION_OFFSETS, pragma_rhi::MAX_SUBMISSION_COMMANDS);
+/// ```
+pub const MAX_SUBMISSION_OFFSETS: usize = 1 << 18;
+#[cfg(feature = "native")]
+const _: () = assert!(
+    MAX_SUBMISSION_COMMANDS == pragma_rhi_vk::MAX_COMMANDS
+        && MAX_SUBMISSION_OFFSETS == pragma_rhi_vk::MAX_OFFSETS
+);
+
+/// Why a submission was refused, and so what becomes of the pending uploads in it.
+enum Refused {
+    /// The program's commands broke a rule. The uploads are as they were.
+    Commands(RhiError),
+    /// The uploads broke one themselves.
+    Uploads(RhiError),
+    /// The backend refused everything together.
+    Backend(RhiError),
+    /// The commands fit into a submission, but not beside the uploads.
+    Crowded,
+}
+
 /// The most indirect dispatches one submission may hold (DECISIONS.md #53).
 pub(crate) const MAX_INDIRECT_DISPATCHES: usize = 256;
 /// The most indirect draws one submission may hold (DECISIONS.md #60).
 pub(crate) const MAX_INDIRECT_DRAWS: usize = 256;
+
+/// Whether the batches, the first of them with `uploads`, fit into one submission.
+fn check_size(batches: &[Batch<'_>], uploads: bool, timed: usize) -> Result<(), Refused> {
+    let sum = |count: fn(&Batch<'_>) -> usize| {
+        batches
+            .iter()
+            .fold(0usize, |sum, batch| sum.saturating_add(count(batch)))
+    };
+    let commands = sum(|batch| batch.commands).saturating_add(timed);
+    if commands > MAX_SUBMISSION_COMMANDS {
+        // The belt holds at most a quarter of this, so it is never alone.
+        let copies = batches
+            .first()
+            .filter(|_| uploads)
+            .map_or(0, |b| b.commands);
+        let own = commands.saturating_sub(copies);
+        if own <= MAX_SUBMISSION_COMMANDS {
+            return Err(Refused::Crowded);
+        }
+        let max = MAX_SUBMISSION_COMMANDS as u64;
+        return Err(Refused::Commands(RhiError::limit(
+            "commands per submission",
+            own as u64,
+            max,
+        )));
+    }
+    let offsets = sum(|batch| batch.offsets);
+    if offsets > MAX_SUBMISSION_OFFSETS {
+        let max = MAX_SUBMISSION_OFFSETS as u64;
+        return Err(Refused::Commands(RhiError::limit(
+            "dynamic offsets per submission",
+            offsets as u64,
+            max,
+        )));
+    }
+    Ok(())
+}
 
 impl Device {
     /// Validates a command buffer against the live tables without submitting it.
@@ -1314,7 +1323,7 @@ impl Device {
             render_pipelines: &self.render_pipelines,
             compute_pipelines: &self.compute_pipelines,
         };
-        ctx.batch(buffer).map(drop)
+        ctx.batch(buffer, &mut Scope::default()).map(drop)
     }
 
     /// Validates command buffers and submits them, in order, as one submission, and returns
@@ -1331,8 +1340,10 @@ impl Device {
     /// [`RhiError::InvalidCommand`] naming the command buffer's label and the command; the
     /// handles' errors ([`RhiError::StaleHandle`] for a resource destroyed after recording);
     /// [`RhiError::OutOfMemory`] for a recording that ran out of memory;
-    /// [`RhiError::DeviceLost`]; [`RhiError::Backend`]. A rejected submission keeps the
-    /// pending uploads for the next one.
+    /// [`RhiError::LimitExceeded`] for more than [`MAX_SUBMISSION_COMMANDS`] commands;
+    /// [`RhiError::DeviceLost`]; [`RhiError::Backend`]. A submission rejected with these keeps the
+    /// pending uploads for the next one. [`RhiError::UploadsDiscarded`] if the uploads
+    /// themselves could not be submitted.
     ///
     /// ```
     /// # use pragma_rhi::*;
@@ -1373,28 +1384,68 @@ impl Device {
     }
 
     fn submit_buffers(&mut self, buffers: &[CommandBuffer]) -> Result<SubmissionIndex, RhiError> {
-        let uploads = self.belt.take_pending();
-        match self.submit_with(uploads.as_ref(), buffers) {
-            Ok(index) => Ok(index),
-            Err((err, keep_uploads)) => {
-                match uploads {
-                    Some(uploads) if keep_uploads => self.belt.restore_pending(uploads),
-                    Some(_) => self.belt.discard_pending(),
-                    None => {}
+        self.sweep_frames()?;
+        let alone = self.belt.alone();
+        if let Some(uploads) = self.belt.take_pending() {
+            let refused = if alone && !buffers.is_empty() {
+                Refused::Crowded
+            } else {
+                match self.submit_with(Some(&uploads), buffers) {
+                    Ok(index) => return Ok(index),
+                    Err(refused) => refused,
                 }
-                Err(err)
+            };
+            match refused {
+                Refused::Commands(err) => {
+                    self.belt.restore_pending(uploads, alone);
+                    return Err(err);
+                }
+                Refused::Backend(err) if !buffers.is_empty() => {
+                    self.belt.restore_pending(uploads, true);
+                    return Err(err);
+                }
+                Refused::Backend(err) | Refused::Uploads(err) => {
+                    return Err(self.discard_uploads(&uploads, err));
+                }
+                Refused::Crowded => {
+                    if let Err(
+                        Refused::Commands(err) | Refused::Uploads(err) | Refused::Backend(err),
+                    ) = self.submit_with(Some(&uploads), &[])
+                    {
+                        return Err(self.discard_uploads(&uploads, err));
+                    }
+                }
             }
+        }
+        self.submit_with(None, buffers)
+            .map_err(|refused| match refused {
+                Refused::Commands(err) | Refused::Uploads(err) | Refused::Backend(err) => err,
+                Refused::Crowded => RhiError::backend("a submission without uploads is crowded"),
+            })
+    }
+
+    /// Lets go of uploads that failed on their own; they would refuse every later submission.
+    #[cold]
+    fn discard_uploads(&mut self, uploads: &CommandBuffer, reason: RhiError) -> RhiError {
+        let bytes = self.belt.pending();
+        self.belt.discard_pending();
+        if self.backend.is_lost() {
+            return reason;
+        }
+        RhiError::UploadsDiscarded {
+            uploads: uploads.commands.len(),
+            bytes,
+            reason: Box::new(reason),
         }
     }
 
-    /// Submits `uploads` (first) and `buffers`; on failure, also says whether the uploads are
-    /// still intact (only the caller's buffers were rejected).
+    /// Submits `uploads` (first) and `buffers`.
     fn submit_with(
         &mut self,
         uploads: Option<&CommandBuffer>,
         buffers: &[CommandBuffer],
-    ) -> Result<SubmissionIndex, (RhiError, bool)> {
-        let index = self.timeline.next_submission().map_err(|err| (err, true))?;
+    ) -> Result<SubmissionIndex, Refused> {
+        let index = self.timeline.next_submission().map_err(Refused::Commands)?;
         // Pass timing (DECISIONS.md #47) reads the clock only when enabled.
         let started = self.timing.as_mut().map(crate::timing::Timing::start);
         if let Err(err) = self.submit_timed(uploads, buffers, index, started) {
@@ -1417,7 +1468,7 @@ impl Device {
         buffers: &[CommandBuffer],
         index: u64,
         started: Option<crate::timing::Started>,
-    ) -> Result<(), (RhiError, bool)> {
+    ) -> Result<(), Refused> {
         let frame = self.open_frame();
         let ctx = Ctx {
             limits: &self.limits,
@@ -1435,15 +1486,20 @@ impl Device {
             .try_reserve_exact(buffers.len().saturating_add(usize::from(uploads.is_some())))
             .map_err(|_| {
                 let bytes = buffers.len() as u64;
-                (RhiError::out_of_memory(bytes), true)
+                Refused::Commands(RhiError::out_of_memory(bytes))
             })?;
         // No belt state changes until the queue has accepted the entire batch.
-        let native = self.backend.native();
         if let Some(uploads) = uploads {
-            batches.push(ctx.batch(uploads).map_err(|err| (err, native))?);
+            batches.push(
+                ctx.batch(uploads, &mut self.scope)
+                    .map_err(Refused::Uploads)?,
+            );
         }
         for buffer in buffers {
-            batches.push(ctx.batch(buffer).map_err(|err| (err, true))?);
+            batches.push(
+                ctx.batch(buffer, &mut self.scope)
+                    .map_err(Refused::Commands)?,
+            );
         }
         // Every provider counts alike, so the native scratch of DECISIONS.md #53 is never
         // the first to refuse a stream.
@@ -1451,31 +1507,25 @@ impl Device {
             .iter()
             .fold(0usize, |sum, batch| sum.saturating_add(batch.indirect));
         if indirect > MAX_INDIRECT_DISPATCHES {
-            return Err((
-                RhiError::InvalidCommand {
-                    label: None,
-                    command: "dispatch_workgroups_indirect",
-                    reason: format!(
-                        "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
-                    ),
-                },
-                true,
-            ));
+            return Err(Refused::Commands(RhiError::InvalidCommand {
+                label: None,
+                command: "dispatch_workgroups_indirect",
+                reason: format!(
+                    "{indirect} indirect dispatches in one submission, at most {MAX_INDIRECT_DISPATCHES}"
+                ),
+            }));
         }
         let draws = batches.iter().fold(0usize, |sum, batch| {
             sum.saturating_add(batch.indirect_draws)
         });
         if draws > MAX_INDIRECT_DRAWS {
-            return Err((
-                RhiError::InvalidCommand {
-                    label: None,
-                    command: "draw_indirect",
-                    reason: format!(
-                        "{draws} indirect draws in one submission, at most {MAX_INDIRECT_DRAWS}"
-                    ),
-                },
-                true,
-            ));
+            return Err(Refused::Commands(RhiError::InvalidCommand {
+                label: None,
+                command: "draw_indirect",
+                reason: format!(
+                    "{draws} indirect draws in one submission, at most {MAX_INDIRECT_DRAWS}"
+                ),
+            }));
         }
         let mut probe = match (started, self.timing.as_ref()) {
             (Some(started), Some(timing)) => {
@@ -1488,9 +1538,18 @@ impl Device {
             }
             _ => None,
         };
+        // The timestamps around a timed pass are commands too.
+        let timed = probe.as_ref().map_or(0, |(_, _, probe)| {
+            let passes = batches
+                .iter()
+                .skip(probe.first)
+                .fold(0usize, |sum, batch| sum.saturating_add(batch.timeable));
+            probe.commands(passes)
+        });
+        check_size(&batches, uploads.is_some(), timed)?;
         self.backend
             .execute(&batches, index, probe.as_mut().map(|(_, _, probe)| probe))
-            .map_err(|err| (err, native))?;
+            .map_err(Refused::Backend)?;
         if let (Some((started, validated, probe)), Some(timing)) = (probe, self.timing.as_mut()) {
             let executed = std::time::Instant::now();
             let first = usize::from(uploads.is_some());
@@ -1507,7 +1566,7 @@ impl Device {
 
     /// Settles the timeline after a blocking read: everything submitted has finished.
     fn settle(&mut self) -> Result<(), RhiError> {
-        self.timeline.completed = self.backend.poll(Some(self.timeline.submitted))?;
+        self.wait_until(self.timeline.submitted)?;
         self.retire()
     }
 
@@ -1660,57 +1719,5 @@ impl Device {
         let bytes = self.wait_readback(pending)?;
         self.settle()?;
         Ok(bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Scope, Site, Use};
-    use crate::handle::{Handle, RawHandle};
-    use crate::{Buffer, RhiError, Texture};
-
-    const SITE: Site<'static> = Site {
-        label: Some("pass"),
-        command: "draw",
-    };
-
-    fn raw(index: u32) -> RawHandle {
-        RawHandle {
-            device: 1,
-            index,
-            generation: 0,
-        }
-    }
-
-    #[test]
-    fn buffers_are_read_or_writable_storage_not_both() {
-        let mut scope = Scope::default();
-        let a = Buffer::from_raw(raw(0));
-        let b = Buffer::from_raw(raw(1));
-        assert_eq!(scope.buffer(SITE, a, Use::Read), Ok(()));
-        assert_eq!(scope.buffer(SITE, a, Use::Read), Ok(()));
-        assert_eq!(scope.buffer(SITE, b, Use::Storage), Ok(()));
-        assert_eq!(scope.buffer(SITE, b, Use::Storage), Ok(()));
-        assert!(matches!(
-            scope.buffer(SITE, a, Use::Storage),
-            Err(RhiError::InvalidCommand {
-                command: "draw",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn texture_conflicts_need_overlapping_subresources() {
-        let mut scope = Scope::default();
-        let t = Texture::from_raw(raw(0));
-        // Mip 0 as an attachment while mip 1 is sampled: a mip chain generation pattern.
-        assert_eq!(scope.texture(SITE, t, 0..1, 0..1, Use::Attachment), Ok(()));
-        assert_eq!(scope.texture(SITE, t, 1..2, 0..1, Use::Read), Ok(()));
-        assert!(scope.texture(SITE, t, 0..2, 0..1, Use::Read).is_err());
-        assert!(
-            scope.texture(SITE, t, 0..1, 0..1, Use::Attachment).is_err(),
-            "one subresource attached twice"
-        );
     }
 }

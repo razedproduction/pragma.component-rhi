@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
 use std::collections::HashMap;
 
 use pragma_core::tasks::Executor;
@@ -23,7 +24,7 @@ use crate::pipeline::{
 };
 use crate::resource::{validate_buffer, validate_sampler, validate_texture, validate_texture_view};
 use crate::shader::{EntryReflection, ParsedShader};
-use crate::surface::SurfaceError;
+use crate::surface::{AcquiredFrame, SurfaceError};
 use crate::upload::{Belt, Readbacks, UploadConfig};
 use crate::{
     Backend, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupInfo, BindGroupLayout,
@@ -288,9 +289,74 @@ pub struct Device {
     pub(crate) id: u32,
     pub(crate) timeline: Timeline,
     pub(crate) belt: Belt,
+    /// The storage of the usage scopes, for the next submission.
+    pub(crate) scope: crate::submit::Scope,
     pub(crate) readbacks: Readbacks,
+    /// The surface frames acquired and not ended.
+    pub(crate) acquired: Vec<AcquiredFrame>,
     /// Pass timing reports, once enabled.
     pub(crate) timing: Option<crate::timing::Timing>,
+    failures: Failures,
+    wait_limit: Option<Duration>,
+}
+
+/// As the native provider's own.
+const DEFAULT_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// What [`Device::simulate_failure`] makes fail.
+///
+/// ```
+/// # use pragma_rhi::*;
+/// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+/// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+/// let desc = BufferDescriptor { label: None, size: 16, usage: BufferUsages::COPY_DST };
+/// device.simulate_failure(SimulatedFailure::OutOfMemory);
+/// assert!(matches!(device.create_buffer(&desc), Err(RhiError::OutOfMemory { .. })));
+/// // Once for each call.
+/// device.create_buffer(&desc)?;
+/// # Ok::<(), RhiError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SimulatedFailure {
+    /// The driver fails to compile the next pipeline that is not in the cache:
+    /// [`RhiError::Backend`], from `create_*_pipeline` at once and from `compile_*_pipeline`
+    /// when polling.
+    Pipeline,
+    /// The driver has no memory for the next buffer or texture, those of the upload belt
+    /// included: [`RhiError::OutOfMemory`] without a limit.
+    OutOfMemory,
+    /// The GPU does not finish: the next call that has to wait for a submission returns
+    /// [`RhiError::GpuHung`] at once, and the device is lost.
+    Hang,
+}
+
+/// The failures asked for and not met yet.
+#[derive(Debug, Default)]
+struct Failures {
+    pipelines: u32,
+    memory: u32,
+    hangs: u32,
+}
+
+impl Failures {
+    fn pipeline(&mut self) -> Result<(), RhiError> {
+        if self.pipelines == 0 {
+            return Ok(());
+        }
+        self.pipelines = self.pipelines.saturating_sub(1);
+        Err(RhiError::backend(
+            "a simulated failure of the pipeline compiler",
+        ))
+    }
+
+    fn memory(&mut self, bytes: u64) -> Result<(), RhiError> {
+        if self.memory == 0 {
+            return Ok(());
+        }
+        self.memory = self.memory.saturating_sub(1);
+        Err(RhiError::out_of_memory(bytes))
+    }
 }
 
 impl Device {
@@ -316,7 +382,11 @@ impl Device {
             timeline,
             belt,
             readbacks: Readbacks::default(),
+            acquired: Vec::new(),
             timing: None,
+            failures: Failures::default(),
+            scope: crate::submit::Scope::default(),
+            wait_limit: Some(DEFAULT_WAIT_LIMIT),
             next_serial: 0,
             buffers: Table::new(id),
             textures: Table::new(id),
@@ -368,6 +438,71 @@ impl Device {
     /// ```
     pub fn simulate_device_loss(&mut self) {
         self.backend.lose();
+    }
+
+    /// How long a call may wait for the GPU: 60 seconds unless [`Self::set_wait_limit`] says
+    /// otherwise.
+    #[must_use]
+    pub const fn wait_limit(&self) -> Option<Duration> {
+        self.wait_limit
+    }
+
+    /// Sets how long a call may wait for the GPU: [`Self::wait`], [`Self::begin_frame`], blocking
+    /// reads, and everything else that has to wait for a submission, the teardown of the device
+    /// included. When the limit is over, the GPU counts as hung: the call returns
+    /// [`RhiError::GpuHung`] and the device is lost, instead of holding the program for ever.
+    ///
+    /// Drivers reset a GPU that hangs after 2 to 10 seconds, which is [`RhiError::DeviceLost`].
+    /// The limit is for those that do not, so an honest frame should never come near it: a lower
+    /// one than some seconds loses devices that are only slow. `None` waits for ever, which a GPU
+    /// debugger needs.
+    ///
+    /// Vulkan has no limit for a driver that does not return from a submission, a presentation or
+    /// the compiler.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// use std::time::Duration;
+    /// device.set_wait_limit(Some(Duration::from_secs(20)));
+    /// device.simulate_failure(SimulatedFailure::Hang);
+    /// let index = device.submit([])?;
+    /// assert!(matches!(device.wait(index), Err(RhiError::GpuHung { .. })));
+    /// // As after any loss: a new device, and everything in it again.
+    /// assert!(device.is_lost());
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn set_wait_limit(&mut self, limit: Option<Duration>) {
+        self.wait_limit = limit;
+        self.backend.set_wait_limit(limit);
+    }
+
+    /// The hang that a test asked for, at a wait that would find it.
+    pub(crate) fn simulated_hang(&mut self) -> Result<(), RhiError> {
+        if self.failures.hangs == 0 {
+            return Ok(());
+        }
+        self.failures.hangs = self.failures.hangs.saturating_sub(1);
+        self.backend.lose();
+        Err(RhiError::GpuHung {
+            limit: self.wait_limit.unwrap_or(Duration::MAX),
+        })
+    }
+
+    /// Makes the next operation of a kind fail once, on every backend, to test what a program
+    /// does about it. Each call asks for one more failure.
+    ///
+    /// A full executor needs no such call: give the test one with
+    /// `AsyncConfig::with_blocking_capacity(1)` and a task that waits, and every compilation ends
+    /// with [`RhiError::Task`] of `AsyncError::Overloaded`.
+    pub fn simulate_failure(&mut self, failure: SimulatedFailure) {
+        let count = match failure {
+            SimulatedFailure::Pipeline => &mut self.failures.pipelines,
+            SimulatedFailure::OutOfMemory => &mut self.failures.memory,
+            SimulatedFailure::Hang => &mut self.failures.hangs,
+        };
+        *count = count.saturating_add(1);
     }
 
     /// The number of live resources of a kind.
@@ -445,13 +580,15 @@ impl Device {
         Ok(serial)
     }
 
-    /// Makes an object with memory. If there is none, frees what the GPU is done with, without
+    /// Makes an object with `bytes` of memory. If there is none, frees what the GPU is done with, without
     /// waiting, and tries once more.
     #[inline]
     fn allocate<T>(
         &mut self,
+        bytes: u64,
         make: impl Fn(&mut DeviceBackend) -> Result<T, RhiError>,
     ) -> Result<T, RhiError> {
+        self.failures.memory(bytes)?;
         // One place that calls `make`, so that it is inlined.
         let mut again = false;
         loop {
@@ -514,7 +651,7 @@ impl Device {
         self.alive()?;
         let info = validate_buffer(desc, &self.limits)?;
         self.buffers.reserve()?;
-        let obj = self.allocate(|backend| backend.create_buffer(&info))?;
+        let obj = self.allocate(info.size, |backend| backend.create_buffer(&info))?;
         self.buffers.insert(BufferEntry {
             info,
             users: 0,
@@ -581,7 +718,7 @@ impl Device {
         self.require(desc.format.required_features())?;
         let (info, bytes) = validate_texture(desc, &self.limits)?;
         self.textures.reserve()?;
-        let obj = self.allocate(|backend| backend.create_texture(&info, bytes))?;
+        let obj = self.allocate(bytes, |backend| backend.create_texture(&info, bytes))?;
         self.textures.insert(TextureEntry {
             info,
             bytes,
@@ -711,13 +848,18 @@ impl Device {
     /// As [`Self::destroy_buffer`].
     pub fn destroy_texture_view(&mut self, view: TextureView) -> Result<(), RhiError> {
         self.alive()?;
-        in_use(ResourceKind::TextureView, self.views.get(view)?.users)?;
+        self.check_view_unused(view)?;
         let entry = self.views.remove(view)?;
         self.backend.destroy_texture_view(entry.obj);
         // A texture cannot be destroyed while it has views, so the parent is alive.
         let parent = self.textures.get_mut(entry.info.texture)?;
         parent.views = parent.views.saturating_sub(1);
         Ok(())
+    }
+
+    /// [`RhiError::ResourceInUse`] while a bind group names the view.
+    pub(crate) fn check_view_unused(&self, view: TextureView) -> Result<(), RhiError> {
+        in_use(ResourceKind::TextureView, self.views.get(view)?.users)
     }
 
     // -- samplers -------------------------------------------------------------------------
@@ -841,8 +983,8 @@ impl Device {
         })?;
         words.extend_from_slice(source);
         let (admission, features) = (self.backend.admission(), self.features);
-        let task = executor.unblock(move || admission.admit(ShaderSource::SpirV(&words), features));
-        Ok(PendingShaderModule::new(self.id, task))
+        let check = move || admission.admit(ShaderSource::SpirV(&words), features);
+        Ok(PendingShaderModule::new(self.id, executor, check))
     }
 
     /// Installs a checked shader module: `None` while it is checked, then its result once.
@@ -1323,6 +1465,10 @@ impl Device {
     /// Creates a render pipeline, compiling it on the calling thread unless an equal one is in
     /// the pipeline cache. Its layout cannot be destroyed while it lives.
     ///
+    /// While [`Self::compile_render_pipeline`] works on an equal
+    /// pipeline, this one compiles it itself if that has not begun, and waits for it if it has:
+    /// a pipeline that is needed now never stands behind others in the executor's queue.
+    ///
     /// # Errors
     ///
     /// The handles' errors; [`RhiError::ShaderInterface`] when a shader does not fit the
@@ -1407,7 +1553,9 @@ impl Device {
         };
         let made = match prepared {
             Prepared::Cached(obj) => Ok((obj, false)),
-            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+            Prepared::Compile(job) => (self.failures.pipeline())
+                .and_then(|()| job.run())
+                .map(|obj| (obj, true)),
         };
         let finished = made.map(|(obj, compiled)| Finished {
             sources,
@@ -1422,6 +1570,9 @@ impl Device {
     /// Validates a render pipeline now and compiles it on `executor`'s blocking pool, off the
     /// frame thread (a cache hit needs no compilation). Install the result with
     /// [`Self::poll_render_pipeline`] or [`Self::wait_render_pipeline`].
+    ///
+    /// Equal requests share one compilation: while one compiles, the others hold no thread of the
+    /// pool. One that has not begun can be taken back with [`PendingRenderPipeline::cancel`].
     ///
     /// # Errors
     ///
@@ -1452,11 +1603,17 @@ impl Device {
             layout: desc.layout,
             modules: [Some(desc.vertex.module), desc.fragment.map(|f| f.module)],
         };
+        let (kind, parts) = ((self.id, ResourceKind::RenderPipeline), (key, info));
         Ok(PendingRenderPipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
-            Prepared::Compile(job) => {
-                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
-            }
+            Prepared::Cached(obj) => Pending::ready(kind, sources, parts, Ok(obj)),
+            Prepared::Compile(job) => match self.failures.pipeline() {
+                Err(error) => Pending::ready(kind, sources, parts, Err(error)),
+                Ok(()) => {
+                    let shared = job.shared();
+                    let job = move || job.run_unless_shared();
+                    Pending::compiling(kind, sources, parts, executor, shared, job)
+                }
+            },
         }))
     }
 
@@ -1471,7 +1628,7 @@ impl Device {
         &mut self,
         pending: &mut PendingRenderPipeline,
     ) -> Option<Result<RenderPipeline, RhiError>> {
-        let finished = pending.0.poll()?;
+        let finished = pending.0.poll(self.id)?;
         Some(self.install(finished, Self::install_render))
     }
 
@@ -1486,7 +1643,7 @@ impl Device {
         &mut self,
         pending: PendingRenderPipeline,
     ) -> Result<RenderPipeline, RhiError> {
-        let finished = pending.0.wait();
+        let finished = pending.0.wait(self.id);
         self.install(finished, Self::install_render)
     }
 
@@ -1608,7 +1765,9 @@ impl Device {
         };
         let made = match prepared {
             Prepared::Cached(obj) => Ok((obj, false)),
-            Prepared::Compile(job) => job.run().map(|obj| (obj, true)),
+            Prepared::Compile(job) => (self.failures.pipeline())
+                .and_then(|()| job.run())
+                .map(|obj| (obj, true)),
         };
         let finished = made.map(|(obj, compiled)| Finished {
             sources,
@@ -1636,11 +1795,17 @@ impl Device {
             layout: desc.layout,
             modules: [Some(desc.module), None],
         };
+        let (kind, parts) = ((self.id, ResourceKind::ComputePipeline), (key, info));
         Ok(PendingComputePipeline(match prepared {
-            Prepared::Cached(obj) => Pending::cached(sources, key, info, obj),
-            Prepared::Compile(job) => {
-                Pending::compiling(sources, key, info, executor.unblock(move || job.run()))
-            }
+            Prepared::Cached(obj) => Pending::ready(kind, sources, parts, Ok(obj)),
+            Prepared::Compile(job) => match self.failures.pipeline() {
+                Err(error) => Pending::ready(kind, sources, parts, Err(error)),
+                Ok(()) => {
+                    let shared = job.shared();
+                    let job = move || job.run_unless_shared();
+                    Pending::compiling(kind, sources, parts, executor, shared, job)
+                }
+            },
         }))
     }
 
@@ -1653,7 +1818,7 @@ impl Device {
         &mut self,
         pending: &mut PendingComputePipeline,
     ) -> Option<Result<ComputePipeline, RhiError>> {
-        let finished = pending.0.poll()?;
+        let finished = pending.0.poll(self.id)?;
         Some(self.install(finished, Self::install_compute))
     }
 
@@ -1666,7 +1831,7 @@ impl Device {
         &mut self,
         pending: PendingComputePipeline,
     ) -> Result<ComputePipeline, RhiError> {
-        let finished = pending.0.wait();
+        let finished = pending.0.wait(self.id);
         self.install(finished, Self::install_compute)
     }
 

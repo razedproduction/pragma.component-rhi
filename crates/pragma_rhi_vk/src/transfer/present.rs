@@ -690,6 +690,9 @@ impl Chain {
 pub(super) struct Queue {
     pub(super) raw: vk::Queue,
     chains: Vec<Chain>,
+    /// The timeline that [`Core::drain`] signals last, once there is one, and its last value.
+    pub(super) marker: vk::Semaphore,
+    pub(super) marked: u64,
 }
 
 impl Queue {
@@ -709,6 +712,8 @@ impl Queue {
         Self {
             raw,
             chains: Vec::new(),
+            marker: vk::Semaphore::null(),
+            marked: 0,
         }
     }
 
@@ -838,9 +843,9 @@ impl Core {
         if super::fault(super::Fault::ChainDrain).is_err() {
             return false;
         }
-        // SAFETY: the locked queue is the only one of the device, so it is the only one that
-        // ever submitted or presented anything of the chain.
-        if !retired(unsafe { self.queue_wait_idle(raw) }) {
+        // The locked queue is the only one of the device, so it is the only one that ever
+        // submitted or presented anything of the chain.
+        if !retired(self.drain(&mut queue)) {
             return false;
         }
         let mut chain = queue.chains.swap_remove(at);
@@ -895,18 +900,12 @@ impl Core {
         Ok(())
     }
 
-    #[allow(unsafe_code)]
     fn wait_fill(&self, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
         if value == 0 {
             return Ok(());
         }
-        let (semaphores, values) = ([timeline], [value]);
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        // SAFETY: a value an accepted submission signals; arrays live through the wait.
-        unsafe { self.wait_semaphores(&info, u64::MAX) }?;
-        Ok(())
+        let waited = self.wait_value(timeline, value);
+        waited.map_err(|e| self.gave_up(e))
     }
 
     /// The semaphores and fills of a new swapchain's images. The caller destroys the chain on

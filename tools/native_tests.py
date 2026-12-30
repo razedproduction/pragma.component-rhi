@@ -84,12 +84,24 @@ SUITES = {
     "background": (FACADE, "lib", ["background", "--ignored"] + ONE, []),
     # Readbacks use their staging buffers again (DECISIONS.md #81).
     "uploads": (FACADE, "lib", ["upload", "--ignored"] + ONE, []),
+    # More uploads and commands than one submission holds, and what fails alone (#112).
+    "upload-limits": (FACADE, "uploads", ALL + ONE + ["--skip", "native_uploads_beyond"], []),
+    "upload-flood": (FACADE, "uploads", ["native_uploads_beyond", "--ignored"] + ONE, []),
+    # Pipeline jobs, and waits for a queue that is stuck: what it uses is left behind (#116, #117).
+    "leaf-jobs": (LEAF, "lib", ["transfer::jobs", "--ignored"] + ONE, []),
+    "leaf-waits": (LEAF, "lib", ["transfer::waits", "--ignored"] + ONE, []),
+    # Query pools are replaced whole, and a loss found there is noted.
+    "leaf-timestamps": (LEAF, "lib", ["transfer::timestamps", "--ignored"] + ONE, []),
+    "pipeline": (FACADE, "pipeline", ["--ignored"] + ONE, []),
+    "hang": (FACADE, "device_loss", ["--ignored"] + ONE, []),
     # The golden scenes, drawn by the facade and by the closed profile.
     "closed": (FACADE, "rhi_golden", ["--compare-closed", "target/slang"], ["Closed compute"]),
 }
 STAGED = ["headless", "oracle", "compute", "textures", "render", "limits", "leaf-dispatch",
           "leaf-render"]
 EXTRA = {"depth-stored": {"PRAGMA_RHI_DEPTH_STORED": "1"}}  # more environment for a suite
+# The layer walks every staged range at each of 2^18 barriers, which takes too long.
+UNVALIDATED = ["upload-flood"]
 NAMED = ["scan", "slang", "closed"]  # these print the adapter
 
 SETTINGS = """khronos_validation.validate_sync = true
@@ -136,12 +148,16 @@ def run(name, suite, executables, env, options):
     command = [executables[package, target], *arguments]
     if not golden:
         command.append("--nocapture")
+    validation = options.validation and name not in UNVALIDATED
+    env = {**env, **EXTRA.get(name, {})}
+    if not validation:
+        env.pop("VK_INSTANCE_LAYERS", None)
     log = LOGS / f"{'staged-' if options.staged else ''}{name}.log"
     start = time.monotonic()
     with log.open("w", encoding="utf-8") as sink:
         try:
             code = subprocess.run(command, cwd=ROOT if golden else ROOT / "crates" / package,
-                                  env={**env, **EXTRA.get(name, {})}, stdout=sink, stderr=subprocess.STDOUT,
+                                  env=env, stdout=sink, stderr=subprocess.STDOUT,
                                   timeout=900).returncode
         except subprocess.TimeoutExpired:
             code = "no end after 900 s"
@@ -152,7 +168,7 @@ def run(name, suite, executables, env, options):
     wrong += [f"the log lacks `{line}`" for line in expected if line not in text]
     if name in NAMED and options.driver not in text:
         wrong.append(f"the adapter is not {options.driver}")
-    if options.validation:
+    if validation:
         check = subprocess.run([sys.executable, ROOT / "tools" / "check_validation.py", log],
                                capture_output=True, text=True)
         if check.returncode != 0:

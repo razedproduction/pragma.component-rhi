@@ -3187,13 +3187,96 @@ cargo test -p pragma_rhi --all-features --test reads -- --include-ignored --test
 Remove-Item Env:VK_INSTANCE_LAYERS
 ```
 
+### Faults found by four reviewers: review — 2026-12-30
+
+Range `0cde227..ff18f5a` on `claude/fixes-after-review`. Four reviewers read the RHI at `0cde227`; the owner
+approved the list. For each fault a test failed first, on Null or on lavapipe, and then passed. None
+of the twenty was refuted.
+
+- [x] 1, 5, 17: frames of surfaces and the uploads into them (#113). 2: uploads without a submission (#112).
+- [x] 3, 4: vectors and nesting of shaders before naga sees them (#114), tested on a stack of 1 MiB.
+- [x] 6, 8, 14: background compilations are found, seen, taken back, shared and made to fail (#116).
+- [x] 7: every wait for the GPU has an end (#117). The tests block the queue of lavapipe for real, with a
+  semaphore that nobody signals, and tear the device down.
+- [x] 9: usage scopes with an index (#118). 11: `trim_uploads` (#120).
+- [x] 10, 19: spilled values, workgroup arrays one by one (#115).
+- [x] 12: empty ranges (#119). 13: a filtering sampler for a depth texture names both bindings.
+- [x] 15: `Device::submit` of the leaf waits for shaders. Validation of whole submissions reported
+  `WRITE_AFTER_READ` before, and nothing since. 16: loss while reading timestamps, and pools that
+  are replaced only by pools that exist. 20: `live_samplers` and `live_texture_views`.
+- [x] E: the GPU time of a submission and several submissions in a frame, a proposal alone (#121).
+
+**API.** Additive; `cargo semver-checks` against `0cde227` finds no break. What behaves in another way is
+ledger L-44. Unsafe: 190 sites, 189 before: one less in the library, two more in the tests of a stuck queue
+(`layers.toml`, #117).
+
+**Checks.** On Linux with lavapipe (Mesa, LLVM 20.1.2): fmt; Clippy for the workspace with all features and
+for Null alone; 512 tests of the workspace and doctests; Null alone; Rust 1.88 with all targets and doctests;
+rustdoc without warnings; `cargo deny`; the audit of layers and unsafe; semver; Miri, 70 of 70; four fuzz
+targets for 60 s each; `spirv-val` for the shipped shaders and for 100,000 mutants; the golden images; the
+native suites under synchronization validation, 32 of 34 silent, and with `--staged`, 7 of 8. The others are
+`textures` and `depth-stored`, whose reports come from the layer and are the same at `0cde227` (Gaps).
+
+**Bench against `0cde227`**, on Null, three rounds, nothing slower beyond noise: 1,000 draws 1.01, a frame of
+them 1.04, copies 0.97, recording 1.00 to 1.04, resources 0.99 to 1.05. No new heap calls in a warm frame:
+1,000 draws take 12, were 13. The gate found one mistake of this work, a reservation that cost 1,000 draws
+3 µs; it is gone (#118).
+
+| Pass with | 8 | 100 | 2,000 | 20,000 |
+|---|---|---|---|---|
+| buffers, before | 1.9 µs | 6.4 µs | 1,029 µs | 124,900 µs |
+| buffers, now | 1.7 µs | 3.7 µs | 38 µs | 505 µs |
+| textures, before | 3.5 µs | 10.0 µs | 973 µs | 127,400 µs |
+| textures, now | 1.8 µs | 7.0 µs | 71 µs | 1,102 µs |
+
+#### Gaps
+
+- No GPU in this review. A real hang was not tried: the queue was blocked, the hardware was not.
+- What a driver does with a device that is left behind, and whether the process then ends cleanly, is
+  known for lavapipe alone.
+- A driver that does not return from a submission, a presentation or the compiler still holds the program:
+  Vulkan has no limit for these.
+- The validation layer 1.3.275 of the machine used reports `textures` and `depth-stored`, as at `0cde227`.
+- `upload-flood` runs without the validation layer, which walks every staged range at each of 262,144
+  barriers.
+- On native a device holds at most 16,384 texture views and as many bind groups. A scene with more
+  textures than that needs arrays; the limit is named now, not raised.
+- `cargo audit` reports three advisories for `serde_json` 1.0.154. It comes with criterion, for the benches
+  alone; `cargo deny`, which CI runs, leaves such packages out.
+
+#### Commands for the GTX 650, Windows
+
+```powershell
+git fetch origin claude/fixes-after-review; git switch claude/fixes-after-review; git pull --ff-only
+```
+
+All suites, first without and then with validation. A window opens for some.
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --no-validation
+```
+
+```powershell
+python tools/native_tests.py --driver "" --jobs 1 --only upload-limits,leaf-jobs,leaf-waits,leaf-timestamps,leaf-dispatch,pipeline,hang,render,limits,depth
+```
+
+What to look at:
+
+1. `leaf-waits` and `hang` end in seconds, and the process ends by itself after a device was left behind.
+   Then `--only lifetimes` passes in a new process: the driver has recovered.
+2. `limits`: `live_samplers` comes at 4,000 or at what the card says.
+3. `render`: empty vertex and index ranges, also at the end of a buffer.
+4. A laptop or a machine with two cards, if there is one: `configure_surface` on the card that cannot present
+   fails, and the first one goes on with its frame.
+5. The renderer's own scenes: every shader is still accepted, and nothing meets the limit of 60 seconds.
+
 ### Open in the RHI — 2026-12-28
 
 Every open box, gap and open question of this file was read again at `f81119d`. Four boxes were
 done and are marked above with their evidence: Slang on demand (V2), input and guide (V6), Windows
 CI (V6), the release of 1.0.0 (M6). The boxes that stay open are the first six rows. What the
 records call open and is not in this table was answered or overtaken by a later one; the
-list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 in part.
+list is below. Rows 15, 17 and 21 are closed since (#117, #103, #101), and rows 7 and 13 in part. Row 24 is new.
 
 | # | Open | Whose | Proposal |
 |---|---|---|---|
@@ -3211,7 +3294,8 @@ list is below. Rows 17 and 21 are closed since (#103, #101), and rows 7 and 13 i
 | 12 | Pipelines have no budget of memory; hot reload of many modules walks the pipeline cache (S10) | RHI | Ask the renderer for numbers: it has 398 pipelines now, far below 8192 |
 | 13 | `continue` inside a loop is refused, as `loop-exit` (V5). Null refuses it now, too (#101) | RHI, naga | Report it to naga. Our own reader of the shape would be a second front end; the renderer writes such loops with an `if` |
 | 14 | Done (#110, #111): a depth texture is read and compared with in one shader; `Texture2DArray.Load` without `int2` works | naga | Report both to naga, and the lost offset of a load |
-| 15 | A hang in a shader on a driver that does not reset waits for ever (V5) | RHI | A wait with an end that gives `DeviceLost` changes what a wait means: a decision, not a fix. Not urgent |
+| 15 | Done (#117): a wait for a GPU that hangs ends after `Device::set_wait_limit`, 60 s by default, with `GpuHung` and a lost device | RHI | Vulkan has no limit for a driver that does not return from a submission, a presentation or the compiler |
+| 24 | GPU time of a whole submission, and more than three submissions in flight | owner | Proposed in #121: the time now, the slots with their first user |
 | 16 | Names of objects for debuggers (V6) | RHI | `VK_EXT_debug_utils` after 2.0.0; adds unsafe |
 | 18 | ASTC and a Linux GPU never ran; one GPU was tried in all | owner | Any newer card or laptop for one evening before 2.0.0 is widely used |
 | 19 | Required checks of `main`; 1.1.0 and 1.2.0 without tags; date of 2.0.0 (V6) | owner | As proposed in V6 |

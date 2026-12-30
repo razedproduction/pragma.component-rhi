@@ -6,6 +6,58 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and lists every break.
 
+### Added (faults found in review)
+
+- `Device::set_wait_limit` and `wait_limit`, 60 seconds by default, and `RhiError::GpuHung`: a GPU that
+  hangs without a reset ends the wait and the device, not the program (DECISIONS #117, ledger L-44).
+- `has_begun` and `cancel` on `PendingRenderPipeline`, `PendingComputePipeline` and
+  `PendingShaderModule` (DECISIONS #116).
+- `Device::trim_uploads` returns the staging memory that nothing uses (DECISIONS #120).
+- `Device::simulate_failure` with `SimulatedFailure`: the next compilation, allocation or wait fails, to
+  test what a program does about it, on every backend (DECISIONS #116, #117).
+- `RhiError::UploadsDiscarded`; `MAX_SUBMISSION_COMMANDS` and `MAX_SUBMISSION_OFFSETS`
+  (DECISIONS #112).
+- Leaf: `Error::Hung`, `Device::set_wait_limit`, `wait_limit`.
+
+### Changed (faults found in review)
+
+- A submission holds at most 262,144 commands and as many dynamic offsets on Null, too, and more is
+  `LimitExceeded` (DECISIONS #112, ledger L-44).
+- `present` and `discard_frame` submit pending uploads first if one of them goes into a frame
+  (DECISIONS #113, ledger L-44).
+- Empty vertex and index ranges draw nothing on every backend. A direct indexed draw whose vertex range
+  holds no whole vertex is `InvalidCommand` (DECISIONS #119, ledger L-44).
+- A filtering sampler for a depth texture is `ShaderInterface` with both bindings, on Null, too; native
+  said `Backend` (ledger L-44).
+- Shaders: the rules `vector-size` (new), `control-flow-nesting`, `type-nesting` and `variable-size` count
+  what naga really makes of a module (DECISIONS #114, #115, ledger L-44).
+- Polling a pending pipeline on another device is `ForeignHandle` and leaves it to its own (DECISIONS #116,
+  ledger L-44).
+- No sampler or texture view left is `LimitExceeded` with `live_samplers` or `live_texture_views`; it was
+  `OutOfMemory` with 0 bytes.
+
+### Changed (speed, faults found in review)
+
+- Validation of a pass grows with the number of its resources and not with their square: 20,000
+  buffers took 125 ms and take 0.5 ms, on Null. Its storage is used again (DECISIONS #118).
+- Equal compilations share one and do not hold a thread of the executor each (DECISIONS #116).
+
+### Fixed (faults found in review)
+
+- An upload into a surface frame that ended without a submission made every later submission, read and
+  destruction fail; on Null it took unrelated uploads with it (DECISIONS #113).
+- More than 262,144 uploads without a submission, or one that found no memory, stopped the
+  device for good (DECISIONS #112).
+- A `configure_surface` that failed on another device took the acquired frame from its owner, and a
+  frame of a surface that was dropped or taken over stayed in the owner's tables for ever (DECISIONS #113).
+- A small shader could ask for gigabytes while it was read, or overflow the stack by deep nesting
+  (DECISIONS #114).
+- Native: an array that is a value and is indexed at run time got past the limit for variables, and one
+  workgroup array copied whole made the others of its module refused (DECISIONS #115).
+- Native: an equal pipeline was "still being compiled" for a moment after its compilation (DECISIONS #116).
+- Leaf: `Device::submit` waits for the writes of earlier shaders, not of transfers alone; a loss found by
+  `read_timestamps` is noted; `enable_timestamps` keeps the old pools if there is no memory for new ones.
+
 ### Added (gaps found by the renderer)
 
 - `Adapter::memory` and `Device::memory_budget`: the size of the device's memory, and what this

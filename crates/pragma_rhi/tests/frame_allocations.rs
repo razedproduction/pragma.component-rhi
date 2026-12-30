@@ -89,6 +89,21 @@ fn warm_frame_allocations(draws: u32) -> Result<usize, pragma_rhi::RhiError> {
     Ok(calls / 64)
 }
 
+/// Heap calls of warm Null frames whose one pass uses `count` buffers or textures.
+fn warm_wide_allocations(count: usize, textures: bool) -> Result<usize, pragma_rhi::RhiError> {
+    let mut device = common::null_device();
+    let pass = [common::wide_pass(&mut device, count, textures)];
+    let mut frame = || -> Result<(), pragma_rhi::RhiError> {
+        device.begin_frame()?;
+        device.submit_ref(&pass)?;
+        device.end_frame()
+    };
+    (0..8).try_for_each(|_| frame())?;
+    let (result, calls, _) = measure(|| (0..64).try_for_each(|_| frame()));
+    result?;
+    Ok(calls / 64)
+}
+
 /// Heap calls per warm Null frame of eight copies, all in one copy pass or none of them.
 fn warm_copy_allocations(in_a_pass: bool, timed: bool) -> Result<usize, pragma_rhi::RhiError> {
     use pragma_rhi::{BufferDescriptor, BufferUsages, CommandEncoder, PassTimes};
@@ -139,6 +154,17 @@ fn a_warm_frame_allocates_nothing() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("warm Null frame heap calls: clear pass {clear}, 1000 draws {draws}");
     assert_eq!(clear, 0);
     assert!(draws <= 13, "{draws} heap calls per frame of 1000 draws");
+    // What a pass uses is noted in storage that stays (DECISIONS.md #118). Only the list of its
+    // commands grows, from 4 to 8192 in 11 steps; with the notes it was 26 calls and not 6.
+    for textures in [false, true] {
+        let few = warm_wide_allocations(8, textures)?;
+        let many = warm_wide_allocations(5_000, textures)?;
+        eprintln!("warm Null frame heap calls: 8 resources {few}, 5000 {many}");
+        assert!(
+            many <= few.saturating_add(11),
+            "{many} beside {few}, textures: {textures}"
+        );
+    }
     // A copy pass takes none, timed or not.
     let plain = warm_copy_allocations(false, false)?;
     for timed in [false, true] {

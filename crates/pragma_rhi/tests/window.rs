@@ -1155,3 +1155,94 @@ fn measure_acquire_and_present() -> Result {
     }
     Ok(())
 }
+
+/// An upload into the frame that no submission took along is made before the frame goes, and
+/// the device stays usable. As in `tests/surface.rs` on Null.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_frame_ends_after_the_uploads_that_wait_for_it() -> Result {
+    each(|kind| {
+        let mut r = rig(kind)?;
+        let config = r.configure(SIZE)?;
+        if !config.usage.contains(TextureUsages::COPY_DST) {
+            eprintln!("{kind:?}: no copies into its images");
+            return Ok(());
+        }
+        let (d, s) = (&mut r.device, &mut r.surface);
+        let beside = d.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        })?;
+        let texels = vec![9; SIZE.0 as usize * SIZE.1 as usize * 4];
+        for (round, present) in [true, false, true].into_iter().enumerate() {
+            let marker = [round as u8 + 1; 4];
+            let frame = acquire(d, s)?;
+            d.upload_buffer(beside, 0, &marker)?;
+            d.upload_texture(
+                TexelCopyTextureInfo::new(frame.texture),
+                &texels,
+                TexelCopyBufferLayout::default(),
+                extent(SIZE),
+            )?;
+            if present {
+                d.present(s)?;
+            } else {
+                d.discard_frame(s)?;
+            }
+            d.submit([])?;
+            assert_eq!(d.read_buffer(beside, 0, 4)?, marker);
+        }
+        // The surface goes first: its upload goes with it, and the one beside it stays.
+        let frame = acquire(d, s)?;
+        d.upload_buffer(beside, 0, &[7; 4])?;
+        d.upload_texture(
+            TexelCopyTextureInfo::new(frame.texture),
+            &texels,
+            TexelCopyBufferLayout::default(),
+            extent(SIZE),
+        )?;
+        let next = r.instance.create_surface(r.window.clone())?;
+        drop(std::mem::replace(s, next));
+        d.submit([])?;
+        assert_eq!(d.read_buffer(beside, 0, 4)?, [7; 4]);
+        assert_eq!(d.live(ResourceKind::Texture), 0);
+        assert_eq!(d.live(ResourceKind::TextureView), 0);
+        d.destroy_buffer(beside)?;
+        Ok(())
+    })
+}
+
+/// A device that fails to take the surface over leaves the frame with its owner.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_refused_takeover_leaves_the_frame_to_its_owner() -> Result {
+    each(|kind| {
+        let mut r = rig(kind)?;
+        let good = r.configure(SIZE)?;
+        let mut other = r.adapter.request_device(&DeviceDescriptor::default())?;
+        for bad in [
+            SurfaceConfiguration { width: 0, ..good },
+            SurfaceConfiguration {
+                format: TextureFormat::R8Unorm,
+                ..good
+            },
+        ] {
+            let frame = acquire(&mut r.device, &mut r.surface)?;
+            assert!(other.configure_surface(&mut r.surface, &bad).is_err());
+            r.device.submit([clear(frame.view, BACK)])?;
+            r.device.present(&mut r.surface)?;
+            acquire(&mut r.device, &mut r.surface)?;
+            assert!(other.configure_surface(&mut r.surface, &bad).is_err());
+            r.device.discard_frame(&mut r.surface)?;
+        }
+        // One that succeeds takes the frame along, and it leaves the tables of its owner.
+        acquire(&mut r.device, &mut r.surface)?;
+        other.configure_surface(&mut r.surface, &good)?;
+        r.device.poll()?;
+        assert_eq!(r.device.live(ResourceKind::Texture), 0);
+        acquire(&mut other, &mut r.surface)?;
+        other.present(&mut r.surface)?;
+        Ok(())
+    })
+}

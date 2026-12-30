@@ -665,17 +665,16 @@ impl Device {
         if let Some(lane) = &mut self.staging.lane {
             lane.value = value;
         }
-        let wait = vk::SemaphoreWaitInfo::default()
-            .semaphores(&signals)
-            .values(&values);
-        // SAFETY: the signal was accepted by this live device; arrays live through the wait.
-        let waited = unsafe { self.raw.wait_semaphores(&wait, u64::MAX) };
+        let waited = self.raw.wait_value(semaphore, value);
         #[cfg(test)]
         let waited = waited.and(
             super::fault(super::Fault::LaneWait).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY),
         );
         // Without the wait the lane, the blocks and the buffers may be in use for good.
-        waited.map_err(|_| Error::Lost)?;
+        waited.map_err(|e| match self.raw.gave_up(e) {
+            hung @ Error::Hung(_) => hung,
+            _ => Error::Lost,
+        })?;
         self.staged_sent(0);
         self.poll(None).map(|_| ())
     }

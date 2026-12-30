@@ -157,8 +157,9 @@ impl State {
     #[allow(unsafe_code)]
     pub(super) fn destroy(&mut self, r: &ash::Device) {
         for pool in self.pools.drain(..) {
-            // SAFETY: called only once no submission that wrote the pool is pending: after
-            // the device drained at teardown, or after waiting for `until` on replacement.
+            // SAFETY: called only once no submission that wrote the pool is pending: after the
+            // device drained at teardown, after waiting for `until` on replacement, or before
+            // the pool was ever written, when another one could not be created.
             unsafe { r.destroy_query_pool(pool.raw, None) }
         }
         self.queries = 0;
@@ -172,12 +173,14 @@ impl Device {
     }
 
     /// Creates `slots` query pools of `queries` timestamps each, replacing earlier ones
-    /// after the submissions that wrote them completed.
-    #[allow(unsafe_code)]
+    /// after the submissions that wrote them completed. After an error the earlier ones are as
+    /// they were.
     pub fn enable_timestamps(&mut self, slots: u32, queries: u32) -> Result<(), Error> {
-        if self.lost {
-            return Err(Error::Lost);
-        }
+        self.run(|d| d.create_pools(slots, queries))
+    }
+
+    #[allow(unsafe_code)]
+    fn create_pools(&mut self, slots: u32, queries: u32) -> Result<(), Error> {
         if self.timestamp_period_ns().is_none() {
             return Err(Error::Unavailable);
         }
@@ -188,31 +191,51 @@ impl Device {
         {
             return Err(Error::Interface("too many or no timestamp queries"));
         }
-        let busy = self.dispatch.timing.pools.iter().map(|p| p.until).max();
-        if let Some(busy) = busy.filter(|i| *i > self.completed) {
-            self.poll(Some(busy))?;
-        }
-        self.dispatch.timing.destroy(&self.raw);
-        self.dispatch
-            .timing
-            .pools
+        let mut new = State {
+            pools: Vec::new(),
+            queries,
+        };
+        new.pools
             .try_reserve_exact(slots as usize)
             .map_err(|_| Error::Memory(0))?;
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(queries);
         for _ in 0..slots {
+            #[cfg(test)]
+            let injected = match new.pools.len() {
+                1 => super::fault(super::Fault::QueryPool),
+                _ => Ok(()),
+            };
+            #[cfg(not(test))]
+            let injected = Ok(());
             // SAFETY: a timestamp pool with a bounded, nonzero count on a live device whose
             // queue family has valid timestamp bits. The pool is stored at once and
             // destroyed by `State::destroy`.
-            let raw = unsafe { self.raw.create_query_pool(&info, None)? };
-            self.dispatch.timing.pools.push(Pool {
-                raw,
-                until: 0,
-                used: 0,
+            let raw = injected.and_then(|()| unsafe {
+                self.raw.create_query_pool(&info, None).map_err(Error::from)
             });
+            match raw {
+                Ok(raw) => new.pools.push(Pool {
+                    raw,
+                    until: 0,
+                    used: 0,
+                }),
+                Err(e) => {
+                    new.destroy(&self.raw);
+                    return Err(e);
+                }
+            }
         }
-        self.dispatch.timing.queries = queries;
+        let busy = self.dispatch.timing.pools.iter().map(|p| p.until).max();
+        if let Some(busy) = busy.filter(|i| *i > self.completed)
+            && let Err(e) = self.poll(Some(busy))
+        {
+            new.destroy(&self.raw);
+            return Err(e);
+        }
+        self.dispatch.timing.destroy(&self.raw);
+        self.dispatch.timing = new;
         Ok(())
     }
 
@@ -226,8 +249,12 @@ impl Device {
     /// The raw ticks of the queries the slot's last submission wrote, from query 0, into
     /// `out`; returns how many. `None` while that submission is still running. A query that
     /// was not written reads as 0. Never waits.
-    #[allow(unsafe_code)]
     pub fn read_timestamps(&mut self, slot: u32, out: &mut [u64]) -> Result<Option<usize>, Error> {
+        self.run(|d| d.read_pool(slot, out))
+    }
+
+    #[allow(unsafe_code)]
+    fn read_pool(&mut self, slot: u32, out: &mut [u64]) -> Result<Option<usize>, Error> {
         let pool = *self
             .dispatch
             .timing
@@ -251,6 +278,10 @@ impl Device {
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
                 )
             };
+            #[cfg(test)]
+            let result = result.and(
+                super::fault(super::Fault::QueryRead).map_err(|_| vk::Result::ERROR_DEVICE_LOST),
+            );
             match result {
                 Ok(()) | Err(vk::Result::NOT_READY) => {}
                 Err(e) => return Err(e.into()),
@@ -261,3 +292,6 @@ impl Device {
         Ok(Some(count))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1214,3 +1214,45 @@ fn native_workgroup_memory() -> Result {
     }
     Ok(())
 }
+
+/// The last sampler and texture view are named as limits, not as memory that ran out, and
+/// destroying one makes room.
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn samplers_and_views_run_out_by_name() -> Result {
+    let mut d = device(|_| {})?;
+    let sampler = SamplerDescriptor::default();
+    let mut last = d.create_sampler(&sampler)?;
+    let refused = loop {
+        match d.create_sampler(&sampler) {
+            Ok(next) => last = next,
+            Err(refused) => break refused,
+        }
+    };
+    exceeds::<()>(Err(refused), "live_samplers");
+    d.destroy_sampler(last)?;
+    d.create_sampler(&sampler)?;
+
+    let texture = d.create_texture(&TextureDescriptor {
+        size: Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        ..TextureDescriptor::default()
+    })?;
+    let view = TextureViewDescriptor::default();
+    let mut last = d.create_texture_view(texture, &view)?;
+    let refused = loop {
+        match d.create_texture_view(texture, &view) {
+            Ok(next) => last = next,
+            Err(refused) => break refused,
+        }
+    };
+    exceeds::<()>(Err(refused), "live_texture_views");
+    d.destroy_texture_view(last)?;
+    d.create_texture_view(texture, &view)?;
+    Ok(())
+}

@@ -577,13 +577,18 @@ prints what each costs.
 | `module-size` | 262,144 words (1 MiB) |
 | `header`, `instruction-length` | a little-endian SPIR-V header; instructions that fill the module |
 | `id-bound` | 65,536 |
-| `control-flow-nesting` | 128 |
+| `control-flow-nesting` | 128 blocks, each inside the one before, counted as naga nests them: every branch of a condition or a `switch` and every loop is one, with or without a merge instruction |
+| `vector-size` | 2 to 4 components |
 | `type-nesting` | 32 |
 | `functions` | 4,096 |
 | `entry-points` | 64 |
 | `array-size` | 2^24 elements |
 | `recursion` | no function calls itself, directly or not |
 | `translator-panic` | naga panicked on the module |
+
+A module that nests more than 8 blocks is read and admitted on a thread of its own with a stack of
+8 MiB: a debug build of naga takes 40 KB for each level, which 128 levels would not find on the
+stack of a caller. The leaf measures a module it is given in the same way, for blocks and types.
 
 **Rules of the native provider.**
 
@@ -598,14 +603,14 @@ prints what each costs.
 | `loop-exit` | a loop left from inside a `switch` (below) |
 | `loop-scope`, `loop-end` | the end of a loop's body reads a value that a `continue` skipped, or discards |
 | `type-layout`, `constant-expression` | array elements or members that overlap; a constant computed or made of a named constant vector |
-| `workgroup-layout` | one structure or nested array used in a buffer and in workgroup memory |
+| `workgroup-layout` | one structure, nested array, or array that is copied whole used in a buffer and in workgroup memory |
 | `graphics-storage`, `graphics-workgroup` | writable buffers, storage textures or workgroup memory in a vertex or fragment stage |
 | `depth-mode` (Null, too) | early fragment tests, an unchanged depth, or a bound on a depth that is not written |
 | `image-query` | the number of layers of a storage or multisampled texture |
 | `depth-texture` (Null, too) | of a texture that is read and compared with: a biased level or one that may lie between two, a gathered component other than the first, a comparison outside level 0 (below) |
 | `texel-offset` | a constant offset outside -8..=7, except of `Load`; an offset of `Load` that is no signed integer beside a signed coordinate (Null, too) |
 | `varying-location` | a value between stages at a location beyond what every device has |
-| `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all |
+| `variable-size` | a local or private variable over 65,536 bytes, or 1 MiB in all. An array or a matrix that is a value and is indexed at run time counts as well, because naga writes it to a variable: index the buffer instead of a copy of its array |
 | `expanded-size` | over 2^18 operations in a function with everything it calls |
 | `no-entry-point`, `entry-point-name`, `validation`, `translation` | a module without a usable entry point, or one naga refuses |
 
@@ -1057,7 +1062,11 @@ A compiled pipeline is cached per device under a key of everything it depends on
 is dropped with its module or layout. `compile_*_pipeline` validates on the calling thread and
 runs only the backend compilation on the pragma.core executor's blocking pool, on every provider
 (#77); `poll_*` installs the result on the device at a point the frame thread chooses, so the
-device has a single owner and no locks. `compile_shader_module` does the same for a module (#90),
+device has a single owner and no locks. `has_begun` tells whether a thread of the pool works on it,
+and `cancel` takes one back that waits. Equal requests share one compilation: while one thread is in
+the driver, the tasks of the others end at once and hold no thread, and an equal `create_*_pipeline`
+compiles on the thread of the caller, or waits there for one that has begun (#116).
+`compile_shader_module` does the same for a module (#90),
 all of whose checks run on the pool. A pipeline whose module was destroyed meanwhile works but
 is not cached (#78).
 
@@ -1109,6 +1118,11 @@ Uploads go through a **staging belt** (DECISIONS #19): `COPY_SRC` chunks, bounde
 and recorded as a copy that runs first in the next submission; a chunk is
 written again once its submission retired. A full belt reuses retired chunks,
 drops idle ones, then waits for the oldest chunk in flight (`UploadStats::stalls`).
+It keeps its chunks for the next burst until the program calls `Device::trim_uploads` (#120).
+A submission holds at most `MAX_SUBMISSION_COMMANDS` commands on every backend, and the belt submits
+its copies long before. After a submission that the program's commands broke, the copies wait for the
+next one; copies that fail alone are gone and reported as `UploadsDiscarded` (#112). Ending a surface
+frame submits the uploads into it first.
 `upload_async` runs the producer of the bytes (decoding, file I/O) on pragma.core's blocking pool
 and uploads when polled, so the device keeps a single owner.
 
@@ -1119,6 +1133,10 @@ memory, an out-of-date surface. All of them are `RhiError` variants returned fro
 observed them (`RhiError::Surface(SurfaceError::Outdated)` for the surface); none is a panic or an
 abort. After device loss every handle of that device returns
 `RhiError::DeviceLost` until the engine creates a new device.
+
+A GPU can also hang without a reset. No wait for it is without end: after `Device::set_wait_limit`
+(60 s by default) the waiting call returns `RhiError::GpuHung` and the device is lost. What the GPU
+may still use is then not destroyed but left behind until the process ends (DECISIONS #117).
 
 Recovery is a new device from the same adapter: handles of the lost device are `ForeignHandle`
 there, resources are rebuilt from the engine's own descriptions, a surface is taken over by

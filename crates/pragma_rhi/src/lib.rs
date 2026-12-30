@@ -315,7 +315,7 @@ pub use commands::{
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp,
     TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
 };
-pub use device::{Device, DeviceDescriptor};
+pub use device::{Device, DeviceDescriptor, SimulatedFailure};
 pub use error::RhiError;
 pub use frame::{FrameInfo, MAX_FRAMES_IN_FLIGHT, PerFrame, SubmissionIndex};
 pub use graph::{CommandGraph, CommandGraphBuilder};
@@ -347,6 +347,7 @@ pub use shader::{
     EntryPointInfo, ShaderModuleDescriptor, ShaderModuleInfo, ShaderSource, ShaderStage,
     ShaderStages,
 };
+pub use submit::{MAX_SUBMISSION_COMMANDS, MAX_SUBMISSION_OFFSETS};
 pub use surface::{
     CompositeAlphaMode, PresentMode, Surface, SurfaceCapabilities, SurfaceConfiguration,
     SurfaceError, SurfaceFrame,

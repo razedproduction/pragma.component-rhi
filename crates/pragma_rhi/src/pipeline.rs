@@ -1732,22 +1732,25 @@ fn check_bindings(
             layout_of(sampler),
             Some(BindingType::Sampler(SamplerBindingType::Filtering))
         );
-        let unfilterable = matches!(
-            layout_of(texture),
-            Some(BindingType::Texture {
-                sample_type: TextureSampleType::Float { filterable: false }
-                    | TextureSampleType::Sint
-                    | TextureSampleType::Uint,
-                ..
-            })
-        );
-        if filters && unfilterable {
-            let (group, number) = texture;
+        let what = match layout_of(texture) {
+            Some(BindingType::Texture { sample_type, .. }) => match sample_type {
+                TextureSampleType::Float { filterable: true } => None,
+                // Vulkan leaves it open whether a depth format is filtered without comparison.
+                TextureSampleType::Depth => Some("a depth texture, which"),
+                TextureSampleType::Float { filterable: false }
+                | TextureSampleType::Sint
+                | TextureSampleType::Uint => Some("a texture that"),
+            },
+            _ => None,
+        };
+        if let Some(what) = what.filter(|_| filters) {
+            let ((group, number), (at, with)) = (texture, sampler);
             return Err(mismatch(
                 stage,
                 format!(
-                    "@group({group}) @binding({number}) is not filterable and is sampled with a \
-                     filtering sampler"
+                    "@group({group}) @binding({number}) is {what} is not filterable, and is \
+                     sampled with the filtering sampler @group({at}) @binding({with}): use a \
+                     NonFiltering or Comparison sampler"
                 ),
             ));
         }

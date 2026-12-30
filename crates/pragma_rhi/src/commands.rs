@@ -11,6 +11,7 @@
 
 use core::ops::Range;
 
+use crate::RhiError;
 use crate::{
     BindGroup, Buffer, ComputePipeline, Extent3d, IndexFormat, RenderPipeline, Texture, TextureView,
 };
@@ -944,6 +945,36 @@ impl CommandEncoder {
         }
     }
 
+    /// Whether the last command found room, forgetting it if not: without this one mark a
+    /// lack of memory that is over would refuse the whole buffer.
+    pub(crate) fn recorded(&mut self) -> Result<(), RhiError> {
+        if core::mem::take(&mut self.out_of_memory) {
+            return Err(RhiError::out_of_memory(size_of::<Command>() as u64));
+        }
+        Ok(())
+    }
+
+    /// The number of commands recorded so far.
+    pub(crate) fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Takes out the copies into `texture` and returns the bytes they would have read.
+    pub(crate) fn forget_copies_to(&mut self, texture: Texture) -> u64 {
+        let mut bytes = 0_u64;
+        self.commands.retain(|command| match command {
+            Command::CopyBufferToTexture { src, dst, size } if dst.texture == texture => {
+                let rows = u64::from(src.layout.rows_per_image.unwrap_or(1))
+                    .saturating_mul(u64::from(size.depth_or_array_layers));
+                let row = u64::from(src.layout.bytes_per_row.unwrap_or(0));
+                bytes = bytes.saturating_add(rows.saturating_mul(row));
+                false
+            }
+            _ => true,
+        });
+        bytes
+    }
+
     /// Continues recording a finished buffer (the device's pending uploads after a rejected
     /// submission).
     pub(crate) fn from_buffer(buffer: CommandBuffer) -> Self {
@@ -1078,6 +1109,10 @@ impl RenderPass<'_> {
 
     /// Binds a range of a buffer with [`BufferUsages::VERTEX`](crate::BufferUsages::VERTEX) to
     /// vertex buffer `slot` (`size: None` takes the rest of the buffer).
+    ///
+    /// The range may be empty, `Some(0)` or an offset at the end of the buffer, as an empty mesh
+    /// has it: draws of nothing are accepted with it, indirect ones draw nothing, and one that
+    /// needs a vertex is refused.
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: Buffer, offset: u64, size: Option<u64>) {
         self.push(RenderCommand::SetVertexBuffer {
             slot,
@@ -1088,7 +1123,7 @@ impl RenderPass<'_> {
     }
 
     /// Binds a range of a buffer with [`BufferUsages::INDEX`](crate::BufferUsages::INDEX) as the
-    /// index buffer.
+    /// index buffer. It may be empty, as in [`Self::set_vertex_buffer`].
     pub fn set_index_buffer(
         &mut self,
         buffer: Buffer,

@@ -20,10 +20,10 @@ use pragma_rhi::{
     BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor,
     BufferUsages, Color, CommandEncoder, ComputePassDescriptor, ComputePipelineDescriptor, Device,
     DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, NullConfig, PipelineLayoutDescriptor,
-    RenderPassColorAttachment, RenderPassDescriptor, ResourceKind, RhiError, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, SurfaceConfiguration, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureDescriptor, TextureFormat,
-    TextureUsages, TextureViewDescriptor, UploadTarget,
+    Provider, RenderPassColorAttachment, RenderPassDescriptor, ResourceKind, RhiError,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, SimulatedFailure,
+    SurfaceConfiguration, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    Texture, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor, UploadTarget,
 };
 
 const SHADER: &str = r"
@@ -554,4 +554,82 @@ fn blocking_pool_work_survives_the_loss() {
         second.read_buffer(rebuilt.source, 0, 64).expect("read"),
         pattern(64, 5)
     );
+}
+
+/// A GPU that hangs ends the wait and the device, and says so once.
+#[test]
+fn a_hang_is_reported_and_loses_the_device() {
+    use std::time::Duration;
+    let mut device = null_device_with_latency();
+    assert_eq!(device.wait_limit(), Some(Duration::from_secs(60)));
+    device.set_wait_limit(None);
+    assert_eq!(device.wait_limit(), None);
+    let limit = Duration::from_millis(250);
+    device.set_wait_limit(Some(limit));
+    device.simulate_failure(SimulatedFailure::Hang);
+    // Nothing is in flight, so there is nothing to wait for.
+    device.wait_idle().expect("idle");
+    let index = device.submit([]).expect("submitted");
+    device.poll().expect("polling does not wait");
+    assert!(!device.is_lost());
+    let hung = device.wait(index);
+    assert!(
+        matches!(hung, Err(RhiError::GpuHung { limit: found, .. }) if found == limit),
+        "{hung:?}"
+    );
+    assert!(hung.is_err_and(|e| e.to_string().contains("250ms")));
+    assert!(device.is_lost());
+    assert!(matches!(device.wait(index), Err(RhiError::DeviceLost)));
+}
+
+fn null_device_with_latency() -> Device {
+    let instance = Instance::new(&InstanceDescriptor {
+        null: NullConfig {
+            latency: 2,
+            ..NullConfig::default()
+        },
+        ..InstanceDescriptor::null()
+    });
+    let adapter = instance.adapters().remove(0);
+    adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("a null device")
+}
+
+/// A limit that no work can keep: the wait ends at once, and so does the teardown.
+#[test]
+#[ignore = "Vulkan hardware"]
+fn a_native_wait_ends_at_the_limit() {
+    use std::time::{Duration, Instant};
+    let adapter = Instance::try_new(&InstanceDescriptor::default(), Provider::Native)
+        .expect("native")
+        .adapters()
+        .remove(0);
+    let start = Instant::now();
+    let mut device = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("a device");
+    let desc = BufferDescriptor {
+        label: None,
+        size: 64 << 20,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+    };
+    let buffers = [(); 2].map(|()| device.create_buffer(&desc).expect("room"));
+    let mut encoder = CommandEncoder::new(None);
+    for _ in 0..16 {
+        encoder.clear_buffer(buffers[0], 0, None);
+        encoder.copy_buffer_to_buffer(buffers[0], 0, buffers[1], 0, desc.size);
+    }
+    let index = device.submit([encoder.finish()]).expect("submitted");
+    device.set_wait_limit(Some(Duration::ZERO));
+    let hung = device.wait(index);
+    assert!(matches!(hung, Err(RhiError::GpuHung { .. })), "{hung:?}");
+    assert!(device.is_lost());
+    drop(device);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    // The adapter gives another one, whatever the first left behind.
+    let mut next = adapter
+        .request_device(&DeviceDescriptor::default())
+        .expect("another device");
+    next.create_buffer(&desc).expect("room");
 }

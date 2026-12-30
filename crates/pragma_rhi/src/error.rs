@@ -69,6 +69,21 @@ pub enum RhiError {
     /// engine has to create a new device.
     #[error("the device was lost")]
     DeviceLost,
+    /// The GPU did not finish what it was given within [`Device::wait_limit`]: it hangs, and the
+    /// driver did not reset it. The device is lost from now on
+    /// ([`Device::is_lost`]), and every later call returns [`Self::DeviceLost`]; recover as from
+    /// that. What the GPU may still use stays allocated until the process ends.
+    ///
+    /// [`Device::wait_limit`]: crate::Device::wait_limit
+    /// [`Device::is_lost`]: crate::Device::is_lost
+    #[error(
+        "the GPU did not finish within {limit:?}, the wait limit of the device, which is now lost"
+    )]
+    #[non_exhaustive]
+    GpuHung {
+        /// How long the device waited.
+        limit: core::time::Duration,
+    },
     /// The handle refers to a resource that was destroyed (its slot may have been reused).
     #[error("stale {resource} handle: the resource was destroyed")]
     #[non_exhaustive]
@@ -168,6 +183,40 @@ pub enum RhiError {
         command: &'static str,
         /// The rule that was broken.
         reason: String,
+    },
+    /// Uploads that waited for a submission ([`Device::upload_buffer`] and
+    /// [`Device::upload_texture`]) could not be submitted and are gone: they are not tried again,
+    /// so that they cannot stand in the way of every later submission. Nothing else is lost, and
+    /// the command buffers of the call, if it had any, did not run. Upload the data once more.
+    ///
+    /// ```
+    /// use pragma_rhi::{CommandBuffer, Device, RhiError};
+    ///
+    /// /// Submits a frame; `true` asks the caller to make its uploads and the frame again.
+    /// fn frame(device: &mut Device, commands: &[CommandBuffer]) -> Result<bool, RhiError> {
+    ///     match device.submit_ref(commands) {
+    ///         Ok(_) => Ok(false),
+    ///         Err(RhiError::UploadsDiscarded { uploads, reason, .. }) => {
+    ///             eprintln!("{uploads} uploads are lost: {reason}");
+    ///             Ok(true)
+    ///         }
+    ///         Err(error) => Err(error),
+    ///     }
+    /// }
+    /// # let _ = frame;
+    /// ```
+    ///
+    /// [`Device::upload_buffer`]: crate::Device::upload_buffer
+    /// [`Device::upload_texture`]: crate::Device::upload_texture
+    #[error("{uploads} pending uploads of {bytes} bytes were discarded: {reason}")]
+    #[non_exhaustive]
+    UploadsDiscarded {
+        /// How many uploads are gone.
+        uploads: usize,
+        /// Their size in the upload belt.
+        bytes: u64,
+        /// Why they could not be submitted.
+        reason: Box<RhiError>,
     },
     /// A surface operation failed — the swapchain is outdated or lost, the window is occluded —
     /// or the surface is not in the state the call needs.
