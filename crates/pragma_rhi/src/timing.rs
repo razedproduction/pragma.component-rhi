@@ -3,13 +3,14 @@
 //! Pass timing is opt-in per device with [`Device::enable_pass_timing`]. Every later submission
 //! that finds a free report slot records the identity of each render, compute and copy pass (its
 //! command buffer and position), the CPU time of the submission's phases and, where the device
-//! measures timestamps, the GPU time between the pass's beginning and end. Reports are
+//! measures timestamps, the GPU time between the pass's beginning and end and that of the whole
+//! submission ([`PassTimes::gpu`], DECISIONS.md #121). Reports are
 //! delivered without blocking, in submission order, by [`Device::poll_pass_times`] once the GPU
 //! has finished the submission. All storage is allocated when timing is enabled; a full ring
 //! skips a submission instead of growing.
 //!
 //! Copies and clears recorded straight into a [`CommandEncoder`](crate::CommandEncoder) are in no
-//! pass and in no report. [`CommandEncoder::begin_copy_pass`](crate::CommandEncoder::begin_copy_pass)
+//! pass; the time of the submission alone holds them. [`CommandEncoder::begin_copy_pass`](crate::CommandEncoder::begin_copy_pass)
 //! gives those that matter a time (DECISIONS.md #109).
 //!
 //! A pass time is never an ambiguous zero: [`PassTime::Measured`] is a real measurement (zero
@@ -99,8 +100,8 @@ pub enum PassKind {
     Copy,
 }
 
-/// The GPU time of one pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The GPU time of one pass, or of a whole submission ([`PassTimes::gpu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PassTime {
     /// The time between the timestamps written at the pass's beginning and end. Zero is a valid
@@ -116,7 +117,9 @@ pub enum PassTime {
     /// is in no time. For the whole price of a copy, compare the passes after it as well.
     Measured(Duration),
     /// The device has no timestamps ([`TimestampSupport::Unsupported`]); nothing was measured.
-    /// The Null device always reports this, never a synthetic zero.
+    /// The Null device always reports this for passes, never a synthetic zero, and for a
+    /// submission unless a test calls [`Device::simulate_gpu_time`].
+    #[default]
     Unsupported,
     /// The device measures timestamps but has no valid interval for this pass: its readback
     /// failed; both timestamps read as zero (never written or resolved); the end preceded the
@@ -160,7 +163,7 @@ pub struct SubmitCpuTime {
     pub total: Duration,
 }
 
-/// A delivered timing report: one submission's identity, CPU phases and pass times.
+/// A delivered timing report: one submission's identity, CPU phases, GPU time and pass times.
 ///
 /// Reuse one value with [`Device::poll_pass_times`]: the device swaps storage with it, so
 /// delivery stops allocating once the report has held [`PassTimingDescriptor::max_passes`].
@@ -168,6 +171,8 @@ pub struct SubmitCpuTime {
 pub struct PassTimes {
     submission: Option<SubmissionIndex>,
     frame: Option<u64>,
+    ends_frame: bool,
+    gpu: PassTime,
     cpu: SubmitCpuTime,
     passes: Vec<PassTiming>,
     untimed: u32,
@@ -186,6 +191,72 @@ impl PassTimes {
     #[must_use]
     pub const fn frame(&self) -> Option<u64> {
         self.frame
+    }
+
+    /// Whether this is the last submission of [`Self::frame`]: with it and the earlier reports,
+    /// everything of that frame is in. Not in are submissions that found no report slot, which
+    /// [`Self::skipped_submissions`] counts.
+    ///
+    /// It is known once [`Device::end_frame`] was called, so a report that is taken while its own
+    /// frame is still open says `false`; so does every report of a frame whose last submission
+    /// was skipped. A program that adds up frames therefore also closes one when a report of a
+    /// later frame arrives.
+    #[must_use]
+    pub const fn ends_frame(&self) -> bool {
+        self.ends_frame
+    }
+
+    /// The GPU time of the whole submission, from before its first work to after its last: pending
+    /// uploads that went with it, passes, copies in and outside of passes, and what lies between
+    /// them. A submission without passes has one, too.
+    ///
+    /// What the submission waited for is not in it: neither earlier submissions nor the image of a
+    /// surface. So the times of a frame's submissions add up. Work of other programs that the GPU
+    /// did in between is in it, as in the time of a pass. The driver's work for a presentation and
+    /// the copies that a blocking [`Device::read_buffer`] makes are in no report.
+    ///
+    /// [`PassTime::Unsupported`] says that this device has no timestamps, or was made without
+    /// [`DeviceFeatures::PASS_TIMESTAMPS`](crate::DeviceFeatures::PASS_TIMESTAMPS): then nothing is
+    /// known, and a program has to bound its work in another way.
+    ///
+    /// # It comes late
+    ///
+    /// A report is there when the GPU is done, 2 to 3 frames after the submission with 2 frames in
+    /// flight. Whoever chooses the work of the next frame by it has 2 or 3 frames under way that
+    /// were chosen before: leave a reserve, take more work in small steps, and take less at once.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # use std::time::Duration;
+    /// let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let features = DeviceFeatures::PASS_TIMESTAMPS;
+    /// let mut device = adapter.request_device_with_features(&DeviceDescriptor::default(), features)?;
+    /// device.enable_pass_timing(&PassTimingDescriptor::new(16, 6))?;
+    /// device.simulate_gpu_time(Some(Duration::from_millis(30))); // A slow card, for this test.
+    ///
+    /// let (mut report, mut spent, mut probes) = (PassTimes::default(), Duration::ZERO, 8_u32);
+    /// for _ in 0..4 {
+    ///     while device.poll_pass_times(&mut report)? {
+    ///         if let PassTime::Measured(time) = report.gpu() {
+    ///             spent += time;
+    ///         }
+    ///         if report.ends_frame() {
+    ///             let much = spent > Duration::from_millis(12);
+    ///             probes = if much { (probes / 2).max(1) } else { probes + 1 };
+    ///             spent = Duration::ZERO;
+    ///         }
+    ///     }
+    ///     device.begin_frame()?;
+    ///     // ... record `probes` probes ...
+    ///     device.submit([])?;
+    ///     device.end_frame()?;
+    /// }
+    /// assert_eq!(probes, 1);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    #[must_use]
+    pub const fn gpu(&self) -> PassTime {
+        self.gpu
     }
 
     /// The CPU time of the submission's phases.
@@ -262,6 +333,8 @@ struct Slot {
     measured: bool,
     /// Whether the backend timed exactly the listed passes.
     consistent: bool,
+    /// The GPU time that a test asked for.
+    simulated: Option<Duration>,
 }
 
 /// The front end's pass timing state: a fixed ring of report slots.
@@ -414,6 +487,7 @@ impl Timing {
         first_buffer: usize,
         index: u64,
         frame: Option<u64>,
+        simulated: Option<Duration>,
     ) {
         let Some(slot_index) = started.slot else {
             return;
@@ -427,6 +501,7 @@ impl Timing {
         let report = &mut slot.report;
         report.submission = Some(SubmissionIndex(index));
         report.frame = frame;
+        report.ends_frame = false;
         report.cpu = SubmitCpuTime {
             validate: validated.saturating_duration_since(started.start),
             execute: executed.saturating_duration_since(validated),
@@ -442,6 +517,7 @@ impl Timing {
         } else {
             PassTime::Unsupported
         };
+        report.gpu = time;
         let mut untimed = 0u32;
         for (buffer, batch) in batches.iter().skip(first_buffer).enumerate() {
             let mut pass = 0u32;
@@ -470,7 +546,19 @@ impl Timing {
         // The backend counts passes itself; a disagreement voids every time.
         slot.consistent = !measured || probe.timed as usize == report.passes.len();
         slot.measured = measured;
+        slot.simulated = simulated;
         self.pending.push_back(slot_index);
+    }
+
+    /// Marks the report of a frame's last submission, if it has one that still waits.
+    pub(crate) fn end_frame(&mut self, frame: Option<u64>, last: u64) {
+        if let Some(slot) = self.pending.back()
+            && let Some(slot) = self.slots.get_mut(*slot)
+            && slot.report.frame == frame
+            && slot.report.submission == Some(SubmissionIndex(last))
+        {
+            slot.report.ends_frame = true;
+        }
     }
 
     /// The oldest undelivered submission and whether its timestamps are measured.
@@ -487,11 +575,14 @@ impl Timing {
             .map(|slot| slot.report.passes.as_mut_slice())
     }
 
-    /// Marks every pass of an inconsistent report missed, after the backend has read it.
-    pub(crate) fn settle(&mut self, slot: usize) {
-        if let Some(entry) = self.slots.get_mut(slot)
-            && !entry.consistent
-        {
+    /// Stores the time of the submission, after the backend has read a report, and marks every
+    /// pass missed if the report is inconsistent.
+    pub(crate) fn settle(&mut self, slot: usize, gpu: PassTime) {
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return;
+        };
+        entry.report.gpu = gpu;
+        if !entry.consistent {
             for pass in &mut entry.report.passes {
                 pass.time = PassTime::Missed;
             }
@@ -504,6 +595,9 @@ impl Timing {
             return;
         };
         if let Some(entry) = self.slots.get_mut(slot) {
+            if let Some(time) = entry.simulated {
+                entry.report.gpu = PassTime::Measured(time);
+            }
             core::mem::swap(out, &mut entry.report);
         }
         self.free.push(slot);
@@ -680,6 +774,42 @@ impl Device {
         Ok(support)
     }
 
+    /// Makes every later submission report `time` as its [`PassTimes::gpu`], on every backend, to
+    /// test what a program does on a slow GPU; `None` ends it. A submission keeps what was set when
+    /// it was made. No work takes longer for it, and passes keep their own times.
+    ///
+    /// The rules are those of a measured time: only a device with
+    /// [`DeviceFeatures::PASS_TIMESTAMPS`](crate::DeviceFeatures::PASS_TIMESTAMPS) reports it, after
+    /// [`Self::enable_pass_timing`] and when the submission is done, late if
+    /// [`NullConfig::latency`](crate::NullConfig::latency) says so. [`Self::timestamp_support`]
+    /// stays what it is, so a program that is tested on Null looks at `gpu()` itself.
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # use std::time::Duration;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// let features = DeviceFeatures::PASS_TIMESTAMPS;
+    /// let mut device = adapter.request_device_with_features(&DeviceDescriptor::default(), features)?;
+    /// device.enable_pass_timing(&PassTimingDescriptor::default())?;
+    /// device.simulate_gpu_time(Some(Duration::from_millis(80)));
+    /// device.submit([])?;
+    /// let mut report = PassTimes::default();
+    /// assert!(device.poll_pass_times(&mut report)?);
+    /// assert_eq!(report.gpu(), PassTime::Measured(Duration::from_millis(80)));
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub const fn simulate_gpu_time(&mut self, time: Option<Duration>) {
+        self.gpu_time = time;
+    }
+
+    /// The GPU time that a submission made now reports instead of its own.
+    pub(crate) fn simulated_gpu_time(&self) -> Option<Duration> {
+        self.gpu_time.filter(|_| {
+            let features = self.features();
+            features.contains(crate::DeviceFeatures::PASS_TIMESTAMPS)
+        })
+    }
+
     /// Delivers the oldest timing report whose submission the GPU has finished, without
     /// blocking; `Ok(false)` when none is ready yet. Polls the device first, like
     /// [`Self::poll`]. Reports arrive in submission order; `report` keeps its storage
@@ -703,10 +833,10 @@ impl Device {
             let Some(passes) = timing.passes_mut(slot) else {
                 return Ok(false);
             };
-            if !self.backend.read_timestamps(slot, passes)? {
+            let Some(gpu) = self.backend.read_timestamps(slot, passes)? else {
                 return Ok(false);
-            }
-            timing.settle(slot);
+            };
+            timing.settle(slot, gpu);
         }
         if let Some(timing) = self.timing.as_mut() {
             timing.deliver(report);

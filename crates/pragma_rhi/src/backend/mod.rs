@@ -977,7 +977,7 @@ impl DeviceBackend {
         match self {
             #[cfg(feature = "native")]
             Self::Native(d) => d
-                .enable_timestamps(slots, max_passes.saturating_mul(2))
+                .enable_timestamps(slots, max_passes.saturating_mul(2).saturating_add(2))
                 .map_err(native_error),
             _ => Err(RhiError::backend("this backend has no timestamps")),
         }
@@ -992,13 +992,13 @@ impl DeviceBackend {
         }
     }
 
-    /// Fills the times of a finished timed submission; `Ok(false)` while its readback is
-    /// still mapping.
+    /// Fills the times of a finished submission's passes and returns that of all of it;
+    /// `None` while it runs.
     pub(crate) fn read_timestamps(
         &mut self,
         slot: usize,
         passes: &mut [crate::PassTiming],
-    ) -> Result<bool, RhiError> {
+    ) -> Result<Option<crate::PassTime>, RhiError> {
         match self {
             #[cfg(feature = "native")]
             Self::Native(d) => native_render::read_timestamps(d, slot, passes),
@@ -1118,6 +1118,9 @@ fn native_execute(
     });
     // The device owns the stream's storage, so a steady-state submission allocates nothing.
     d.record_reset();
+    if let Some(timer) = &timer {
+        timer.around(d);
+    }
     let result = native_record(d, batches, timer.as_mut());
     let translated = start.map(|start| start.elapsed());
     if let (Some(probe), Some(timer)) = (probe.as_mut(), timer) {

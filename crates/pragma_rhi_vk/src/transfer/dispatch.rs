@@ -658,6 +658,8 @@ pub(super) struct State {
     /// Recorded stream (reused, bounded by MAX_COMMANDS and MAX_OFFSETS).
     commands: Vec<Command>,
     offsets: Vec<u32>,
+    /// The slot and first query of the pair around the recorded stream.
+    pub(super) span: Option<(u32, u32)>,
     /// Textures, views, samplers and their tracked layouts.
     pub(super) textures: texture::State,
     /// Render pipelines, passes and framebuffers.
@@ -2043,13 +2045,14 @@ impl Device {
         offsets: &[u32],
         index: u64,
     ) -> Result<(), Error> {
-        self.run(|d| d.execute_commands(commands, offsets, index))
+        self.run(|d| d.execute_commands(commands, offsets, None, index))
     }
 
     /// Forget the recorded stream, keeping its storage.
     pub fn record_reset(&mut self) {
         self.dispatch.commands.clear();
         self.dispatch.offsets.clear();
+        self.dispatch.span = None;
         self.dispatch.render.specs.clear();
     }
 
@@ -2091,7 +2094,8 @@ impl Device {
     pub fn submit_recorded(&mut self, index: u64) -> Result<(), Error> {
         let commands = std::mem::take(&mut self.dispatch.commands);
         let offsets = std::mem::take(&mut self.dispatch.offsets);
-        let result = self.run(|d| d.execute_commands(&commands, &offsets, index));
+        let span = self.dispatch.span;
+        let result = self.run(|d| d.execute_commands(&commands, &offsets, span, index));
         self.dispatch.commands = commands;
         self.dispatch.offsets = offsets;
         self.record_reset();
@@ -2288,6 +2292,7 @@ impl Device {
         &mut self,
         commands: &[Command],
         offsets: &[u32],
+        span: Option<(u32, u32)>,
         index: u64,
     ) -> Result<(), Error> {
         if self.submitted.checked_add(1) != Some(index) {
@@ -2296,7 +2301,7 @@ impl Device {
         // The plan's storage is reused, so steady-state streams allocate nothing for it.
         let mut plan = std::mem::take(&mut self.dispatch.render.plan);
         plan.clear();
-        let result = self.run_stream(commands, offsets, index, &mut plan);
+        let result = self.run_stream(commands, offsets, span, index, &mut plan);
         self.dispatch.render.plan = plan;
         result
     }
@@ -2306,12 +2311,16 @@ impl Device {
         &mut self,
         commands: &[Command],
         offsets: &[u32],
+        span: Option<(u32, u32)>,
         index: u64,
         plan: &mut render::Plan,
     ) -> Result<(), Error> {
         self.dispatch.textures.purge(&self.raw, &self.raw.queue());
         let mut written = timestamps::Written::default();
         let indirect = self.validate_commands(commands, offsets, plan, &mut written)?;
+        if let Some(pair) = span {
+            self.dispatch.timing.check_pair(&mut written, pair)?;
+        }
         let draw_clamp = if plan.draws() > 0 {
             Some(self.ensure_draw_clamp()?)
         } else {
@@ -2334,7 +2343,7 @@ impl Device {
             .get(at)
             .ok_or(Error::Interface("no command pool slot"))?
             .until;
-        let until = until.max(self.dispatch.timing.busy_until(commands));
+        let until = until.max(self.dispatch.timing.busy_until(&written));
         if until > self.completed {
             self.poll(Some(until))?;
         }
@@ -2399,7 +2408,11 @@ impl Device {
             //
             // Timestamps: each query was checked (enabled slot, in range, written once), the
             // pools the stream writes are idle (waited above) and each written slot is reset
-            // here, ahead of the first pass, before its queries are written outside a pass.
+            // here, ahead of all work, before its queries are written outside a pass.
+            //
+            // The pair around the stream: its first query comes ahead of the staged writes. The
+            // wait for an acquired image is at `COLOR_ATTACHMENT_OUTPUT` and does not hold back a
+            // timestamp by itself, so an execution dependency from there puts the wait before it.
             //
             // Swapchain images: the locked queue keeps those that `purge` found, and `touch`
             // refuses the others before they are recorded. `gate` refuses one that is not acquired now, and otherwise adds
@@ -2411,8 +2424,17 @@ impl Device {
                 self.raw
                     .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
                 self.raw.begin_command_buffer(cmd, &begin)?;
-                self.record_staged(cmd)?;
                 self.dispatch.timing.reset(&self.raw, cmd, &written);
+                if let Some((slot, query)) = span {
+                    let none = A::empty();
+                    self.order(
+                        cmd,
+                        (P::COLOR_ATTACHMENT_OUTPUT, none),
+                        (P::BOTTOM_OF_PIPE, none),
+                    );
+                    self.dispatch.timing.write(&self.raw, cmd, slot, query);
+                }
+                self.record_staged(cmd)?;
                 let recorder = Recorder::new(&self.raw, cmd, stages);
                 let mut at = 0usize;
                 let mut pass = 0usize;
@@ -2628,6 +2650,10 @@ impl Device {
                     &[],
                     &[],
                 );
+                if let Some((slot, query)) = span {
+                    let end = query.saturating_add(1);
+                    self.dispatch.timing.write(&self.raw, cmd, slot, end);
+                }
                 self.raw.end_command_buffer(cmd)?;
                 #[cfg(test)]
                 super::fault(super::Fault::Submit)?;

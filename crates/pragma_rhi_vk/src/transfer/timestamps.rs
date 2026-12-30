@@ -1,16 +1,16 @@
 //! Timestamp queries around parts of a recorded stream (DECISIONS.md #47, #62).
 //!
 //! A ring of query pools, one per timed submission that may be outstanding. The stream
-//! writes queries with [`Command::Timestamp`](super::Command::Timestamp); the values are
-//! read after the submission that wrote them completed, without waiting.
-use super::dispatch::Command;
+//! writes queries with [`Command::Timestamp`](super::Command::Timestamp), and a pair around all
+//! of itself where [`Device::time_stream`] asks for it (#121); the values are read after the
+//! submission that wrote them completed, without waiting.
 use super::{Device, Error};
 use ash::vk;
 
 /// Most timestamp slots.
 pub const MAX_TIMESTAMP_SLOTS: u32 = 16;
-/// Most queries of one slot.
-pub const MAX_TIMESTAMP_QUERIES: u32 = 512;
+/// Most queries of one slot: 256 pairs, and one more for the whole stream.
+pub const MAX_TIMESTAMP_QUERIES: u32 = 514;
 const WORDS: usize = (MAX_TIMESTAMP_QUERIES as usize).div_ceil(64);
 
 #[derive(Clone, Copy)]
@@ -90,16 +90,24 @@ impl State {
     }
 
     /// The latest submission that wrote a pool the stream writes again.
-    pub(super) fn busy_until(&self, commands: &[Command]) -> u64 {
-        commands
+    pub(super) fn busy_until(&self, written: &Written) -> u64 {
+        self.pools
             .iter()
-            .filter_map(|c| match c {
-                Command::Timestamp { slot, .. } => self.pools.get(*slot as usize),
-                _ => None,
-            })
-            .map(|p| p.until)
+            .enumerate()
+            .filter(|(slot, _)| written.end(*slot) > 0)
+            .map(|(_, p)| p.until)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Checks the pair around a stream, whose first query is `query`.
+    pub(super) fn check_pair(
+        &self,
+        written: &mut Written,
+        (slot, query): (u32, u32),
+    ) -> Result<(), Error> {
+        self.check(written, slot, query)?;
+        self.check(written, slot, query.saturating_add(1))
     }
 
     /// Resets every query of each written slot up to the highest one the stream writes,
@@ -237,6 +245,15 @@ impl Device {
         self.dispatch.timing.destroy(&self.raw);
         self.dispatch.timing = new;
         Ok(())
+    }
+
+    /// Times the whole recorded stream: `query` of `slot` is written before everything it does,
+    /// also before the staged writes that go ahead of it, and the next query once all of it is
+    /// done. What the stream waits for, earlier submissions and an acquired image, is not in
+    /// between. The pair is no command and counts as none.
+    /// [`Self::record_reset`] and the end of [`Self::submit_recorded`] forget it.
+    pub const fn time_stream(&mut self, slot: u32, query: u32) {
+        self.dispatch.span = Some((slot, query));
     }
 
     /// Forgets what a slot holds, so a later read reports nothing.

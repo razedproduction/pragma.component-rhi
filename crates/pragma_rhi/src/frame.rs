@@ -400,6 +400,10 @@ impl Device {
             .try_reserve(1)
             .map_err(|_| RhiError::out_of_memory(8))?;
         self.timeline.fences.push_back(self.timeline.submitted);
+        let frame = self.open_frame();
+        if let Some(timing) = &mut self.timing {
+            timing.end_frame(frame, self.timeline.submitted);
+        }
         self.timeline.open = false;
         Ok(())
     }

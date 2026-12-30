@@ -389,6 +389,170 @@ fn a_new_device_times_copies_after_a_loss() -> Result {
     copy_passes_after_a_loss(&instance.adapters().remove(0))
 }
 
+/// The submissions that a time of its own is for: passes, copies alone, uploads alone, nothing.
+fn kinds_of_work(device: &mut Device) -> std::result::Result<Vec<SubmissionIndex>, RhiError> {
+    let view = target(device)?;
+    let copied = Copied::new(device)?;
+    let mut copies = CommandEncoder::new(None);
+    copies.copy_buffer_to_buffer(copied.buffers[0], 0, copied.buffers[1], 0, 1 << 20);
+    let mut submitted = vec![
+        device.submit([passes(view, "passes")])?,
+        device.submit([copies.finish()])?,
+    ];
+    device.upload_buffer(copied.buffers[1], 0, &[7; 1 << 18])?;
+    submitted.extend(device.flush_uploads()?);
+    submitted.push(device.submit([])?);
+    assert_eq!(submitted.len(), 4);
+    Ok(submitted)
+}
+
+/// Every report that is ready, as submission and time of the submission.
+fn gpu_times(
+    device: &mut Device,
+) -> std::result::Result<Vec<(Option<SubmissionIndex>, PassTime)>, RhiError> {
+    let mut report = PassTimes::default();
+    let mut times = Vec::new();
+    while device.poll_pass_times(&mut report)? {
+        times.push((report.submission(), report.gpu()));
+    }
+    Ok(times)
+}
+
+#[test]
+fn a_submission_without_timestamps_says_so() -> Result {
+    let mut device = null(0)?;
+    assert_eq!(PassTimes::default().gpu(), PassTime::Unsupported);
+    device.enable_pass_timing(&PassTimingDescriptor::default())?;
+    let submitted = kinds_of_work(&mut device)?;
+    let expected: Vec<_> = submitted
+        .iter()
+        .map(|index| (Some(*index), PassTime::Unsupported))
+        .collect();
+    assert_eq!(gpu_times(&mut device)?, expected);
+    Ok(())
+}
+
+/// A test says how slow the GPU is; submissions keep what was set when they were made.
+fn a_slow_gpu(device: &mut Device) -> Result {
+    let slow = core::time::Duration::from_millis(40);
+    let fast = core::time::Duration::from_micros(50);
+    device.enable_pass_timing(&PassTimingDescriptor::new(4, 6))?;
+    device.simulate_gpu_time(Some(slow));
+    let mut expected: Vec<_> = kinds_of_work(device)?
+        .iter()
+        .map(|index| (Some(*index), PassTime::Measured(slow)))
+        .collect();
+    device.simulate_gpu_time(Some(fast));
+    let last = device.submit([])?;
+    expected.push((Some(last), PassTime::Measured(fast)));
+    device.simulate_gpu_time(None);
+    device.wait(last)?;
+    assert_eq!(gpu_times(device)?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_test_sets_the_gpu_time() -> Result {
+    let mut device = null(2)?;
+    a_slow_gpu(&mut device)?;
+    device.submit([])?;
+    device.wait_idle()?;
+    let times = gpu_times(&mut device)?;
+    assert!(matches!(times[..], [(_, PassTime::Unsupported)]));
+    // The passes stay as they were: Null has no time for them.
+    device.simulate_gpu_time(Some(core::time::Duration::ZERO));
+    let view = target(&mut device)?;
+    let index = device.submit([passes(view, "a")])?;
+    device.wait(index)?;
+    let mut report = PassTimes::default();
+    assert!(device.poll_pass_times(&mut report)?);
+    assert_eq!(report.gpu(), PassTime::Measured(core::time::Duration::ZERO));
+    let unsupported = |p: &PassTiming| p.time == PassTime::Unsupported;
+    assert!(report.passes().iter().all(unsupported));
+    Ok(())
+}
+
+/// A program that forgot the feature finds out on Null, too.
+#[test]
+fn a_gpu_time_needs_the_feature() -> Result {
+    let instance = Instance::new(&InstanceDescriptor::null());
+    let mut device = instance
+        .adapters()
+        .remove(0)
+        .request_device(&DeviceDescriptor::default())?;
+    device.simulate_gpu_time(Some(core::time::Duration::from_millis(1)));
+    device.enable_pass_timing(&PassTimingDescriptor::default())?;
+    device.submit([])?;
+    let times = gpu_times(&mut device)?;
+    assert!(matches!(times[..], [(_, PassTime::Unsupported)]));
+    Ok(())
+}
+
+/// Every report that is ready, as submission, frame, whether it ends the frame, and skips.
+type Ends = Vec<(Option<SubmissionIndex>, Option<u64>, bool, u64)>;
+fn ends(device: &mut Device) -> std::result::Result<Ends, RhiError> {
+    let mut report = PassTimes::default();
+    let mut all = Vec::new();
+    while device.poll_pass_times(&mut report)? {
+        all.push((
+            report.submission(),
+            report.frame(),
+            report.ends_frame(),
+            report.skipped_submissions(),
+        ));
+    }
+    Ok(all)
+}
+
+#[test]
+fn the_last_report_of_a_frame_says_so() -> Result {
+    let mut device = null(0)?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 3))?;
+    let loading = device.submit([])?;
+    let frame = device.begin_frame()?.index;
+    let (a, b) = (device.submit([])?, device.submit([])?);
+    device.end_frame()?;
+    // A frame without a submission has no report, and does not end the one before it again.
+    device.begin_frame()?;
+    device.end_frame()?;
+    assert_eq!(
+        ends(&mut device)?,
+        [
+            (Some(loading), None, false, 0),
+            (Some(a), Some(frame), false, 0),
+            (Some(b), Some(frame), true, 0),
+        ]
+    );
+    // What is asked for before the end of the frame cannot know that it was the last.
+    let frame = device.begin_frame()?.index;
+    let early = device.submit([])?;
+    assert_eq!(ends(&mut device)?, [(Some(early), Some(frame), false, 0)]);
+    device.end_frame()?;
+    assert_eq!(ends(&mut device)?, []);
+    // Work between two frames belongs to none.
+    let between = device.submit([])?;
+    device.begin_frame()?;
+    device.end_frame()?;
+    assert_eq!(ends(&mut device)?, [(Some(between), None, false, 0)]);
+    Ok(())
+}
+
+#[test]
+fn a_frame_whose_last_submission_was_skipped_has_no_end() -> Result {
+    let mut device = null(0)?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
+    let first = device.begin_frame()?.index;
+    let a = device.submit([])?;
+    device.submit([])?;
+    device.end_frame()?;
+    assert_eq!(ends(&mut device)?, [(Some(a), Some(first), false, 0)]);
+    let second = device.begin_frame()?.index;
+    let b = device.submit([])?;
+    device.end_frame()?;
+    assert_eq!(ends(&mut device)?, [(Some(b), Some(second), true, 1)]);
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 fn native_adapter() -> std::result::Result<Adapter, Box<dyn std::error::Error>> {
     let desc = InstanceDescriptor {
@@ -666,5 +830,107 @@ fn native_refused_execution_frees_the_slot() -> Result {
                 .all(|p| matches!(p.time, PassTime::Measured(_)))
         );
     }
+    Ok(())
+}
+
+/// The time of a whole submission holds every pass, and there is one without passes, too: for
+/// uploads, for copies, and for all the passes that one report has room for.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
+fn native_measures_submissions() -> Result {
+    let adapter = native_adapter()?;
+    let desc = DeviceDescriptor::default();
+    let mut device =
+        adapter.request_device_with_features(&desc, DeviceFeatures::PASS_TIMESTAMPS)?;
+    let most = PassTimingDescriptor::new(MAX_TIMED_PASSES, 6);
+    device.enable_pass_timing(&most)?;
+    let submitted = kinds_of_work(&mut device)?;
+    device.wait_idle()?;
+    let times = gpu_times(&mut device)?;
+    eprintln!("submissions: {times:?}");
+    let indices: Vec<_> = times.iter().filter_map(|(index, _)| *index).collect();
+    assert_eq!(indices, submitted);
+    let measured = |t: &(_, PassTime)| matches!(t.1, PassTime::Measured(_));
+    assert!(times.iter().all(measured));
+    // What moves bytes takes time.
+    for (_, time) in &times[1..3] {
+        assert!(matches!(time, PassTime::Measured(t) if !t.is_zero()));
+    }
+
+    let view = target(&mut device)?;
+    let copied = Copied::new(&mut device)?;
+    let many: Vec<_> = (0..65).map(|_| mixed(view, &copied)).collect();
+    let index = device.submit(many)?;
+    device.wait(index)?;
+    let mut report = PassTimes::default();
+    assert!(device.poll_pass_times(&mut report)?);
+    assert_eq!((report.passes().len(), report.untimed_passes()), (256, 4));
+    let PassTime::Measured(whole) = report.gpu() else {
+        return Err(format!("{:?}", report.gpu()).into());
+    };
+    let mut sum = core::time::Duration::ZERO;
+    for pass in report.passes() {
+        let PassTime::Measured(time) = pass.time else {
+            return Err(format!("{pass:?}").into());
+        };
+        sum += time;
+    }
+    eprintln!("submission {whole:?}, its passes {sum:?}");
+    assert!(whole >= sum && !sum.is_zero());
+
+    a_slow_gpu(&mut device)?;
+    // Without the feature nothing pretends to measure.
+    let mut plain = adapter.request_device(&desc)?;
+    plain.enable_pass_timing(&most)?;
+    kinds_of_work(&mut plain)?;
+    plain.wait_idle()?;
+    let unsupported = |t: &(_, PassTime)| t.1 == PassTime::Unsupported;
+    assert!(gpu_times(&mut plain)?.iter().all(unsupported));
+    Ok(())
+}
+
+/// The bytes of the belt go ahead of the commands, and count.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines and timestamps"]
+fn native_measures_uploads_ahead_of_the_commands() -> Result {
+    const SIZE: usize = 16 << 20;
+    let mut device = native_adapter()?.request_device_with_features(
+        &DeviceDescriptor::default(),
+        DeviceFeatures::PASS_TIMESTAMPS,
+    )?;
+    device.enable_pass_timing(&PassTimingDescriptor::new(1, 1))?;
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: SIZE as u64,
+        usage: DATA,
+    })?;
+    let data = vec![7; SIZE];
+    // The first use of the buffer also zeroes it.
+    device.upload_buffer(buffer, 0, &data)?;
+    device.flush_uploads()?;
+    device.wait_idle()?;
+    let mut report = PassTimes::default();
+    assert!(device.poll_pass_times(&mut report)?);
+    let mut fastest = |work: &dyn Fn(&mut Device) -> std::result::Result<(), RhiError>| {
+        let mut best = core::time::Duration::MAX;
+        for _ in 0..5 {
+            work(&mut device)?;
+            let index = device.submit([])?;
+            device.wait(index)?;
+            assert!(device.poll_pass_times(&mut report)?);
+            assert_eq!(report.submission(), Some(index));
+            match report.gpu() {
+                PassTime::Measured(time) => best = best.min(time),
+                other => panic!("{other:?}"),
+            }
+        }
+        Ok::<_, RhiError>(best)
+    };
+    let nothing = fastest(&|_| Ok(()))?;
+    let belt = fastest(&|d| d.upload_buffer(buffer, 0, &data))?;
+    eprintln!("nothing {nothing:?}, uploaded {belt:?}");
+    assert!(belt > nothing * 4, "{belt:?} {nothing:?}");
     Ok(())
 }

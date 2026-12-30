@@ -62,7 +62,7 @@ provider on lavapipe. The editor (`09c9f8d`) has no RHI in its lock file: it han
 |---|---|---|---|---|
 | L-01 renderer shaders | renderer | Replace WGSL with Slang, SPIR-V only; drop the 511-line WGSL preprocessor and port about 37 entry points. Native admits general SPIR-V within a subset (L-10, L-29). | renderer pipelines built on the native provider; `views_pick` | done: 38 Slang files and no WGSL on `main` |
 | L-02 backend requests | renderer, ui, engine examples | Replace `VULKAN\|DX12` backend requests and WARP CI jobs with Vulkan-only; DX12 is removed at V6. | examples run on Vulkan; CI without WARP | done for ui, editor and engine; open for the renderer (L-40) |
-| L-03 pass timing | renderer M8 | Per-pass timestamps through `PassTimes` (#47, #48). | renderer M8 timing tests | open |
+| L-03 pass timing | renderer M8 | Per-pass timestamps through `PassTimes` (#47, #48), and `PassTimes::gpu` for whole submissions, to choose the work of the next frame by (#121). | renderer M8 timing tests | open |
 | L-04 timing source | profiler P3 | Read GPU timing through `PassTimes`. | profiler P3 | open |
 | L-05 audio | audio A6/A7 | Devices and `CommandGraph` surfaces; compute through the native translator when V5 lands. | audio A6/A7 | open |
 | L-06 physics | physics M9 | Tick N to N+1 coupling harness on the compute API. | M9 harness | open |

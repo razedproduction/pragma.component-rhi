@@ -1246,3 +1246,54 @@ fn a_refused_takeover_leaves_the_frame_to_its_owner() -> Result {
         Ok(())
     })
 }
+
+/// The time of a frame holds its work and not the wait for the image, which the display decides.
+#[test]
+#[ignore = "a display and a Vulkan driver"]
+fn a_timed_frame_leaves_out_the_wait_for_its_image() -> Result {
+    each(|kind| {
+        let mut rig = rig(kind)?;
+        let features = DeviceFeatures::PASS_TIMESTAMPS;
+        if !rig.adapter.features().contains(features) {
+            eprintln!("skipped: no timestamps");
+            return Ok(());
+        }
+        rig.device = rig
+            .adapter
+            .request_device_with_features(&DeviceDescriptor::default(), features)?;
+        rig.configure(SIZE)?;
+        let Rig {
+            surface, device: d, ..
+        } = &mut rig;
+        d.enable_pass_timing(&PassTimingDescriptor::new(4, 8))?;
+        let mut report = PassTimes::default();
+        let (mut slowest, mut frames) = (Duration::ZERO, 0);
+        let start = Instant::now();
+        for turn in 0..40 {
+            if turn < 30 {
+                d.begin_frame()?;
+                let frame = acquire(d, surface)?;
+                d.submit([clear(frame.view, BACK)])?;
+                d.present(surface)?;
+                d.end_frame()?;
+            } else {
+                d.wait_idle()?;
+            }
+            while d.poll_pass_times(&mut report)? {
+                assert!(report.ends_frame());
+                let PassTime::Measured(time) = report.gpu() else {
+                    panic!("{report:?}");
+                };
+                assert!(!time.is_zero());
+                slowest = slowest.max(time);
+                frames += 1;
+            }
+        }
+        assert_eq!(frames, 30);
+        eprintln!(
+            "30 frames in {:?}, the slowest took the GPU {slowest:?}",
+            start.elapsed()
+        );
+        Ok(())
+    })
+}

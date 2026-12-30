@@ -555,7 +555,7 @@ impl Device {
     /// `cmd` belongs to this device and is recording outside a render pass, and each access
     /// belongs to one of its stages.
     #[allow(unsafe_code)]
-    unsafe fn order(
+    pub(super) unsafe fn order(
         &self,
         cmd: vk::CommandBuffer,
         from: (vk::PipelineStageFlags, vk::AccessFlags),

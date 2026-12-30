@@ -299,7 +299,8 @@ pub(super) fn record(d: &mut vk::Device, pass: &RenderPassOp<'_>) -> Result<(), 
     d.record(vk::Command::EndPass).map_err(native_error)
 }
 
-/// Places a pair of timestamps around each pass of the caller's buffers, while queries last.
+/// Places a pair of timestamps around the whole submission, uploads included, and one around
+/// each pass of the caller's buffers, while queries last. The first pair is the submission's.
 pub(super) struct PassTimer {
     slot: u32,
     /// The position of the caller's first buffer; uploads before it are never timed.
@@ -318,6 +319,11 @@ impl PassTimer {
         }
     }
 
+    /// Times everything that is recorded for this submission.
+    pub(super) const fn around(&self, d: &mut Device) {
+        d.time_stream(self.slot, 0);
+    }
+
     /// The passes timed so far.
     pub(super) const fn timed(&self) -> u32 {
         self.next
@@ -333,7 +339,7 @@ impl PassTimer {
         if position < self.first || self.next >= self.max {
             return Ok(None);
         }
-        let query = self.next.saturating_mul(2);
+        let query = self.next.saturating_mul(2).saturating_add(2);
         let slot = self.slot;
         d.record(Command::Timestamp { slot, query })
             .map_err(native_error)?;
@@ -345,24 +351,30 @@ impl PassTimer {
     }
 }
 
-/// The times of a finished submission's passes; `Ok(false)` while it runs.
+/// Fills the times of a finished submission's passes and returns that of all of it; `None`
+/// while it runs.
 pub(super) fn read_timestamps(
     d: &mut Device,
     slot: usize,
     passes: &mut [crate::PassTiming],
-) -> Result<bool, RhiError> {
+) -> Result<Option<crate::PassTime>, RhiError> {
     let slot = u32::try_from(slot).map_err(|_| RhiError::backend("unknown timestamp slot"))?;
     let period_ns = d
         .timestamp_period_ns()
         .ok_or_else(|| RhiError::backend("the device has no timestamp queries"))?;
     let mut ticks = [0u64; pragma_rhi_vk::MAX_TIMESTAMP_QUERIES as usize];
     let Some(count) = d.read_timestamps(slot, &mut ticks).map_err(native_error)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (pairs, _) = ticks.as_chunks::<2>();
-    for (pass, [begin, end]) in passes.iter_mut().zip(pairs).take(count / 2) {
-        pass.time = crate::timing::pass_time(*begin, *end, period_ns);
+    let mut times = pairs
+        .iter()
+        .take(count / 2)
+        .map(|[begin, end]| crate::timing::pass_time(*begin, *end, period_ns));
+    let whole = times.next().unwrap_or(crate::PassTime::Missed);
+    for (pass, time) in passes.iter_mut().zip(times) {
+        pass.time = time;
     }
     d.forget_timestamps(slot);
-    Ok(true)
+    Ok(Some(whole))
 }

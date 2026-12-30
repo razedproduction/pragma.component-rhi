@@ -17,12 +17,34 @@ mod common;
 
 use std::hint::black_box;
 
-use common::{N, draw_scene, null_device, reference, wide_pass};
+use common::{DrawScene, N, draw_scene, null_device, reference, wide_pass};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use pragma_rhi::{
-    BufferDescriptor, BufferUsages, Color, CommandEncoder, RenderPassColorAttachment,
-    RenderPassDescriptor,
+    BufferDescriptor, BufferUsages, Color, CommandBuffer, CommandEncoder, PassTimes,
+    PassTimingDescriptor, RenderPassColorAttachment, RenderPassDescriptor,
 };
+
+/// A render pass of `n` draws.
+fn drawn(scene: &DrawScene, n: usize) -> CommandBuffer {
+    let mut encoder = CommandEncoder::new(Some("draws"));
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("draws"),
+            color_attachments: &[Some(RenderPassColorAttachment::clear(
+                scene.view,
+                Color::new(0.0, 0.0, 0.0, 1.0),
+            ))],
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(scene.pipeline);
+        pass.set_vertex_buffer(0, scene.vertices, 0, None);
+        for i in 0..n as u32 {
+            let first = (i % 64) * 3;
+            pass.draw(first..first + 3, 0..1);
+        }
+    }
+    encoder.finish()
+}
 
 fn submission(c: &mut Criterion) {
     // Opt in explicitly so the ordinary bench gate needs no GPU.
@@ -34,26 +56,7 @@ fn submission(c: &mut Criterion) {
     reference(&mut group);
     let mut device = null_device();
     let scene = draw_scene(&mut device, 192);
-    let draws = |n: usize| {
-        let mut encoder = CommandEncoder::new(Some("draws"));
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("draws"),
-                color_attachments: &[Some(RenderPassColorAttachment::clear(
-                    scene.view,
-                    Color::new(0.0, 0.0, 0.0, 1.0),
-                ))],
-                depth_stencil_attachment: None,
-            });
-            pass.set_pipeline(scene.pipeline);
-            pass.set_vertex_buffer(0, scene.vertices, 0, None);
-            for i in 0..n as u32 {
-                let first = (i % 64) * 3;
-                pass.draw(first..first + 3, 0..1);
-            }
-        }
-        encoder.finish()
-    };
+    let draws = |n: usize| drawn(&scene, n);
 
     group.bench_with_input(BenchmarkId::new("submit_draws", N), &N, |b, &n| {
         b.iter_batched(
@@ -103,6 +106,29 @@ fn submission(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+
+    // The same frame with timing on, and one of a pass without draws (#121).
+    for n in [0, N] {
+        let mut device = null_device();
+        let scene = draw_scene(&mut device, 192);
+        device
+            .enable_pass_timing(&PassTimingDescriptor::default())
+            .expect("timing");
+        let mut report = PassTimes::default();
+        group.throughput(Throughput::Elements(n.max(1) as u64));
+        group.bench_with_input(BenchmarkId::new("frame_timed", n), &n, |b, &n| {
+            b.iter_batched(
+                || drawn(&scene, n),
+                |buffer| {
+                    device.begin_frame().expect("a frame");
+                    black_box(device.submit([buffer]).expect("submitted"));
+                    device.end_frame().expect("ended");
+                    assert!(device.poll_pass_times(&mut report).expect("a report"));
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
 
     // Resources of one usage scope: a pass over a small, a large and an enormous scene (#118).
     for (name, textures) in [("scope_buffers", false), ("scope_textures", true)] {
