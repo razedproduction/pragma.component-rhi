@@ -57,7 +57,8 @@ pub struct UploadConfig {
     /// own size.
     pub chunk_size: u64,
     /// The most staging memory the belt holds at once (64 MiB by default), and so the largest
-    /// single upload. A full belt waits for the GPU before it grows.
+    /// single upload. A full belt waits for the GPU before it grows. Memory it has taken stays
+    /// for the next uploads; [`Device::trim_uploads`] returns it.
     pub capacity: u64,
 }
 
@@ -707,6 +708,50 @@ impl Device {
             return Ok(None);
         }
         self.submit([]).map(Some)
+    }
+
+    /// Frees the staging memory that no upload and no readback uses, and returns how many bytes
+    /// that were. The belt otherwise keeps what it once needed, up to
+    /// [`UploadConfig::capacity`], since the next burst would need it again: call this when there
+    /// will be none for a while, as at the end of loading, or when memory is short.
+    ///
+    /// Never waits: chunks with uploads that are not submitted, or that the GPU still reads, stay.
+    /// To return everything, [`Self::flush_uploads`] and [`Self::wait`] first. It costs nothing
+    /// but the allocations of the next uploads, so do not call it in every frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::poll`].
+    ///
+    /// ```
+    /// # use pragma_rhi::*;
+    /// # let adapter = Instance::new(&InstanceDescriptor::null()).adapters().remove(0);
+    /// # let mut device = adapter.request_device(&DeviceDescriptor::default())?;
+    /// # let level = device.create_buffer(&BufferDescriptor { label: None, size: 4096, usage: BufferUsages::COPY_DST })?;
+    /// device.upload_buffer(level, 0, &[1; 4096])?;
+    /// device.flush_uploads()?;
+    /// device.wait_idle()?;
+    /// assert_eq!(device.trim_uploads()?, UploadConfig::default().chunk_size);
+    /// assert_eq!(device.upload_stats().allocated, 0);
+    /// # Ok::<(), RhiError>(())
+    /// ```
+    pub fn trim_uploads(&mut self) -> Result<u64, RhiError> {
+        self.poll()?;
+        let mut freed = 0u64;
+        while let Some(idle) = self.belt.idle_chunk() {
+            let Chunk { buffer, size, .. } = self.belt.chunks.swap_remove(idle);
+            self.belt.allocated = self.belt.allocated.saturating_sub(size);
+            freed = freed.saturating_add(size);
+            let entry = self.buffers.remove(buffer)?;
+            // The submission that read it is over.
+            self.backend.destroy_buffer(entry.obj, &entry.info);
+        }
+        self.belt.chunks.shrink_to_fit();
+        for (obj, info) in core::mem::take(&mut self.readbacks.idle) {
+            freed = freed.saturating_add(info.size);
+            self.backend.destroy_buffer(obj, &info);
+        }
+        Ok(freed)
     }
 
     fn chunk_buffer(&self, chunk: usize) -> Result<Buffer, RhiError> {

@@ -236,3 +236,59 @@ fn a_lack_of_memory_does_not_stick_to_the_belt() -> T {
     assert_eq!(d.flush_uploads()?, None);
     Ok(())
 }
+
+/// What loading a level needed goes back when the program asks for it, and only what nothing
+/// uses: chunks with waiting uploads or in flight stay.
+fn trims(d: &mut Device) -> T {
+    let to = d.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4 << 20,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+    })?;
+    let live = d.live(ResourceKind::Buffer);
+    assert_eq!(d.trim_uploads()?, 0);
+    let bytes = vec![7; 1 << 20];
+    for part in 0..4 {
+        d.upload_buffer(to, part << 20, &bytes)?;
+    }
+    assert_eq!(d.upload_stats().allocated, 4 << 20);
+    // Nothing of it is lost while it waits.
+    assert_eq!(d.trim_uploads()?, 0);
+    let index = d.submit([])?;
+    d.wait(index)?;
+    d.upload_buffer(to, 0, &[8; 256])?;
+    assert_eq!(d.trim_uploads()?, 3 << 20);
+    let stats = d.upload_stats();
+    assert_eq!((stats.chunks, stats.allocated), (1, 1 << 20));
+    let read = d.read_buffer(to, 0, 512)?;
+    assert_eq!(read, [[8; 256], [7; 256]].concat());
+    // The staging buffers of readbacks are of the same kind.
+    let kept = d.read_buffer_async(to, 0, 4096)?;
+    assert_eq!(
+        d.wait_readback(kept)?,
+        [vec![8; 256], vec![7; 3840]].concat()
+    );
+    d.wait_idle()?;
+    assert_eq!(d.trim_uploads()?, (1 << 20) + 4096);
+    assert_eq!(d.upload_stats().allocated, 0);
+    assert_eq!(d.live(ResourceKind::Buffer), live);
+    // And the belt grows again.
+    d.upload_buffer(to, 0, &[9; 4])?;
+    assert_eq!(d.read_buffer(to, 0, 4)?, [9; 4]);
+    d.simulate_device_loss();
+    assert_eq!(d.trim_uploads(), Err(RhiError::DeviceLost));
+    Ok(())
+}
+
+#[test]
+fn unused_upload_memory_is_returned() -> T {
+    trims(&mut null())
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires Vulkan 1.2 with timelines"]
+fn native_unused_upload_memory_is_returned() -> T {
+    let mut d = vulkan()?;
+    trims(&mut d)
+}
