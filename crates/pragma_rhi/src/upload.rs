@@ -127,7 +127,7 @@ pub(crate) struct Belt {
     /// next, which shows whose fault it was (DECISIONS.md #112).
     alone: bool,
     /// One of them goes into the frame of a surface.
-    into_frame: bool,
+    fills_frame: bool,
     pending: u64,
     uploaded: u64,
     stalls: u64,
@@ -151,7 +151,7 @@ impl Belt {
             allocated: 0,
             encoder: None,
             alone: false,
-            into_frame: false,
+            fills_frame: false,
             pending: 0,
             uploaded: 0,
             stalls: 0,
@@ -175,8 +175,8 @@ impl Belt {
     }
 
     /// Whether a pending copy goes into the frame of a surface.
-    pub(crate) const fn into_frame(&self) -> bool {
-        self.into_frame
+    pub(crate) const fn fills_frame(&self) -> bool {
+        self.fills_frame
     }
 
     /// Bytes waiting for the next submission.
@@ -186,7 +186,7 @@ impl Belt {
 
     /// Forgets the pending copies into a texture that is gone.
     pub(crate) fn forget_texture(&mut self, texture: Texture) {
-        let Some(encoder) = self.encoder.as_mut().filter(|_| self.into_frame) else {
+        let Some(encoder) = self.encoder.as_mut().filter(|_| self.fills_frame) else {
             return;
         };
         self.pending = self
@@ -200,7 +200,7 @@ impl Belt {
     /// Forgets copies that can no longer run; their chunk space is reused.
     pub(crate) fn discard_pending(&mut self) {
         self.encoder = None;
-        (self.alone, self.into_frame) = (false, false);
+        (self.alone, self.fills_frame) = (false, false);
         self.pending = 0;
         for chunk in &mut self.chunks {
             if chunk.state == ChunkState::Writable {
@@ -217,7 +217,7 @@ impl Belt {
             }
         }
         self.uploaded = self.uploaded.saturating_add(self.pending);
-        (self.alone, self.into_frame) = (false, false);
+        (self.alone, self.fills_frame) = (false, false);
         self.pending = 0;
     }
 
@@ -675,7 +675,7 @@ impl Device {
             .get_or_insert_with(|| CommandEncoder::new(Some(LABEL)));
         pending.copy_buffer_to_texture(src, dst, size);
         pending.recorded()?;
-        self.belt.into_frame |= surface;
+        self.belt.fills_frame |= surface;
         self.commit_upload(chunk, at, total);
         Ok(())
     }

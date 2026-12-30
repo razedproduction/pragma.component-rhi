@@ -579,6 +579,7 @@ fn the_writer_is_given_what_it_can_write() {
 fn every_rule_has_a_case() {
     let sources = [
         include_str!("../admit.rs"),
+        include_str!("depth.rs"),
         include_str!("finish.rs"),
         include_str!("interface.rs"),
         include_str!("rewrite.rs"),
@@ -606,6 +607,122 @@ fn every_rule_has_a_case() {
         }
     }
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// A compute shader of `depth` blocks, each in the one before, of every kind in turn.
+fn nested_blocks(depth: usize) -> naga::Module {
+    let mut module = wgsl(&compute("", "let on = true;"));
+    let function = &mut module.entry_points[0].function;
+    let literal = |l| naga::Expression::Literal(l);
+    let on = function
+        .expressions
+        .append(literal(naga::Literal::Bool(true)), naga::Span::UNDEFINED);
+    let one = function
+        .expressions
+        .append(literal(naga::Literal::I32(1)), naga::Span::UNDEFINED);
+    let mut block = naga::Block::new();
+    for level in 0..depth {
+        let inner = core::mem::take(&mut block);
+        block = naga::Block::from_vec(vec![match level % 4 {
+            0 => naga::Statement::Block(inner),
+            1 => naga::Statement::If {
+                condition: on,
+                accept: naga::Block::new(),
+                reject: inner,
+            },
+            2 => naga::Statement::Loop {
+                body: inner,
+                continuing: naga::Block::new(),
+                break_if: Some(on),
+            },
+            _ => naga::Statement::Switch {
+                selector: one,
+                cases: vec![naga::SwitchCase {
+                    value: naga::SwitchValue::Default,
+                    body: inner,
+                    fall_through: false,
+                }],
+            },
+        }]);
+    }
+    function.body = block;
+    module
+}
+
+/// The rule that refuses a module, asked on a stack of 1 MiB. `make` and the drop of the module
+/// get a large one: they nest as deep as the module, whatever this crate does.
+fn rule_on_a_small_stack(
+    make: impl FnOnce() -> naga::Module + Send + 'static,
+) -> Option<&'static str> {
+    let spawn = |size| std::thread::Builder::new().stack_size(size);
+    let whole = move || {
+        let module = make();
+        std::thread::scope(|scope| {
+            let admit = || {
+                AdmittedModule::new(&module)
+                    .err()
+                    .map(|refused| refused.rule)
+            };
+            spawn(1 << 20)
+                .spawn_scoped(scope, admit)
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+    spawn(256 << 20).spawn(whole).unwrap().join().unwrap()
+}
+
+#[test]
+fn blocks_nest_as_deep_as_the_limit() {
+    assert_eq!(rule_on_a_small_stack(|| nested_blocks(MAX_NESTING)), None);
+    for depth in [MAX_NESTING + 1, 10_000] {
+        let refused = rule_on_a_small_stack(move || nested_blocks(depth));
+        assert_eq!(refused, Some("control-flow-nesting"), "{depth}");
+    }
+}
+
+#[test]
+fn types_nest_as_deep_as_the_limit() {
+    let nested = move |depth: usize| {
+        let mut module = wgsl(&compute("", "let on = true;"));
+        let scalar = naga::TypeInner::Scalar(naga::Scalar::U32);
+        let mut add = |inner| {
+            let ty = naga::Type { name: None, inner };
+            module.types.insert(ty, naga::Span::UNDEFINED)
+        };
+        let mut base = add(scalar);
+        for _ in 1..depth {
+            let size = naga::ArraySize::Constant(1.try_into().unwrap());
+            base = add(naga::TypeInner::Array {
+                base,
+                size,
+                stride: 4,
+            });
+        }
+        module.global_variables.append(
+            naga::GlobalVariable {
+                name: None,
+                space: naga::AddressSpace::Private,
+                binding: None,
+                ty: base,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+        module
+    };
+    assert_eq!(
+        rule_on_a_small_stack(move || nested(MAX_TYPE_NESTING)),
+        None
+    );
+    for depth in [MAX_TYPE_NESTING + 1, 10_000] {
+        assert_eq!(
+            rule_on_a_small_stack(move || nested(depth)),
+            Some("type-nesting")
+        );
+    }
 }
 
 #[test]

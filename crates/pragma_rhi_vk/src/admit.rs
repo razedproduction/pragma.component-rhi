@@ -1,7 +1,8 @@
 //! Admission of application shaders (DECISIONS.md #64).
 //!
 //! Vulkan never receives a caller's words. [`AdmittedModule::new`] takes a naga module, which
-//! safe code can build in any shape, and in this order: validates it, refuses what is outside
+//! safe code can build in any shape, and in this order: measures how deep it nests ([`depth`]),
+//! validates it, refuses what is outside
 //! the subset, rewrites it so that no expression has an undefined result ([`rewrite`]),
 //! validates the rewritten module, has naga write new SPIR-V with bounds checks, and corrects
 //! and checks those words ([`finish`]). The interface the pipelines are checked against is
@@ -10,6 +11,7 @@
 //! What this rests on: naga's validator and SPIR-V writer. What it does not prove is listed in
 //! `docs/architecture.md`, "Shader admission".
 
+mod depth;
 mod finish;
 mod interface;
 mod loops;
@@ -27,6 +29,10 @@ const MAX_VARIABLE: u32 = 65_536;
 const MAX_VARIABLES: u32 = 1 << 20;
 /// The most operations of a function with everything it calls, inlined.
 const MAX_EXPANDED: usize = 1 << 18;
+/// The deepest nesting of blocks in a function.
+const MAX_NESTING: usize = 128;
+/// The deepest nesting of types.
+const MAX_TYPE_NESTING: usize = 32;
 
 /// Why a module was not admitted.
 /// ```
@@ -184,11 +190,14 @@ impl AdmittedModule {
     /// # Errors
     /// [`Rejection`] with the rule that refused the module.
     pub fn with_guards(module: &naga::Module, guards: Guards) -> Result<Self, Rejection> {
-        catch_unwind(AssertUnwindSafe(|| Self::build(module, guards))).unwrap_or_else(|_| {
-            refuse(
-                "translator-panic",
-                "the shader translator panicked on this module",
-            )
+        let depth = depth::measure(module)?;
+        depth::with_stack(depth, || {
+            catch_unwind(AssertUnwindSafe(|| Self::build(module, guards))).unwrap_or_else(|_| {
+                refuse(
+                    "translator-panic",
+                    "the shader translator panicked on this module",
+                )
+            })
         })
     }
 

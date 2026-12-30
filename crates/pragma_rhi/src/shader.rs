@@ -462,7 +462,7 @@ fn trusted_reflection(
 
 /// Reads words whose structure the screen accepted.
 fn naga_reflection(words: &[u32]) -> Result<Read, RhiError> {
-    screen::contained(|| translate(words))
+    screen::translated(words, || translate(words))
 }
 
 /// What naga read.

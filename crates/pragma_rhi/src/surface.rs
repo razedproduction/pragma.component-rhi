@@ -991,7 +991,7 @@ impl Device {
         }
         let (texture, view) = (frame.texture, frame.view);
         self.check_frame_unused(texture, view)?;
-        if self.belt.into_frame() {
+        if self.belt.fills_frame() {
             self.flush_uploads()?;
         }
         let entry = self.take_frame(texture, view)?;

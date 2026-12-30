@@ -577,13 +577,18 @@ prints what each costs.
 | `module-size` | 262,144 words (1 MiB) |
 | `header`, `instruction-length` | a little-endian SPIR-V header; instructions that fill the module |
 | `id-bound` | 65,536 |
-| `control-flow-nesting` | 128 |
+| `control-flow-nesting` | 128 blocks, each inside the one before, counted as naga nests them: every branch of a condition or a `switch` and every loop is one, with or without a merge instruction |
+| `vector-size` | 2 to 4 components |
 | `type-nesting` | 32 |
 | `functions` | 4,096 |
 | `entry-points` | 64 |
 | `array-size` | 2^24 elements |
 | `recursion` | no function calls itself, directly or not |
 | `translator-panic` | naga panicked on the module |
+
+A module that nests more than 8 blocks is read and admitted on a thread of its own with a stack of
+8 MiB: a debug build of naga takes 40 KB for each level, which 128 levels would not find on the
+stack of a caller. The leaf measures a module it is given in the same way, for blocks and types.
 
 **Rules of the native provider.**
 
