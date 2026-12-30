@@ -806,7 +806,7 @@ does and layer 1.4.370 does not.
 
 ## Pass timing and memory reports
 
-Decisions #47 and #62 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
+Decisions #47, #62 and #121 give opt-in timing. `DeviceFeatures::PASS_TIMESTAMPS`
 requests timestamp queries; Null accepts it, and native adapters advertise it
 when their queue writes timestamps. `Device::enable_pass_timing` allocates a fixed ring of report
 slots. Each later submission that finds a free slot records the
@@ -839,6 +839,18 @@ one entry ahead of its copies with their number, so none can stay open; native
 records two timestamps for it where it is timed and nothing where it is not. Copies outside one are in
 no report. Passes, too, are timed from outside (`vkCmdWriteTimestamp` ahead of the render pass and
 after it), so a queue that times the ones times the others, and `TimestampSupport` answers for both.
+
+**The time of a submission** (#121) is `PassTimes::gpu`: one more pair, ahead of everything the submission
+does and after it, so uploads of the belt, staged writes, copies outside of passes and the barriers
+between passes are in it, and a submission without passes has a time. Both queries are written when all
+work before them is done, and the first one after the wait for the image of a surface, so neither an earlier
+submission nor the display is in it: the times of a frame's submissions add up. It is `Unsupported` and
+`Missed` as the time of a pass is. `PassTimes::ends_frame` marks the last submission of a frame that had
+ended when the report was taken; a skipped submission has no report, so a program also closes a frame when
+one of a later frame arrives. Reports come 2 to 3 frames late with 2 frames in flight, so whoever chooses
+the work of a frame by them needs a reserve and small steps upwards. `Device::simulate_gpu_time` sets the
+time for tests, on every backend, where the device has the feature. In no report are the copy of a blocking
+`read_buffer`, staged writes that a full staging block sends ahead, and the fill of a frame that nobody drew.
 
 **What a time contains.** Both timestamps of any pass are written when all work before them is done
 (#80). Between the two are the work, the barrier before each copy, dispatch and render pass, the

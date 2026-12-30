@@ -97,8 +97,8 @@ SUITES = {
     # The golden scenes, drawn by the facade and by the closed profile.
     "closed": (FACADE, "rhi_golden", ["--compare-closed", "target/slang"], ["Closed compute"]),
 }
-STAGED = ["headless", "oracle", "compute", "textures", "render", "limits", "leaf-dispatch",
-          "leaf-render"]
+STAGED = ["headless", "oracle", "compute", "textures", "render", "limits", "timing",
+          "leaf-dispatch", "leaf-render"]
 EXTRA = {"depth-stored": {"PRAGMA_RHI_DEPTH_STORED": "1"}}  # more environment for a suite
 # The layer walks every staged range at each of 2^18 barriers, which takes too long.
 UNVALIDATED = ["upload-flood"]

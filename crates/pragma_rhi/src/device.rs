@@ -296,6 +296,8 @@ pub struct Device {
     pub(crate) acquired: Vec<AcquiredFrame>,
     /// Pass timing reports, once enabled.
     pub(crate) timing: Option<crate::timing::Timing>,
+    /// What [`Self::simulate_gpu_time`] set.
+    pub(crate) gpu_time: Option<Duration>,
     failures: Failures,
     wait_limit: Option<Duration>,
 }
@@ -384,6 +386,7 @@ impl Device {
             readbacks: Readbacks::default(),
             acquired: Vec::new(),
             timing: None,
+            gpu_time: None,
             failures: Failures::default(),
             scope: crate::submit::Scope::default(),
             wait_limit: Some(DEFAULT_WAIT_LIMIT),

@@ -6,6 +6,17 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 This becomes 2.0.0. [From 1.2 to 2.0](docs/migration-2.0.md) is the guide and lists every break.
 
+### Added (GPU time of a submission)
+
+- `PassTimes::gpu`: the GPU time of a whole submission, with uploads, copies outside of passes and what lies
+  between passes; a submission without passes has one, too. `Unsupported` where the device has no
+  timestamps. It comes with the report, 2 to 3 frames late (DECISIONS #121).
+- `PassTimes::ends_frame`: the last submission of its frame, so that a program knows when to add up.
+- `Device::simulate_gpu_time` sets the time that later submissions report, to test on Null or anywhere what
+  a program does on a slow GPU.
+- `PassTime` has a `Default`, `Unsupported`.
+- Leaf: `Device::time_stream`; `MAX_TIMESTAMP_QUERIES` is 514 and was 512.
+
 ### Added (faults found in review)
 
 - `Device::set_wait_limit` and `wait_limit`, 60 seconds by default, and `RhiError::GpuHung`: a GPU that

@@ -1470,6 +1470,7 @@ impl Device {
         started: Option<crate::timing::Started>,
     ) -> Result<(), Refused> {
         let frame = self.open_frame();
+        let simulated = self.simulated_gpu_time();
         let ctx = Ctx {
             limits: &self.limits,
             buffers: &self.buffers,
@@ -1554,7 +1555,7 @@ impl Device {
             let executed = std::time::Instant::now();
             let first = usize::from(uploads.is_some());
             timing.finish(
-                started, validated, executed, &probe, &batches, first, index, frame,
+                started, validated, executed, &probe, &batches, first, index, frame, simulated,
             );
         }
         if uploads.is_some() {

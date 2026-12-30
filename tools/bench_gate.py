@@ -61,6 +61,8 @@ REFERENCES = {
     "submission/submit_draws/1000": "submission/hashmap_churn/1000",
     "submission/submit_copies/1000": "submission/hashmap_churn/1000",
     "submission/frame_draws/1000": "submission/hashmap_churn/1000",
+    "submission/frame_timed/0": "submission/hashmap_churn/1000",
+    "submission/frame_timed/1000": "submission/hashmap_churn/1000",
     "submission/scope_buffers/8": "submission/hashmap_churn/1000",
     "submission/scope_buffers/2000": "submission/hashmap_churn/1000",
     "submission/scope_textures/8": "submission/hashmap_churn/1000",
